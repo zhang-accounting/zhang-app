@@ -66,6 +66,17 @@ class Commodity {
     suffix: suffix,
     halfDown: rounding != 'RoundUp',
   );
+
+  /// Formats [value] with this commodity's precision and rounding followed by
+  /// its commodity code (e.g. `2,480 JPY`), ignoring [prefix] and [suffix] so
+  /// currencies that share a symbol stay unambiguous.
+  String formatWithCode(Decimal value, {bool signed = false}) => formatMoney(
+    value,
+    name,
+    precision: precision,
+    signed: signed,
+    halfDown: rounding != 'RoundUp',
+  );
 }
 
 /// A lot in `GET /api/commodities/{name}`.

@@ -1,6 +1,9 @@
+import 'package:decimal/decimal.dart';
 import 'package:dio/dio.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:zhang_app/data/models/commodity.dart';
+import 'package:zhang_app/data/repositories/ledger_data_providers.dart';
 import 'package:zhang_app/features/accounts/account_detail_screen.dart';
 import 'package:zhang_app/features/stats/report_period.dart';
 import 'package:zhang_app/features/stats/reports_providers.dart';
@@ -90,11 +93,13 @@ void main() {
       find.descendant(of: _key('reports.kpi.net'), matching: find.text('−¥362.68')),
       findsOneWidget,
     );
+    expect(_key('reports.kpi.unconverted'), findsNothing);
 
     expect(_key('reports.cashflowChart'), findsOneWidget);
 
     await _show(tester, _key('reports.donut'), delta: 200);
     expect(_text(tester, 'reports.donutTotal'), '¥798.68');
+    expect(_key('reports.rank.unconverted'), findsNothing);
 
     // Top level aggregates to the 2nd segment; PersonalDiet drills down.
     await _show(tester, _key('reports.rank.Expenses:PersonalDiet'), delta: 200);
@@ -173,5 +178,202 @@ void main() {
     await tester.tap(find.text('Retry'));
     await tester.pumpAndSettle();
     expect(_key('reports.kpi.income'), findsOneWidget);
+  });
+
+  testWidgets('reports: unpriced foreign currency only shows KPI notice and category rows instead of empty', (
+    tester,
+  ) async {
+    Map<String, Object?> inv(List<(String, String)> items) => {
+      'positions': [
+        for (final (n, c) in items)
+          {
+            'units': {'number': n, 'currency': c},
+            'cost': null,
+          },
+      ],
+    };
+    final commodities = {
+      'CNY': Commodity(name: 'CNY', precision: 2, prefix: '¥', totalAmount: Decimal.zero),
+      'JPY': Commodity(name: 'JPY', precision: 0, prefix: '¥', totalAmount: Decimal.zero),
+      'USD': Commodity(name: 'USD', precision: 2, prefix: '\$', totalAmount: Decimal.zero),
+    };
+    final builtins = FakeBuiltins({
+      'report.flows': (_) => {
+        ...batchResult('statistic_summary.json', 2),
+        'rows': [
+          ['Expenses', inv([('2480', 'JPY')]), inv([('2480', 'JPY')])],
+          ['Income', inv([('-450', 'USD')]), inv([('-450', 'USD')])],
+        ],
+      },
+      'report.account_totals': (p) {
+        if (p['type'] == 'Income') {
+          return {
+            ...batchResult('statistic_rank.json', 0),
+            'rows': [
+              ['Income:Freelance', inv([('-450', 'USD')]), inv([('-450', 'USD')])],
+            ],
+          };
+        }
+        return {
+          ...batchResult('statistic_rank.json', 0),
+          'rows': [
+            ['Expenses:Dining:Cafe', inv([('880', 'JPY')]), inv([('880', 'JPY')])],
+            ['Expenses:Dining:Bento', inv([('600', 'JPY')]), inv([('600', 'JPY')])],
+            ['Expenses:Transit', inv([('1000', 'JPY')]), inv([('1000', 'JPY')])],
+          ],
+        };
+      },
+    });
+
+    await pumpLedgerApp(
+      tester,
+      _route,
+      now: DateTime(2023, 9, 15, 10),
+      builtins: builtins,
+      overrides: [commoditiesProvider.overrideWith((ref) async => commodities)],
+    );
+    await tester.tap(find.text('Reports'));
+    await tester.pumpAndSettle();
+
+    // KPI stays in operating currency and displays the unconverted notice with codes.
+    expect(find.descendant(of: _key('reports.kpi.expense'), matching: find.text('¥0.00')), findsOneWidget);
+    expect(
+      find.descendant(
+        of: _key('reports.kpi.unconverted'),
+        matching: find.text('Not in total (no price): Income 450.00 USD · Expense 2,480 JPY'),
+      ),
+      findsOneWidget,
+    );
+
+    // Breakdown does NOT falsely report "No expenses"; shows notice and drillable rows.
+    await _show(tester, _key('reports.rank.unconverted'), delta: 200);
+    expect(_key('reports.rankEmpty'), findsNothing);
+    expect(_key('reports.donut'), findsNothing);
+    expect(
+      find.descendant(
+        of: _key('reports.rank.unconverted'),
+        matching: find.text('Not in total (no price): 2,480 JPY'),
+      ),
+      findsOneWidget,
+    );
+    await _show(tester, _key('reports.rank.Expenses:Dining'), delta: 200);
+    expect(
+      find.descendant(of: _key('reports.rank.Expenses:Dining'), matching: find.text('1,480 JPY')),
+      findsOneWidget,
+    );
+    await _show(tester, _key('reports.rank.Expenses:Transit'), delta: 200);
+    expect(
+      find.descendant(of: _key('reports.rank.Expenses:Transit'), matching: find.text('1,000 JPY')),
+      findsOneWidget,
+    );
+
+    // Drill down into unconverted parent category.
+    await tester.tap(_key('reports.rank.Expenses:Dining'));
+    await tester.pumpAndSettle();
+    expect(_key('reports.rank.Expenses:Dining:Cafe'), findsOneWidget);
+    expect(
+      find.descendant(of: _key('reports.rank.Expenses:Dining:Cafe'), matching: find.text('880 JPY')),
+      findsOneWidget,
+    );
+
+    // Switch to Income segment: shows Freelance instead of "No income".
+    await _show(tester, _key('reports.rankType'), delta: -200);
+    await tester.tap(find.descendant(of: _key('reports.rankType'), matching: find.text('Income')));
+    await tester.pumpAndSettle();
+    await _show(tester, _key('reports.rank.Income:Freelance'), delta: 200);
+    expect(_key('reports.rankEmpty'), findsNothing);
+    expect(
+      find.descendant(of: _key('reports.rank.Income:Freelance'), matching: find.text('450.00 USD')),
+      findsOneWidget,
+    );
+  });
+
+  testWidgets('reports: mixed currencies show donut, unconverted notice, and mixed/unconverted rows', (
+    tester,
+  ) async {
+    Map<String, Object?> inv(List<(String, String)> items) => {
+      'positions': [
+        for (final (n, c) in items)
+          {
+            'units': {'number': n, 'currency': c},
+            'cost': null,
+          },
+      ],
+    };
+    final commodities = {
+      'CNY': Commodity(name: 'CNY', precision: 2, prefix: '¥', totalAmount: Decimal.zero),
+      'JPY': Commodity(name: 'JPY', precision: 0, prefix: '¥', totalAmount: Decimal.zero),
+    };
+    final builtins = FakeBuiltins({
+      'report.flows': (_) => {
+        ...batchResult('statistic_summary.json', 2),
+        'rows': [
+          [
+            'Expenses',
+            inv([('170', 'CNY'), ('1880', 'JPY')]),
+            inv([('170', 'CNY'), ('1880', 'JPY')]),
+          ],
+        ],
+      },
+      'report.account_totals': (_) => {
+        ...batchResult('statistic_rank.json', 0),
+        'rows': [
+          [
+            'Expenses:Dining',
+            inv([('170', 'CNY'), ('880', 'JPY')]),
+            inv([('170', 'CNY'), ('880', 'JPY')]),
+          ],
+          [
+            'Expenses:Transit',
+            inv([('1000', 'JPY')]),
+            inv([('1000', 'JPY')]),
+          ],
+        ],
+      },
+    });
+
+    await pumpLedgerApp(
+      tester,
+      _route,
+      now: DateTime(2023, 9, 15, 10),
+      builtins: builtins,
+      overrides: [commoditiesProvider.overrideWith((ref) async => commodities)],
+    );
+    await tester.tap(find.text('Reports'));
+    await tester.pumpAndSettle();
+
+    expect(find.descendant(of: _key('reports.kpi.expense'), matching: find.text('¥170.00')), findsOneWidget);
+    expect(
+      find.descendant(
+        of: _key('reports.kpi.unconverted'),
+        matching: find.text('Not in total (no price): Expense 1,880 JPY'),
+      ),
+      findsOneWidget,
+    );
+
+    await _show(tester, _key('reports.donut'), delta: 200);
+    expect(_text(tester, 'reports.donutTotal'), '¥170.00');
+    await _show(tester, _key('reports.rank.unconverted'), delta: 200);
+    expect(
+      find.descendant(
+        of: _key('reports.rank.unconverted'),
+        matching: find.text('Not in total (no price): 1,880 JPY'),
+      ),
+      findsOneWidget,
+    );
+    await _show(tester, _key('reports.rank.Expenses:Dining'), delta: 200);
+    expect(
+      find.descendant(of: _key('reports.rank.Expenses:Dining'), matching: find.text('¥170.00')),
+      findsOneWidget,
+    );
+    expect(
+      find.descendant(of: _key('reports.rank.Expenses:Dining'), matching: find.text('880 JPY')),
+      findsOneWidget,
+    );
+    await _show(tester, _key('reports.rank.Expenses:Transit'), delta: 200);
+    expect(
+      find.descendant(of: _key('reports.rank.Expenses:Transit'), matching: find.text('1,000 JPY')),
+      findsOneWidget,
+    );
   });
 }

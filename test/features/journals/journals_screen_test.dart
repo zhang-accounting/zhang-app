@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 
+import '../../helpers/builtin_fake.dart';
 import 'fake_server.dart';
 import 'journal_test_utils.dart';
 import 'screen_test_utils.dart';
@@ -27,6 +28,7 @@ void main() {
     // Month header totals come from the summary endpoint.
     expect(find.text('Exp ¥798.68'), findsWidgets);
     expect(find.text('Inc ¥436.00'), findsWidgets);
+    expect(find.textContaining('Not in total'), findsNothing);
     // Day header with the day's net (two expenses of 1 and 2 on 2023-09-30).
     expect(
       find.descendant(of: find.byKey(const ValueKey('journal.day.2023-09-30')), matching: find.text('−¥3.00')),
@@ -180,5 +182,59 @@ void main() {
     await tester.pumpAndSettle();
     await tester.scrollUntilVisible(find.byKey(const ValueKey('journal.item.id-59')), 600, scrollable: list);
     expect(find.text('Failed to load more'), findsNothing);
+  });
+
+  testWidgets('journal: month header shows unconverted foreign currencies with currency codes', (tester) async {
+    Map<String, Object?> inv(List<(String, String)> items) => {
+      'positions': [
+        for (final (n, c) in items)
+          {
+            'units': {'number': n, 'currency': c},
+            'cost': null,
+          },
+      ],
+    };
+    final commodities = [
+      {'name': 'CNY', 'precision': 2, 'prefix': '¥', 'rounding': 'RoundDown', 'total_amount': '0'},
+      {'name': 'JPY', 'precision': 0, 'prefix': '¥', 'rounding': 'RoundDown', 'total_amount': '0'},
+      {'name': 'USD', 'precision': 2, 'prefix': '\$', 'rounding': 'RoundDown', 'total_amount': '0'},
+    ];
+
+    // 1. Foreign currency only (no price).
+    final foreignOnly = FakeZhangServer(journals: generateExpenses(2), commodities: commodities);
+    foreignOnly.builtins.answers['report.flows'] = (_) => {
+      ...batchResult('statistic_summary.json', 2),
+      'rows': [
+        ['Expenses', inv([('2480', 'JPY')]), inv([('2480', 'JPY')])],
+      ],
+    };
+    await pumpApp(tester, foreignOnly);
+    await openJournalTab(tester);
+    expect(find.text('Exp ¥0.00'), findsOneWidget);
+    expect(find.byKey(const Key('journal.month.2023-09.unconverted')), findsOneWidget);
+    expect(find.text('Not in total (no price): Exp 2,480 JPY'), findsOneWidget);
+
+    // 2. Mixed currencies (CNY + unpriced JPY expense and USD income).
+    final mixed = FakeZhangServer(journals: generateExpenses(2), commodities: commodities);
+    mixed.builtins.answers['report.flows'] = (_) => {
+      ...batchResult('statistic_summary.json', 2),
+      'rows': [
+        [
+          'Expenses',
+          inv([('500', 'CNY'), ('1200', 'JPY')]),
+          inv([('500', 'CNY'), ('1200', 'JPY')]),
+        ],
+        [
+          'Income',
+          inv([('-800', 'CNY'), ('-300', 'USD')]),
+          inv([('-800', 'CNY'), ('-300', 'USD')]),
+        ],
+      ],
+    };
+    await pumpApp(tester, mixed);
+    await openJournalTab(tester);
+    expect(find.text('Exp ¥500.00'), findsOneWidget);
+    expect(find.text('Inc ¥800.00'), findsOneWidget);
+    expect(find.text('Not in total (no price): Exp 1,200 JPY · Inc 300.00 USD'), findsOneWidget);
   });
 }

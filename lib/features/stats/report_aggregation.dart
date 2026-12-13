@@ -2,6 +2,7 @@ import 'package:decimal/decimal.dart';
 import 'package:flutter/foundation.dart';
 
 import '../../data/models/account.dart';
+import '../../data/models/amount.dart';
 import '../../data/models/statistic.dart';
 import 'report_period.dart';
 
@@ -55,6 +56,7 @@ class RankItem {
     required this.value,
     required this.hasChildren,
     required this.isDirect,
+    this.unconverted = const {},
   });
 
   /// Account path prefix of this group, e.g. `Expenses:Food`; for a leaf it
@@ -72,6 +74,21 @@ class RankItem {
   /// exactly like the current drill-down level).
   final bool isDirect;
 
+  /// Per-commodity totals that could not be converted into the operating
+  /// currency, sign-flipped like [value].
+  final Map<String, Decimal> unconverted;
+
+  bool get hasUnconverted => unconverted.values.any((v) => v != Decimal.zero);
+
+  /// Non-zero unconverted amounts sorted by commodity code.
+  List<Amount> get nonZeroUnconverted {
+    final keys = unconverted.keys.toList()..sort();
+    return [
+      for (final k in keys)
+        if (unconverted[k] != Decimal.zero) Amount(unconverted[k]!, k),
+    ];
+  }
+
   /// Last segment of [key].
   String get label => key.split(':').last;
 }
@@ -85,13 +102,34 @@ List<RankItem> aggregateRank(List<AccountAmount> detail, String parent) {
   final flip = type?.isNaturallyNegative ?? false;
   final depth = parent.split(':').length + 1;
   final sums = <String, Decimal>{};
+  final unconvertedSums = <String, Map<String, Decimal>>{};
   final deeper = <String>{};
   var direct = Decimal.zero;
+  final directUnconverted = <String, Decimal>{};
   var hasDirect = false;
+
+  void addUnconverted(Map<String, Decimal> target, Map<String, Decimal> source) {
+    for (final e in source.entries) {
+      if (e.value == Decimal.zero) continue;
+      final v = flip ? -e.value : e.value;
+      target[e.key] = (target[e.key] ?? Decimal.zero) + v;
+    }
+  }
+
+  Map<String, Decimal> clean(Map<String, Decimal>? source) {
+    if (source == null || source.isEmpty) return const {};
+    final out = <String, Decimal>{
+      for (final e in source.entries)
+        if (e.value != Decimal.zero) e.key: e.value,
+    };
+    return out.isEmpty ? const {} : Map.unmodifiable(out);
+  }
+
   for (final row in detail) {
     final value = flip ? -row.amount.calculated.number : row.amount.calculated.number;
     if (row.account == parent) {
       direct += value;
+      addUnconverted(directUnconverted, row.amount.unconverted);
       hasDirect = true;
       continue;
     }
@@ -99,18 +137,51 @@ List<RankItem> aggregateRank(List<AccountAmount> detail, String parent) {
     final segments = row.account.split(':');
     final key = segments.take(depth).join(':');
     sums[key] = (sums[key] ?? Decimal.zero) + value;
+    if (row.amount.hasUnconverted) {
+      addUnconverted(unconvertedSums.putIfAbsent(key, () => <String, Decimal>{}), row.amount.unconverted);
+    }
     if (segments.length > depth) deeper.add(key);
   }
   final items = [
     for (final e in sums.entries)
-      RankItem(key: e.key, value: e.value, hasChildren: deeper.contains(e.key), isDirect: false),
-    if (hasDirect) RankItem(key: parent, value: direct, hasChildren: false, isDirect: true),
+      RankItem(
+        key: e.key,
+        value: e.value,
+        hasChildren: deeper.contains(e.key),
+        isDirect: false,
+        unconverted: clean(unconvertedSums[e.key]),
+      ),
+    if (hasDirect)
+      RankItem(
+        key: parent,
+        value: direct,
+        hasChildren: false,
+        isDirect: true,
+        unconverted: clean(directUnconverted),
+      ),
   ];
   items.sort((a, b) {
     final c = b.value.compareTo(a.value);
     return c != 0 ? c : a.key.compareTo(b.key);
   });
   return items;
+}
+
+/// Sums the unconverted amounts across [items], returning non-zero totals
+/// sorted by commodity code.
+List<Amount> sumUnconvertedRank(Iterable<RankItem> items) {
+  final sums = <String, Decimal>{};
+  for (final item in items) {
+    for (final e in item.unconverted.entries) {
+      if (e.value == Decimal.zero) continue;
+      sums[e.key] = (sums[e.key] ?? Decimal.zero) + e.value;
+    }
+  }
+  final keys = sums.keys.toList()..sort();
+  return [
+    for (final k in keys)
+      if (sums[k] != Decimal.zero) Amount(sums[k]!, k),
+  ];
 }
 
 /// Ancestor levels of [path] for the breadcrumb: `Expenses:Food:Lunch` →

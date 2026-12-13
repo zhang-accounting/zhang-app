@@ -329,6 +329,7 @@
   "reportsIncome": "收入",
   "reportsExpense": "支出",
   "reportsNet": "结余",
+  "statsNotInTotal": "未计入合计（无汇率）：{amounts}",
   "reportsCashflowTitle": "收支趋势",
   "reportsNoData": "本期间没有数据",
   "reportsBreakdownTitle": "分类占比",

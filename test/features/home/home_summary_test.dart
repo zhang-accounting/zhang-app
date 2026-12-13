@@ -1,3 +1,4 @@
+import 'package:decimal/decimal.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:zhang_app/data/api/zhang_api_client.dart';
@@ -24,7 +25,65 @@ void main() {
     expect(f.expense, Amount.parse('798.6775', 'CNY'));
     expect(f.income, Amount.parse('436', 'CNY'));
     expect(f.net, Amount.parse('-362.6775', 'CNY'));
+    expect(f.hasUnconverted, isFalse);
+    expect(f.unconvertedExpense, isEmpty);
+    expect(f.unconvertedIncome, isEmpty);
     expect(f.isEmpty, isFalse);
+  });
+
+  test('summary figures expose unconverted expense/income with matching display signs', () {
+    final zero = CalculatedAmount(calculated: Amount(Decimal.zero, 'CNY'));
+    // Unpriced foreign currency only (expenses + income + refund).
+    final foreignOnly = StatisticSummary(
+      from: DateTime(2026, 6),
+      to: DateTime(2026, 6, 30),
+      balance: zero,
+      liability: zero,
+      expense: CalculatedAmount(
+        calculated: Amount(Decimal.zero, 'CNY'),
+        detail: {'JPY': Decimal.parse('2480'), 'EUR': Decimal.parse('-25')},
+        unconverted: {'JPY': Decimal.parse('2480'), 'EUR': Decimal.parse('-25')},
+      ),
+      income: CalculatedAmount(
+        calculated: Amount(Decimal.zero, 'CNY'),
+        detail: {'USD': Decimal.parse('-300')},
+        unconverted: {'USD': Decimal.parse('-300')},
+      ),
+      transactionNumber: 3,
+    );
+    final f = HomeSummaryFigures.from(foreignOnly);
+    expect(f.expense, Amount(Decimal.zero, 'CNY'));
+    expect(f.income, Amount(Decimal.zero, 'CNY'));
+    expect(f.net, Amount(Decimal.zero, 'CNY'));
+    expect(f.hasUnconverted, isTrue);
+    expect(f.isEmpty, isFalse);
+    expect(f.unconvertedExpense, [Amount.parse('-25', 'EUR'), Amount.parse('2480', 'JPY')]);
+    expect(f.unconvertedIncome, [Amount.parse('300', 'USD')]);
+
+    // Mixed operating currency + unpriced foreign currency.
+    final mixed = StatisticSummary(
+      from: DateTime(2026, 6),
+      to: DateTime(2026, 6, 30),
+      balance: zero,
+      liability: zero,
+      expense: CalculatedAmount(
+        calculated: Amount.parse('500', 'CNY'),
+        detail: {'CNY': Decimal.parse('500'), 'JPY': Decimal.parse('1200')},
+        unconverted: {'JPY': Decimal.parse('1200')},
+      ),
+      income: CalculatedAmount(
+        calculated: Amount.parse('-800', 'CNY'),
+        detail: {'CNY': Decimal.parse('-800')},
+      ),
+      transactionNumber: 2,
+    );
+    final fm = HomeSummaryFigures.from(mixed);
+    expect(fm.expense, Amount.parse('500', 'CNY'));
+    expect(fm.income, Amount.parse('800', 'CNY'));
+    expect(fm.net, Amount.parse('300', 'CNY'));
+    expect(fm.hasUnconverted, isTrue);
+    expect(fm.unconvertedExpense, [Amount.parse('1200', 'JPY')]);
+    expect(fm.unconvertedIncome, isEmpty);
   });
 
   test('month summary sends the month as ledger dates in one batch', () async {

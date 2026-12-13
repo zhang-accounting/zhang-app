@@ -677,6 +677,15 @@
   "reportsIncome": "Income",
   "reportsExpense": "Expense",
   "reportsNet": "Net",
+  "statsNotInTotal": "Not in total (no price): {amounts}",
+  "@statsNotInTotal": {
+    "description": "Notice when period totals omit commodities without a price to the operating currency",
+    "placeholders": {
+      "amounts": {
+        "type": "String"
+      }
+    }
+  },
   "reportsCashflowTitle": "Income & expense",
   "reportsNoData": "No data for this period",
   "reportsBreakdownTitle": "Breakdown",

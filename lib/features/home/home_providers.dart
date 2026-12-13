@@ -45,19 +45,43 @@ final homeRecentProvider = FutureProvider<Pageable<JournalItem>>((ref) {
 /// as negative), [net] = income − expense.
 @immutable
 class HomeSummaryFigures {
-  const HomeSummaryFigures({required this.expense, required this.income, required this.net});
+  const HomeSummaryFigures({
+    required this.expense,
+    required this.income,
+    required this.net,
+    this.unconvertedExpense = const [],
+    this.unconvertedIncome = const [],
+  });
 
   factory HomeSummaryFigures.from(StatisticSummary summary) {
     // Both `calculated` values are in the operating currency.
     final expense = summary.expense.calculated;
     final income = -summary.income.calculated;
     final net = Amount(income.number - expense.number, expense.commodity);
-    return HomeSummaryFigures(expense: expense, income: income, net: net);
+    final unconvertedExpense = summary.expense.nonZeroUnconverted;
+    final unconvertedIncome = [for (final a in summary.income.nonZeroUnconverted) -a];
+    return HomeSummaryFigures(
+      expense: expense,
+      income: income,
+      net: net,
+      unconvertedExpense: unconvertedExpense,
+      unconvertedIncome: unconvertedIncome,
+    );
   }
 
   final Amount expense;
   final Amount income;
   final Amount net;
 
-  bool get isEmpty => expense.number == Decimal.zero && income.number == Decimal.zero;
+  /// Expense amounts in commodities without a price to the operating currency
+  /// (positive = spent, negative = net refund).
+  final List<Amount> unconvertedExpense;
+
+  /// Income amounts in commodities without a price to the operating currency
+  /// (positive = earned, matching [income]'s flipped sign).
+  final List<Amount> unconvertedIncome;
+
+  bool get hasUnconverted => unconvertedExpense.isNotEmpty || unconvertedIncome.isNotEmpty;
+
+  bool get isEmpty => expense.number == Decimal.zero && income.number == Decimal.zero && !hasUnconverted;
 }
