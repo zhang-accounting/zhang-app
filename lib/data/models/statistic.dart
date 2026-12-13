@@ -25,7 +25,8 @@ enum GraphInterval {
 ///
 /// Every [CalculatedAmount] has `calculated` = the server's `value` in the
 /// operating currency (latest price on or before [to], inverse prices and
-/// cost currencies included) and `detail` = the raw units per commodity.
+/// cost currencies included), `detail` = the raw units per commodity, and
+/// `unconverted` = non-zero `value` positions that could not be converted.
 class StatisticSummary {
   const StatisticSummary({
     required this.from,

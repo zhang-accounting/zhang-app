@@ -7,6 +7,7 @@ import '../../core/utils/dates.dart';
 import '../../core/utils/money.dart';
 import '../../core/widgets/error_view.dart';
 import '../../core/widgets/ledger_widgets.dart';
+import '../../core/widgets/unconverted_notice.dart';
 import '../../data/api/api_exception.dart';
 import '../../data/models/info.dart';
 import '../../data/models/journal.dart';
@@ -333,6 +334,12 @@ class _SummaryCard extends ConsumerWidget {
           ],
         ),
       );
+      final unconvertedParts = [
+        if (f.unconvertedExpense.isNotEmpty)
+          '${l10n.homeExpense} ${formatUnconvertedAmounts(f.unconvertedExpense, commodities)}',
+        if (f.unconvertedIncome.isNotEmpty)
+          '${l10n.homeIncome} ${formatUnconvertedAmounts(f.unconvertedIncome, commodities)}',
+      ];
       body = Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
@@ -360,6 +367,13 @@ class _SummaryCard extends ConsumerWidget {
               ),
             ],
           ),
+          if (unconvertedParts.isNotEmpty) ...[
+            const SizedBox(height: 12),
+            UnconvertedNotice(
+              key: const Key('home.summary.unconverted'),
+              text: l10n.statsNotInTotal(unconvertedParts.join(' · ')),
+            ),
+          ],
         ],
       );
     } else if (summary.hasError) {

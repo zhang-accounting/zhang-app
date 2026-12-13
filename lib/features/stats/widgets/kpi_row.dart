@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 
 import '../../../core/theme/app_colors.dart';
 import '../../../core/utils/money.dart';
+import '../../../core/widgets/unconverted_notice.dart';
 import '../../../data/models/commodity.dart';
 import '../../../data/models/statistic.dart';
 import '../../../l10n/l10n.dart';
@@ -24,37 +25,60 @@ class KpiRow extends StatelessWidget {
     final income = -summary.income.calculated.number;
     final expense = summary.expense.calculated.number;
     final net = income - expense;
+    final unconvertedIncome = [for (final a in summary.income.nonZeroUnconverted) -a];
+    final unconvertedExpense = summary.expense.nonZeroUnconverted;
+    final unconvertedParts = [
+      if (unconvertedIncome.isNotEmpty)
+        '${l10n.reportsIncome} ${formatUnconvertedAmounts(unconvertedIncome, commodities)}',
+      if (unconvertedExpense.isNotEmpty)
+        '${l10n.reportsExpense} ${formatUnconvertedAmounts(unconvertedExpense, commodities)}',
+    ];
     return Card.filled(
       margin: const EdgeInsets.fromLTRB(16, 8, 16, 8),
       child: Padding(
         padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 12),
-        child: Row(
+        child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Expanded(
-              child: _Kpi(
-                key: const Key('reports.kpi.income'),
-                label: l10n.reportsIncome,
-                value: formatAmount(commodities, income, commodity),
-                color: colors.income,
-              ),
+            Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Expanded(
+                  child: _Kpi(
+                    key: const Key('reports.kpi.income'),
+                    label: l10n.reportsIncome,
+                    value: formatAmount(commodities, income, commodity),
+                    color: colors.income,
+                  ),
+                ),
+                Expanded(
+                  child: _Kpi(
+                    key: const Key('reports.kpi.expense'),
+                    label: l10n.reportsExpense,
+                    value: formatAmount(commodities, expense, commodity),
+                    color: colors.expense,
+                  ),
+                ),
+                Expanded(
+                  child: _Kpi(
+                    key: const Key('reports.kpi.net'),
+                    label: l10n.reportsNet,
+                    value: formatAmount(commodities, net, commodity, signed: true),
+                    color: net == Decimal.zero ? null : amountColor(context, net),
+                  ),
+                ),
+              ],
             ),
-            Expanded(
-              child: _Kpi(
-                key: const Key('reports.kpi.expense'),
-                label: l10n.reportsExpense,
-                value: formatAmount(commodities, expense, commodity),
-                color: colors.expense,
+            if (unconvertedParts.isNotEmpty) ...[
+              const SizedBox(height: 8),
+              Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 4),
+                child: UnconvertedNotice(
+                  key: const Key('reports.kpi.unconverted'),
+                  text: l10n.statsNotInTotal(unconvertedParts.join(' · ')),
+                ),
               ),
-            ),
-            Expanded(
-              child: _Kpi(
-                key: const Key('reports.kpi.net'),
-                label: l10n.reportsNet,
-                value: formatAmount(commodities, net, commodity, signed: true),
-                color: net == Decimal.zero ? null : amountColor(context, net),
-              ),
-            ),
+            ],
           ],
         ),
       ),

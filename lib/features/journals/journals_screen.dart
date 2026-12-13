@@ -6,6 +6,8 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../core/theme/app_colors.dart';
 import '../../core/utils/dates.dart';
 import '../../core/widgets/error_view.dart';
+import '../../core/widgets/unconverted_notice.dart';
+import '../../data/models/amount.dart';
 import '../../data/models/journal.dart';
 import '../../data/repositories/ledger_data_providers.dart';
 import '../../data/repositories/ledger_revision.dart';
@@ -382,33 +384,61 @@ class MonthHeader extends ConsumerWidget {
     final small = tabular(theme.textTheme.labelMedium);
     // Commodities are only needed (and fetched) once there is a summary.
     final commodities = summary.hasValue ? ref.watch(commoditiesProvider).value : null;
+    final data = switch (summary) {
+      AsyncData(:final value) => value,
+      _ => null,
+    };
+    final unconvertedExpense = data?.expense.nonZeroUnconverted ?? const <Amount>[];
+    final unconvertedIncome = [
+      for (final a in data?.income.nonZeroUnconverted ?? const <Amount>[]) -a,
+    ];
+    final unconvertedParts = [
+      if (unconvertedExpense.isNotEmpty)
+        l10n.journalMonthExpense(formatUnconvertedAmounts(unconvertedExpense, commodities)),
+      if (unconvertedIncome.isNotEmpty)
+        l10n.journalMonthIncome(formatUnconvertedAmounts(unconvertedIncome, commodities)),
+    ];
     return Material(
       color: scheme.surfaceContainerLow,
       child: Padding(
         padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-        child: Row(
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          mainAxisSize: MainAxisSize.min,
           children: [
-            Expanded(
-              child: Text(
-                ZhangDates.formatMonth(month.start, locale),
-                style: theme.textTheme.titleSmall?.copyWith(fontWeight: FontWeight.w600),
-              ),
-            ),
-            ...switch (summary) {
-              AsyncData(:final value) => [
-                Text(
-                  l10n.journalMonthExpense(formatAmount(value.expense.calculated, commodities)),
-                  style: small?.copyWith(color: colors.expense),
+            Row(
+              children: [
+                Expanded(
+                  child: Text(
+                    ZhangDates.formatMonth(month.start, locale),
+                    style: theme.textTheme.titleSmall?.copyWith(fontWeight: FontWeight.w600),
+                  ),
                 ),
-                const SizedBox(width: 12),
-                Text(
-                  l10n.journalMonthIncome(formatAmount(-value.income.calculated, commodities)),
-                  style: small?.copyWith(color: colors.income),
-                ),
+                ...switch (summary) {
+                  AsyncData(:final value) => [
+                    Text(
+                      l10n.journalMonthExpense(formatAmount(value.expense.calculated, commodities)),
+                      style: small?.copyWith(color: colors.expense),
+                    ),
+                    const SizedBox(width: 12),
+                    Text(
+                      l10n.journalMonthIncome(formatAmount(-value.income.calculated, commodities)),
+                      style: small?.copyWith(color: colors.income),
+                    ),
+                  ],
+                  AsyncError() => [Icon(Icons.error_outline, size: 16, color: scheme.error)],
+                  _ => [const SizedBox(width: 16, height: 16, child: CircularProgressIndicator(strokeWidth: 2))],
+                },
               ],
-              AsyncError() => [Icon(Icons.error_outline, size: 16, color: scheme.error)],
-              _ => [const SizedBox(width: 16, height: 16, child: CircularProgressIndicator(strokeWidth: 2))],
-            },
+            ),
+            if (unconvertedParts.isNotEmpty) ...[
+              const SizedBox(height: 4),
+              UnconvertedNotice(
+                key: Key('journal.month.$month.unconverted'),
+                text: l10n.statsNotInTotal(unconvertedParts.join(' · ')),
+                compact: true,
+              ),
+            ],
           ],
         ),
       ),

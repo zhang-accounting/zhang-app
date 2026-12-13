@@ -1151,6 +1151,11 @@ class AppLocalizationsEn extends AppLocalizations {
   String get reportsNet => 'Net';
 
   @override
+  String statsNotInTotal(String amounts) {
+    return 'Not in total (no price): $amounts';
+  }
+
+  @override
   String get reportsCashflowTitle => 'Income & expense';
 
   @override

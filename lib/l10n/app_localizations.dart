@@ -2072,6 +2072,12 @@ abstract class AppLocalizations {
   /// **'Net'**
   String get reportsNet;
 
+  /// Notice when period totals omit commodities without a price to the operating currency
+  ///
+  /// In en, this message translates to:
+  /// **'Not in total (no price): {amounts}'**
+  String statsNotInTotal(String amounts);
+
   /// No description provided for @reportsCashflowTitle.
   ///
   /// In en, this message translates to:

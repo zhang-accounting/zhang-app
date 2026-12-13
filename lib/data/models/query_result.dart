@@ -251,9 +251,22 @@ class QueryInventory {
 /// Combines a `units` and a `value` inventory of the `report.*` queries into
 /// the app's [CalculatedAmount]: `calculated` = the `value` positions in
 /// [currency] (value is already converted by the server), `detail` = `units`
-/// per currency (the same as the web UI's `calculatedAmount`).
+/// per currency (the same as the web UI's `calculatedAmount`), and
+/// `unconverted` = non-zero `value` positions that stayed in another
+/// commodity because no price could convert them into [currency].
 CalculatedAmount calculatedFromInventories({
   required QueryInventory units,
   required QueryInventory value,
   required String currency,
-}) => CalculatedAmount(calculated: Amount(value.sumIn(currency), currency), detail: units.unitsByCurrency);
+}) {
+  final valueByCurrency = value.unitsByCurrency;
+  final unconverted = <String, Decimal>{
+    for (final e in valueByCurrency.entries)
+      if (e.key != currency && e.value != Decimal.zero) e.key: e.value,
+  };
+  return CalculatedAmount(
+    calculated: Amount(valueByCurrency[currency] ?? Decimal.zero, currency),
+    detail: units.unitsByCurrency,
+    unconverted: unconverted,
+  );
+}

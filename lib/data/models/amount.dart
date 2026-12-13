@@ -49,10 +49,15 @@ class Amount {
 /// [calculated] is converted to the operating currency by the server (latest
 /// price on or before the date, inverse prices and cost currencies included;
 /// a commodity it cannot value counts 0); [detail] holds the raw
-/// per-commodity sums.
+/// per-commodity sums; [unconverted] holds non-zero positions that stayed in
+/// another commodity because the server had no price to convert them.
 @immutable
 class CalculatedAmount {
-  const CalculatedAmount({required this.calculated, this.detail = const {}});
+  const CalculatedAmount({
+    required this.calculated,
+    this.detail = const {},
+    this.unconverted = const {},
+  });
 
   factory CalculatedAmount.fromJson(Object? json) {
     final m = asMap(json, 'calculated amount');
@@ -64,6 +69,7 @@ class CalculatedAmount {
 
   final Amount calculated;
   final Map<String, Decimal> detail;
+  final Map<String, Decimal> unconverted;
 
   /// Non-zero per-commodity entries, sorted by commodity name.
   List<Amount> get nonZeroDetail {
@@ -71,6 +77,19 @@ class CalculatedAmount {
     return [
       for (final k in keys)
         if (detail[k] != Decimal.zero) Amount(detail[k]!, k),
+    ];
+  }
+
+  /// Whether any commodity could not be converted into [calculated]'s
+  /// commodity.
+  bool get hasUnconverted => unconverted.values.any((v) => v != Decimal.zero);
+
+  /// Non-zero unconverted per-commodity entries, sorted by commodity name.
+  List<Amount> get nonZeroUnconverted {
+    final keys = unconverted.keys.toList()..sort();
+    return [
+      for (final k in keys)
+        if (unconverted[k] != Decimal.zero) Amount(unconverted[k]!, k),
     ];
   }
 
@@ -83,12 +102,14 @@ class CalculatedAmount {
   bool operator ==(Object other) =>
       other is CalculatedAmount &&
       other.calculated == calculated &&
-      mapEquals(other.detail, detail);
+      mapEquals(other.detail, detail) &&
+      mapEquals(other.unconverted, unconverted);
 
   @override
   int get hashCode => Object.hash(
     calculated,
     Object.hashAllUnordered(detail.entries.map((e) => Object.hash(e.key, e.value))),
+    Object.hashAllUnordered(unconverted.entries.map((e) => Object.hash(e.key, e.value))),
   );
 }
 
