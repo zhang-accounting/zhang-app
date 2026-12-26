@@ -22,6 +22,17 @@ int g_checks_executed = 0;
     }                                                                         \
   } while (0)
 
+#define TALLY_CHECK_OK(rc_val, err_ptr)                                       \
+  do {                                                                        \
+    ++g_checks_executed;                                                      \
+    if ((rc_val) != TALLY_OK) {                                               \
+      std::fprintf(stderr, "FAIL %s:%d: rc=%d err=%s\n", __FILE__, __LINE__,  \
+                   static_cast<int>(rc_val),                                  \
+                   (err_ptr) ? (err_ptr) : "(null)");                         \
+      std::exit(1);                                                           \
+    }                                                                         \
+  } while (0)
+
 void set_test_avail_mem(const char* val) {
 #if defined(_WIN32)
   _putenv_s("TALLY_TEST_AVAILABLE_MEMORY_BYTES", val ? val : "");
@@ -179,7 +190,7 @@ void test_real_tiny_gguf(const char* model_path) {
   int32_t rc = tally_engine_set_prefix(
       engine, prefix_a.data(), prefix_a.size(), hash_a.data(), hash_a.size(),
       nullptr, &pstats, &err);
-  TALLY_CHECK(rc == TALLY_OK);
+  TALLY_CHECK_OK(rc, err);
   TALLY_CHECK(pstats.cache_hit == 0);
   TALLY_CHECK(pstats.prompt_tokens > 0);
   TALLY_CHECK(pstats.cancelled == 0);
@@ -254,7 +265,7 @@ void test_real_tiny_gguf(const char* model_path) {
       engine, suffix.data(), suffix.size(), strict_grammar.data(),
       strict_grammar.size(), 32, &cancel_flag, collect_token_cb, &collector,
       &gres, &err);
-  TALLY_CHECK(rc == TALLY_OK);
+  TALLY_CHECK_OK(rc, err);
   TALLY_CHECK(gres.cancelled == 0);
   TALLY_CHECK(gres.stop_reason == TALLY_STOP_EOG);
   TALLY_CHECK(gres.cached_prefix_tokens == pstats.prompt_tokens);

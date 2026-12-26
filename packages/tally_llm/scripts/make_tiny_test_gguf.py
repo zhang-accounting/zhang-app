@@ -33,23 +33,25 @@ def main() -> int:
 
     # Small deterministic ASCII vocabulary covering BOS/EOS + printable ASCII
     # characters needed for JSON & GBNF tests (`{`, `}`, `"`, `:`, `1`, `a`, ...).
-    tokens: list[str] = ["<unk>", "<s>", "</s>"]
+    # SentencePiece encodes ASCII space as U+2581 (▁).
+    tokens: list[str] = ["<unk>", "<s>", "</s>", "\u2581"]
     token_types: list[int] = [
         gguf.TokenType.UNKNOWN,
         gguf.TokenType.CONTROL,
         gguf.TokenType.CONTROL,
+        gguf.TokenType.NORMAL,
     ]
-    for cp in range(32, 127):
+    for cp in range(33, 127):
         tokens.append(chr(cp))
         token_types.append(gguf.TokenType.NORMAL)
     tokens.append("\n")
     token_types.append(gguf.TokenType.NORMAL)
 
     vocab_size = len(tokens)
-    # head_dim = n_embd / n_head = 64 / 2 = 32, divisible by GGML_TYPE_Q8_0
-    # block size (32) so Q8_0 KV cache + Flash Attention are exercised for real.
-    n_embd = 64
-    n_ff = 128
+    # head_dim = n_embd / n_head = 256 / 2 = 128 (matches Qwen3 / Tally-1 0.6B)
+    # so CPU Flash Attention + GGML_TYPE_Q8_0 KV cache are exercised identically.
+    n_embd = 256
+    n_ff = 256
     n_head = 2
     n_head_kv = 2
     n_ctx = 128
