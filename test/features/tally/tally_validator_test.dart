@@ -88,6 +88,8 @@ some reasoning
         '[Log] $validTxJson $validTxJson [done]',
         '[Log] $validTxJson [$validTxJson]',
         '$validTxJson [$validTxJson',
+        '$validTxJson [1,2',
+        '$validTxJson [',
         '$validTxJson {"date":',
         '$escapedTxJson $escapedTxJson',
         '$escapedTxJson [$escapedTxJson]',
@@ -1147,6 +1149,79 @@ some reasoning
               'CNY',
               '1280',
               ['622202', '8821'],
+            ),
+            // Card-brand / hyphen-connected BIN prefixes before masked card.
+            (
+              'VISA hyphen-connected 4-digit BIN before mask',
+              'TOTAL 14.75 USD\nVISA 4111-****-4242',
+              'USD',
+              '14.75',
+              ['4111', '4242'],
+            ),
+            (
+              'VISA space-separated 6-digit BIN before mask',
+              'TOTAL 14.75 USD\nVISA 411111 **** 4242',
+              'USD',
+              '14.75',
+              ['411111', '4242'],
+            ),
+            (
+              'bare hyphen-connected 4-digit BIN before mask',
+              'TOTAL 14.75 USD\n4111-****-4242',
+              'USD',
+              '14.75',
+              ['4111', '4242'],
+            ),
+            // Prefixed currency of the next amount must not shield identifiers.
+            (
+              'WeChat serial followed by prefixed CNY amount',
+              '微信支付流水号 420000192837 CNY 62.80',
+              'CNY',
+              '62.80',
+              ['420000192837'],
+            ),
+            (
+              'credit card last-4 followed by prefixed USD amount',
+              '信用卡尾号8821 USD 14.75',
+              'USD',
+              '14.75',
+              ['8821'],
+            ),
+            (
+              'masked VISA card followed by prefixed USD amount',
+              'TOTAL 14.75 USD\nVISA **** 4242 USD 14.75',
+              'USD',
+              '14.75',
+              ['4242'],
+            ),
+            // European decimal amounts with sentence-ending period or ellipsis.
+            (
+              'European decimal followed by sentence period',
+              'Paid EUR 12,50.',
+              'EUR',
+              '12.50',
+              ['12'],
+            ),
+            (
+              'European decimal followed by ellipsis',
+              'Paid EUR 12,50...',
+              'EUR',
+              '12.50',
+              ['12'],
+            ),
+            (
+              'European thousands+decimal followed by sentence period',
+              '实付 €1.234,56.',
+              'EUR',
+              '1234.56',
+              ['1.234', '1', '234'],
+            ),
+            (
+              'European decimal without trailing punctuation',
+              'Paid €12,50',
+              'EUR',
+              '12.50',
+              ['12'],
             ),
           ];
 

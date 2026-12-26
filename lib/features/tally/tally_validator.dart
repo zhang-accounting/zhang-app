@@ -82,6 +82,20 @@ final _cardNumberLabelEndRe = RegExp(
   r'|\bcard[ \t]*(?:no\.?|#|number))[ \t]*(?:[:：#]|为|為|是)?[ \t]*$',
   caseSensitive: false,
 );
+final _cardBinPrefixEndRe = RegExp(
+  r'(?:银行卡号|信用卡号|储蓄卡号|借记卡号|卡号|カード番号'
+  r'|信用卡|银行卡|銀行卡|储蓄卡|儲蓄卡|借记卡|借記卡|银联卡|カード'
+  r'|\bcard(?:[ \t]*(?:no\.?|#|number))?'
+  r'|\b(?:visa|mastercard|master[ \t]+card|unionpay|amex|american[ \t]+express|jcb|discover)\b)'
+  r'[ \t]*(?:[:：#]|为|為|是)?[ \t]*$',
+  caseSensitive: false,
+);
+final _amountKeywordEndRe = RegExp(
+  r'(?:实付|应付|合计|合計|总额|總額|总计|總計|小计|小計|金额|金額|实收'
+  r'|\b(?:total|subtotal|paid|amount|due|balance|charge|price)\b)'
+  r'[ \t]*(?:[:：])?[ \t]*$',
+  caseSensitive: false,
+);
 final _cardPaymentKeywordRe = RegExp(
   r'(?:信用卡|银行卡|銀行卡|储蓄卡|儲蓄卡|借记卡|借記卡|银联卡|カード'
   r'|\b(?:card|visa|mastercard|amex|jcb|unionpay)\b)',
@@ -90,10 +104,12 @@ final _cardPaymentKeywordRe = RegExp(
 final _maskRunRe = RegExp(
   r'(?:(?:\*{2,}|[•●]{2,}|(?<![A-Za-z0-9])[Xx]{4,}(?![A-Za-z0-9]))(?:[ \t-]+(?:\*{2,}|[•●]{2,}|(?<![A-Za-z0-9])[Xx]{4,}(?![A-Za-z0-9])))*)',
 );
-final _trailingCurrencyUnitRe = RegExp(
-  r'[ \t]*(?:元|块|塊|円|(?:CNY|RMB|USD|JPY|EUR|GBP|HKD|TWD|SGD|AUD|CAD|KRW|CHF|INR|THB)(?![A-Za-z0-9]))',
+final _trailingCjkCurrencyUnitRe = RegExp(r'[ \t]*(?:元|块|塊|円)');
+final _trailingIsoCurrencyUnitRe = RegExp(
+  r'[ \t]*(?:CNY|RMB|USD|JPY|EUR|GBP|HKD|TWD|SGD|AUD|CAD|KRW|CHF|INR|THB)(?![A-Za-z0-9])',
   caseSensitive: false,
 );
+final _followingPrefixedAmountRe = RegExp(r'[ \t]+(?:[¥$€£+\-][ \t]*)?\d');
 final _fusedIsoCurrencyAmountRe = RegExp(
   r'^(?:(?:CNY|RMB|USD|JPY|EUR|GBP|HKD|TWD|SGD|AUD|CAD)\d+|\d+(?:CNY|RMB|USD|JPY|EUR|GBP|HKD|TWD|SGD|AUD|CAD))$',
   caseSensitive: false,
@@ -105,7 +121,7 @@ final _numberTokenRe = RegExp(
   r'(?<![A-Za-z0-9_.])(?:\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?)(?![A-Za-z0-9_.])',
 );
 final _euroNumberRe = RegExp(
-  r'(?<![A-Za-z0-9_,])(?:\d{1,3}(?:\.\d{3})*,\d{2})(?![A-Za-z0-9_,.])',
+  r'(?<![A-Za-z0-9_,])(?:\d{1,3}(?:\.\d{3})*,\d{2})(?![A-Za-z0-9_,]|\.\d)',
 );
 
 final _maxDerivationOperand = Decimal.parse('1000000000000');
@@ -280,12 +296,9 @@ Map<String, Object?>? _scanTopLevelJsonObject(
     final code = text.codeUnitAt(i);
     if (code == 0x5B /* [ */ ) {
       final end = _findBalancedJsonEnd(text, i);
-      if (end == null) {
-        // Unclosed `[` enclosing an object (e.g. truncated `[J` or `[Log] [J`):
-        // never unwrap an object from inside an unclosed array.
-        if (text.indexOf('{', i + 1) != -1) return null;
-        continue;
-      }
+      // Any unclosed top-level `[` (e.g. `[J`, `[Log] [J`, `J [1,2`, `J [`)
+      // indicates a truncated container and must be rejected.
+      if (end == null) return null;
       final segment = text.substring(i, end + 1);
       try {
         final decoded = jsonDecode(segment);
@@ -1030,8 +1043,17 @@ bool _hasThousandsContinuation(String text, int pos) =>
     _isAsciiDigit(text.codeUnitAt(pos + 3)) &&
     (pos + 4 >= text.length || !_isAsciiDigit(text.codeUnitAt(pos + 4)));
 
-bool _hasTrailingCurrencyUnit(String text, int pos) =>
-    _trailingCurrencyUnitRe.matchAsPrefix(text, pos) != null;
+bool _hasTrailingCurrencyUnit(String text, int pos) {
+  if (_trailingCjkCurrencyUnitRe.matchAsPrefix(text, pos) != null) {
+    return true;
+  }
+  final isoMatch = _trailingIsoCurrencyUnitRe.matchAsPrefix(text, pos);
+  if (isoMatch == null) return false;
+  // If the ISO code is immediately followed by horizontal space + a number
+  // (e.g. `CNY 62.80`, `USD 14.75`), it prefixes the next amount rather than
+  // acting as a suffix currency unit on the preceding identifier or card tail.
+  return _followingPrefixedAmountRe.matchAsPrefix(text, isoMatch.end) == null;
+}
 
 int _findLineStart(String text, int pos) {
   var i = pos;
@@ -1203,10 +1225,11 @@ void _collectMaskedCardSpans(String text, List<(int, int)> spans) {
       }
     }
 
-    // Left side: NEVER greedily consume arbitrary preceding digits (protects
-    // e.g. `实付 ¥1280 **** 4242`). Only include an explicit card-number label
-    // immediately adjacent to the mask, or a 4-6 digit BIN directly attached
-    // to such a label with no currency symbol or amount keyword in between.
+    // Left side: NEVER greedily consume arbitrary preceding amounts (protects
+    // e.g. `实付 ¥1280 **** 4242`). Include a preceding 4-6 digit BIN only when
+    // not preceded by a currency symbol or amount keyword AND either guided by
+    // a card label/brand (e.g. `VISA 411111 **** 4242`, `卡号 622202 **** 8821`)
+    // or hyphen-connected directly to the mask (e.g. `4111-****-4242`).
     final lineStart = _findLineStart(text, match.start);
     final leftPrefix = text.substring(lineStart, match.start);
     final directLabel = _cardNumberLabelEndRe.firstMatch(leftPrefix);
@@ -1214,9 +1237,11 @@ void _collectMaskedCardSpans(String text, List<(int, int)> spans) {
       spanStart = lineStart + directLabel.start;
     } else {
       var binEnd = match.start;
+      var hasHyphenConnector = false;
       while (binEnd > lineStart &&
           (_isHorizontalSpace(text.codeUnitAt(binEnd - 1)) ||
               text.codeUnitAt(binEnd - 1) == 0x2D)) {
+        if (text.codeUnitAt(binEnd - 1) == 0x2D) hasHyphenConnector = true;
         binEnd--;
       }
       var binStart = binEnd;
@@ -1226,16 +1251,19 @@ void _collectMaskedCardSpans(String text, List<(int, int)> spans) {
       }
       final binLen = binEnd - binStart;
       if (binLen >= 4 && binLen <= 6) {
+        final beforeBin = text.substring(lineStart, binStart);
         final blockedBeforeBin =
-            binStart > lineStart &&
-            (_isCurrencySymbol(text.codeUnitAt(binStart - 1)) ||
-                text.codeUnitAt(binStart - 1) == 0x2E ||
-                text.codeUnitAt(binStart - 1) == 0x2C);
+            (binStart > lineStart &&
+                (_isCurrencySymbol(text.codeUnitAt(binStart - 1)) ||
+                    text.codeUnitAt(binStart - 1) == 0x2E ||
+                    text.codeUnitAt(binStart - 1) == 0x2C)) ||
+            _amountKeywordEndRe.firstMatch(beforeBin) != null;
         if (!blockedBeforeBin) {
-          final beforeBin = text.substring(lineStart, binStart);
-          final binLabel = _cardNumberLabelEndRe.firstMatch(beforeBin);
+          final binLabel = _cardBinPrefixEndRe.firstMatch(beforeBin);
           if (binLabel != null) {
             spanStart = lineStart + binLabel.start;
+          } else if (hasHyphenConnector) {
+            spanStart = binStart;
           }
         }
       }
@@ -1334,15 +1362,17 @@ _extractCandidateNumbersStageC(String cleaned) {
   }
 
   final numbers = <Decimal>{};
+  final euroSpans = <(int, int)>[];
   for (final match in _euroNumberRe.allMatches(cleaned)) {
     final token = match.group(0)!.replaceAll('.', '').replaceAll(',', '.');
     final dec = _parseDecimalStrict(token);
     if (dec != null && dec > Decimal.zero) {
       numbers.add(dec);
+      euroSpans.add((match.start, match.end));
     }
   }
 
-  final cleanedGeneric = cleaned.replaceAll(_euroNumberRe, ' ');
+  final cleanedGeneric = _maskSpansWithSpaces(cleaned, euroSpans);
   for (final match in _numberTokenRe.allMatches(cleanedGeneric)) {
     final token = match.group(0)!.replaceAll(',', '');
     final dec = _parseDecimalStrict(token);
