@@ -1314,6 +1314,18 @@ some reasoning
               '1280',
             ),
             (
+              'Card with colon + integer amount with currency unit before time',
+              'Card: 1280 JPY 10:15',
+              'JPY',
+              '1280',
+            ),
+            (
+              'Card with colon + integer amount with currency unit before date',
+              'Card: 1280 JPY 2026-12-25',
+              'JPY',
+              '1280',
+            ),
+            (
               'Card with colon + dollar amount',
               'Card: \$14.75',
               'USD',
