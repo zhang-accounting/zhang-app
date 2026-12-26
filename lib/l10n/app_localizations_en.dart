@@ -34,7 +34,7 @@ class AppLocalizationsEn extends AppLocalizations {
   String get editTransactionTitle => 'Edit transaction';
 
   @override
-  String get advTitle => 'New transaction (advanced)';
+  String get advTitle => 'Advanced entry';
 
   @override
   String get settingsTitle => 'Settings';
@@ -1820,4 +1820,114 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get tallyErrorFilePick => 'Could not read the selected file.';
+
+  @override
+  String get tallySmartFillHint => 'Quick entry, e.g. \"Coffee 32 CNY\"…';
+
+  @override
+  String get tallySmartFillPasteTooltip => 'Paste from clipboard';
+
+  @override
+  String get tallySmartFillClipboardEmpty => 'Clipboard is empty';
+
+  @override
+  String get tallySmartFillParseTooltip => 'Parse with on-device AI';
+
+  @override
+  String get tallySmartFillWaitingAccounts =>
+      'Waiting for ledger accounts to load…';
+
+  @override
+  String get tallySmartFillParsing => 'Parsing locally…';
+
+  @override
+  String get tallySmartFillExtracting => 'Extracting accounts & amounts…';
+
+  @override
+  String get tallySmartFillCancelTooltip => 'Cancel parsing';
+
+  @override
+  String get tallySmartFillSmsBadge => 'Bank SMS detected';
+
+  @override
+  String get tallyOnboardingActionTooltip => 'On-device AI smart fill';
+
+  @override
+  String get tallyOnboardingTitle => 'Offline AI Smart Fill';
+
+  @override
+  String tallyOnboardingBadge(String model, String size) {
+    return '$model · $size · 100% offline';
+  }
+
+  @override
+  String get tallyOnboardingBody =>
+      'Type or paste a sentence, or dictate with your keyboard, to prefill draft entries completely on this device. Nothing is sent to the cloud or saved without your review.';
+
+  @override
+  String get tallyOnboardingOpenSettings => 'Open model settings';
+
+  @override
+  String get tallyOnboardingDismiss => 'Don\'t show again';
+
+  @override
+  String tallyPrefillSummary(int count) {
+    String _temp0 = intl.Intl.pluralLogic(
+      count,
+      locale: localeName,
+      other: 'Prefilled $count fields from your input',
+      one: 'Prefilled 1 field from your input',
+    );
+    return '$_temp0';
+  }
+
+  @override
+  String get tallyPrefillUndo => 'Undo';
+
+  @override
+  String get tallyAdvancedPrefillBanner =>
+      'Prefilled multi-posting draft from your input. Review the postings before saving.';
+
+  @override
+  String get tallySentinelUncertain =>
+      'Category is ambiguous for this merchant. Please pick a category.';
+
+  @override
+  String tallySentinelProposeNew(String account) {
+    return 'No matching category in this ledger (suggested: $account). Please choose an existing account.';
+  }
+
+  @override
+  String get tallySentinelProposeNewNoSuggestion =>
+      'No matching category in this ledger. Please choose an existing account.';
+
+  @override
+  String get tallySentinelInvalidAccount =>
+      'Some suggested accounts are not in this ledger. Please choose an existing account.';
+
+  @override
+  String get tallySentinelFlagged =>
+      'Flagged for review. Please verify the category and amount before saving.';
+
+  @override
+  String get tallySentinelChooseAccount => 'Choose account';
+
+  @override
+  String get tallyNumericAnchorWarning =>
+      'Please verify the amount and accounts against your input.';
+
+  @override
+  String get tallyParseErrorGeneric =>
+      'Could not parse this input. Edit it and retry, or continue manually.';
+
+  @override
+  String get tallyParseErrorMemory =>
+      'Not enough available memory for local parsing right now. Retry later or enter manually.';
+
+  @override
+  String get tallyParseErrorUnavailable =>
+      'On-device parsing is unavailable on this device. You can continue entering manually.';
+
+  @override
+  String get tallyParseErrorRetry => 'Retry';
 }

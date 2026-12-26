@@ -160,8 +160,19 @@ typedef FakeTallyHandler = FutureOr<String> Function(
   TallyInferenceRequest request,
 );
 
+/// Optional suspension gate implemented by backends to block new `load`,
+/// `warmUp`, or `infer` entry points while the model file is being deleted or
+/// replaced on disk.
+abstract interface class TallyDeletionGate {
+  bool get isDeletionSuspended;
+
+  /// Reference-counted suspension toggle: `true` closes load/warmUp/infer
+  /// entry points until the matching `false` executes in a `finally` block.
+  void setDeletionSuspended(bool suspended);
+}
+
 /// Deterministic in-memory [TallyInferenceBackend] for unit and widget tests.
-class FakeTallyBackend implements TallyInferenceBackend {
+class FakeTallyBackend implements TallyInferenceBackend, TallyDeletionGate {
   FakeTallyBackend({
     List<String> queuedResponses = const [],
     this.handler,
@@ -191,7 +202,24 @@ class FakeTallyBackend implements TallyInferenceBackend {
   String? _warmedPrefixHash;
   int _sessionGeneration = 0;
   int _operationGeneration = 0;
+  int _deletionSuspensionCount = 0;
   final Set<_FakeRequestToken> _inFlight = <_FakeRequestToken>{};
+
+  @override
+  bool get isDeletionSuspended => _deletionSuspensionCount > 0;
+
+  @override
+  void setDeletionSuspended(bool suspended) {
+    if (suspended) {
+      _deletionSuspensionCount++;
+      _operationGeneration++;
+      for (final token in _inFlight) {
+        token.cancelled = true;
+      }
+    } else if (_deletionSuspensionCount > 0) {
+      _deletionSuspensionCount--;
+    }
+  }
 
   /// Recorded diagnostics for test assertions.
   final List<TallyInferenceRequest> recordedRequests = [];
@@ -218,8 +246,11 @@ class FakeTallyBackend implements TallyInferenceBackend {
     String systemPrefix, {
     String? prefixHash,
   }) async {
-    warmUpCount++;
     final hash = prefixHash ?? tallySha256Hex(systemPrefix);
+    if (isDeletionSuspended) {
+      return TallyWarmUpResult(systemPrefixHash: hash, cancelled: true);
+    }
+    warmUpCount++;
     final hit =
         _warmedPrefixHash == hash && _status == TallyBackendStatus.ready;
     _status = TallyBackendStatus.loading;
@@ -239,6 +270,9 @@ class FakeTallyBackend implements TallyInferenceBackend {
     TallyInferenceRequest request, {
     void Function(String token)? onToken,
   }) async {
+    if (isDeletionSuspended) {
+      return const TallyInferenceResponse(rawOutput: '', cancelled: true);
+    }
     recordedRequests.add(request);
     final generation = _sessionGeneration;
     final token = _FakeRequestToken();

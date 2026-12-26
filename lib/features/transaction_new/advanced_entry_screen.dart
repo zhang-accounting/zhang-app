@@ -14,6 +14,9 @@ import '../../data/models/amount.dart';
 import '../../data/models/commodity.dart';
 import '../../data/models/transaction_preview.dart';
 import '../../data/models/transaction_request.dart';
+import '../../data/profiles/ledger_session_token.dart';
+import '../../data/profiles/profile_providers.dart';
+import '../../data/profiles/server_profile.dart';
 import '../../data/repositories/journal_repository.dart';
 import '../../data/repositories/ledger_data_providers.dart';
 import '../../data/repositories/ledger_revision.dart';
@@ -21,6 +24,8 @@ import '../../l10n/l10n.dart';
 import '../../router.dart';
 import '../account_picker/account_picker_sheet.dart';
 import '../journals/widgets/amount_format.dart';
+import '../tally/tally_models.dart';
+import '../tally/tally_smart_fill_bar.dart';
 import 'advanced_draft.dart';
 import 'create_intent.dart';
 import 'transaction_edit.dart';
@@ -175,6 +180,20 @@ class _AdvancedEntryScreenState extends ConsumerState<AdvancedEntryScreen> {
   /// the simple form's when it opened this editor.
   late final CreateIntent _intent = widget.args?.intent ?? CreateIntent();
 
+  /// The ledger session this editor was opened against (captured when pushed
+  /// in [AdvancedEntryArgs.sessionToken] so a profile switch before the very
+  /// first build immediately invalidates the route instead of binding it to
+  /// the new ledger). When [widget.args] carries ledger data without a source
+  /// token, default to an immediately revoked token so unauthenticated cross-
+  /// session data can never render or submit.
+  late final LedgerSessionToken _boundSessionToken = widget.args != null
+      ? (widget.args!.sessionToken ?? (LedgerSessionToken()..revoke()))
+      : ref.read(ledgerSessionTokenProvider);
+  late final ServerProfile? _boundProfile =
+      _boundSessionToken.profile ?? ref.read(activeProfileProvider);
+  bool _sessionInvalidated = false;
+  bool _closingForSessionChange = false;
+
   bool _submitting = false;
 
   /// The requote question is open.
@@ -182,8 +201,60 @@ class _AdvancedEntryScreenState extends ConsumerState<AdvancedEntryScreen> {
   Object? _error;
   bool _touched = false;
   bool _allowPop = false;
+  late TallySentinelNotice? _tallyNotice = widget.args?.tallyNotice;
+  late bool _hasNumericAnchorWarning = widget.args?.hasNumericAnchorWarning ?? false;
+  late bool _showSmartFillBanner =
+      (widget.args?.fromTallySmartFill ?? false) &&
+      widget.args?.tallyNotice == null &&
+      !(widget.args?.hasNumericAnchorWarning ?? false);
 
   bool get _editing => widget.args?.isEdit ?? false;
+
+  bool get _isBoundSession =>
+      !_sessionInvalidated &&
+      _boundSessionToken.isActive &&
+      ref.read(ledgerSessionTokenProvider) == _boundSessionToken &&
+      ref.read(activeProfileProvider) == _boundProfile;
+
+  void _handleLedgerSessionChanged() {
+    if (_sessionInvalidated) return;
+    _sessionInvalidated = true;
+    _allowPop = true;
+    _payee.clear();
+    _narration.clear();
+    _links.clear();
+    _tags = const [];
+    for (final p in _postings) {
+      p.account = null;
+      p.commodity = null;
+      p.amount.clear();
+      p.cost.clear();
+      p.price.clear();
+      p.comment.clear();
+    }
+    for (final m in _metas) {
+      m.key.clear();
+      m.value.clear();
+    }
+    _tallyNotice = null;
+    _hasNumericAnchorWarning = false;
+    _showSmartFillBanner = false;
+  }
+
+  void _scheduleSessionCloseIfCurrent() {
+    if (!_sessionInvalidated || _closingForSessionChange) return;
+    if (ModalRoute.of(context)?.isCurrent != true) return;
+    _closingForSessionChange = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      final nav = Navigator.of(context);
+      if (nav.canPop()) {
+        nav.pop();
+      } else {
+        GoRouter.maybeOf(context)?.go(AppRoutes.home);
+      }
+    });
+  }
 
   @override
   void dispose() {
@@ -262,7 +333,7 @@ class _AdvancedEntryScreenState extends ConsumerState<AdvancedEntryScreen> {
     _changed(() => _postings.insert(newIndex, _postings.removeAt(oldIndex)));
   }
 
-  Future<void> _pickAccount(_PostingRow row) async {
+  Future<void> _pickAccount(_PostingRow row, {String? initialQuery}) async {
     final index = ref.read(suggestionIndexProvider);
     final types = AccountType.values.toSet();
     final picked = await showAccountPicker(
@@ -271,8 +342,22 @@ class _AdvancedEntryScreenState extends ConsumerState<AdvancedEntryScreen> {
       title: context.l10n.advAccount,
       selected: row.account,
       suggested: index.rankedAccounts(types),
+      initialQuery: initialQuery,
     );
-    if (picked != null && mounted) _changed(() => row.account = picked);
+    if (picked != null && mounted) {
+      _changed(() {
+        row.account = picked;
+        if (_postings.every((p) => p.account != null)) {
+          _tallyNotice = null;
+        }
+      });
+    }
+  }
+
+  Future<void> _pickMissingAccountFromNotice() async {
+    final row = _postings.where((p) => p.account == null).firstOrNull;
+    if (row == null) return;
+    await _pickAccount(row, initialQuery: _tallyNotice?.suggestedSearchQuery);
   }
 
   Future<void> _pickDate() async {
@@ -310,7 +395,7 @@ class _AdvancedEntryScreenState extends ConsumerState<AdvancedEntryScreen> {
 
   /// [acceptWarnings]: the user chose "Save anyway" for preview warnings.
   Future<void> _submit({bool acceptWarnings = false}) async {
-    if (_submitting || _asking) return;
+    if (!_isBoundSession || _submitting || _asking) return;
     final draft = _snapshot();
     if (validateAdvanced(draft, rules: _rules).isNotEmpty) return;
     // A retry of an entry dated "now" keeps the time of the attempt the
@@ -321,6 +406,7 @@ class _AdvancedEntryScreenState extends ConsumerState<AdvancedEntryScreen> {
     final repository = ref.read(journalRepositoryProvider);
     final history = ref.read(transactionHistoryProvider.notifier);
     final revision = ref.read(ledgerRevisionProvider);
+    final sessionToken = _boundSessionToken;
     FocusScope.of(context).unfocus();
     if (target != null && !acceptWarnings) {
       final requoted = requotedMetas(target, request, requestOrigins(draft));
@@ -328,18 +414,30 @@ class _AdvancedEntryScreenState extends ConsumerState<AdvancedEntryScreen> {
         _asking = true; // the dialog is modal; this also stops a queued second tap
         final go = await confirmRequotedMetas(context, target, requoted);
         _asking = false;
-        if (!go || !mounted) return;
+        if (!go || !mounted || !_isBoundSession) return;
       }
     }
+    if (!_isBoundSession) return;
     setState(() {
       _submitting = true;
       _error = null;
     });
     final CreateResult? created;
     try {
-      created = await saveEntry(repository, request, target: target, intent: _intent, acceptWarnings: acceptWarnings);
-    } catch (e) {
+      created = await saveEntry(
+        repository,
+        request,
+        target: target,
+        intent: _intent,
+        sessionToken: sessionToken,
+        acceptWarnings: acceptWarnings,
+      );
+    } on LedgerSessionRevokedException {
       if (!mounted) return;
+      setState(() => _submitting = false);
+      return;
+    } catch (e) {
+      if (!mounted || !_isBoundSession) return;
       HapticFeedback.heavyImpact();
       setState(() {
         _submitting = false;
@@ -347,9 +445,10 @@ class _AdvancedEntryScreenState extends ConsumerState<AdvancedEntryScreen> {
       });
       return;
     }
+    if (!mounted || !_isBoundSession) return;
     HapticFeedback.mediumImpact();
     if (editId == null) history.addLocal(HistoryEntry.fromRequest(request));
-    if (!mounted) return;
+    if (!mounted || !_isBoundSession) return;
     final l10n = context.l10n;
     final saved = EntrySaved(revision: revision, request: request, hint: EntrySaved.hintFor(request));
     ScaffoldMessenger.of(context)
@@ -404,6 +503,19 @@ class _AdvancedEntryScreenState extends ConsumerState<AdvancedEntryScreen> {
   @override
   Widget build(BuildContext context) {
     final l10n = context.l10n;
+    final currentToken = ref.watch(ledgerSessionTokenProvider);
+    final currentProfile = ref.watch(activeProfileProvider);
+    if (!_boundSessionToken.isActive ||
+        currentToken != _boundSessionToken ||
+        currentProfile != _boundProfile) {
+      _handleLedgerSessionChanged();
+      _scheduleSessionCloseIfCurrent();
+      return const PopScope(canPop: true, child: Scaffold());
+    }
+    if (_sessionInvalidated) {
+      _scheduleSessionCloseIfCurrent();
+      return const PopScope(canPop: true, child: Scaffold());
+    }
     ref.watch(ledgerClockProvider);
     ref.watch(ledgerOptionsProvider);
     final commodities = ref.watch(commoditiesProvider).value ?? const <String, Commodity>{};
@@ -447,6 +559,29 @@ class _AdvancedEntryScreenState extends ConsumerState<AdvancedEntryScreen> {
                   key: const Key('adv.body'),
                   keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
                   slivers: [
+                    if (_showSmartFillBanner)
+                      SliverToBoxAdapter(
+                        child: TallyAdvancedPrefillBanner(
+                          onDismiss: () => setState(() => _showSmartFillBanner = false),
+                        ),
+                      ),
+                    if (_tallyNotice != null || _hasNumericAnchorWarning)
+                      SliverToBoxAdapter(
+                        child: Padding(
+                          padding: const EdgeInsets.only(top: 8),
+                          child: TallySentinelBanner(
+                            notice: _tallyNotice,
+                            hasNumericAnchorWarning: _hasNumericAnchorWarning,
+                            onChooseAccount: _tallyNotice != null && _postings.any((p) => p.account == null)
+                                ? _pickMissingAccountFromNotice
+                                : null,
+                            onDismiss: () => setState(() {
+                              _tallyNotice = null;
+                              _hasNumericAnchorWarning = false;
+                            }),
+                          ),
+                        ),
+                      ),
                     SliverToBoxAdapter(child: _header()),
                     SliverToBoxAdapter(child: _SectionTitle(l10n.trxPostings)),
                     SliverReorderableList(

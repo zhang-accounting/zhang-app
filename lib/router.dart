@@ -4,6 +4,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
 import 'core/widgets/app_shell.dart';
+import 'data/profiles/ledger_session_token.dart';
 import 'data/profiles/profile_providers.dart';
 import 'features/accounts/account_detail_screen.dart';
 import 'features/accounts/accounts_screen.dart';
@@ -17,6 +18,8 @@ import 'features/onboarding/server_setup_screen.dart';
 import 'features/settings/profile_edit_screen.dart';
 import 'features/settings/settings_screen.dart';
 import 'features/stats/reports_screen.dart';
+import 'features/tally/tally_settings_section.dart';
+import 'features/transaction_new/advanced_draft.dart';
 import 'features/transaction_new/advanced_entry_screen.dart';
 import 'features/transaction_new/entry_mode.dart';
 import 'features/transaction_new/new_transaction_screen.dart';
@@ -38,10 +41,15 @@ abstract final class AppRoutes {
   // Full-screen routes on the root navigator (cover the bottom nav).
   static const newTransaction = '/transactions/new';
 
+  /// Prefilled edit/copy entry route; requires `extra` = `EntryPrefill` with an
+  /// active `LedgerSessionToken`.
+  static const newTransactionPrefilled = '/transactions/new?prefill=1';
+
   /// Multi-posting editor; `extra` = `AdvancedEntryArgs` (edit, copy or what
   /// the simple form carried over).
   static const advancedTransaction = '/transactions/advanced';
   static const settings = '/settings';
+  static const tallyModelSettings = '/settings/tally';
   static const addProfile = '/settings/profiles/new';
   static String editProfile(String id) => '/settings/profiles/$id/edit';
 }
@@ -158,17 +166,75 @@ GoRouter createAppRouter(ValueListenable<bool> hasProfile) {
       GoRoute(
         path: AppRoutes.newTransaction,
         // `?mode=expense|income|transfer` preselects the entry mode; `extra`
-        // = `EntryPrefill` edits or copies a transaction.
-        builder: (context, state) => NewTransactionScreen(
-          initialMode: EntryMode.fromQuery(state.uri.queryParameters['mode']),
-          prefill: state.extra is EntryPrefill ? state.extra! as EntryPrefill : null,
-        ),
+        // = `EntryPrefill` edits or copies a transaction and must carry an
+        // active `LedgerSessionToken`.
+        redirect: (context, state) {
+          final expectsPrefill =
+              state.uri.queryParameters['prefill'] == '1' || state.extra != null;
+          if (!expectsPrefill) return null;
+          final extra = state.extra;
+          if (extra is! EntryPrefill) return AppRoutes.home;
+          final token = extra.sessionToken;
+          if (token == null || !token.isActive) return AppRoutes.home;
+          return null;
+        },
+        builder: (context, state) {
+          final expectsPrefill =
+              state.uri.queryParameters['prefill'] == '1' || state.extra != null;
+          if (expectsPrefill) {
+            final extra = state.extra;
+            if (extra is EntryPrefill &&
+                extra.sessionToken != null &&
+                extra.sessionToken!.isActive) {
+              return NewTransactionScreen(
+                initialMode: EntryMode.fromQuery(state.uri.queryParameters['mode']),
+                prefill: extra,
+              );
+            }
+            // Defensive fallback: if GoRouter drops `extra` across a same-frame
+            // LedgerSessionHost reparenting or receives a missing/revoked token,
+            // bind a revoked token so the route immediately self-closes instead
+            // of rendering stale Ledger A data or an empty form on Ledger B.
+            final revoked = LedgerSessionToken()..revoke();
+            return NewTransactionScreen(sessionToken: revoked);
+          }
+          return NewTransactionScreen(
+            initialMode: EntryMode.fromQuery(state.uri.queryParameters['mode']),
+          );
+        },
       ),
       GoRoute(
         path: AppRoutes.advancedTransaction,
-        builder: (context, state) => AdvancedEntryScreen(
-          args: state.extra is AdvancedEntryArgs ? state.extra! as AdvancedEntryArgs : null,
-        ),
+        redirect: (context, state) {
+          final args = state.extra;
+          if (args is! AdvancedEntryArgs) return AppRoutes.home;
+          final token = args.sessionToken;
+          if (token == null || !token.isActive) return AppRoutes.home;
+          return null;
+        },
+        builder: (context, state) {
+          final extra = state.extra;
+          if (extra is AdvancedEntryArgs &&
+              extra.sessionToken != null &&
+              extra.sessionToken!.isActive) {
+            return AdvancedEntryScreen(args: extra);
+          }
+          // Defensive fallback: if GoRouter drops `extra` across a same-frame
+          // LedgerSessionHost reparenting, bind a revoked token so the route
+          // immediately self-closes instead of opening an empty editor on the
+          // newly active ledger.
+          final revoked = LedgerSessionToken()..revoke();
+          return AdvancedEntryScreen(
+            args: AdvancedEntryArgs(
+              draft: const AdvancedDraft(),
+              sessionToken: revoked,
+            ),
+          );
+        },
+      ),
+      GoRoute(
+        path: AppRoutes.tallyModelSettings,
+        builder: (context, state) => const TallyModelSettingsScreen(),
       ),
       GoRoute(
         path: AppRoutes.settings,

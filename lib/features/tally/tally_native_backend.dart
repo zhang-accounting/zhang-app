@@ -81,7 +81,7 @@ class SharedPrefsTallyCircuitBreakerStore implements TallyCircuitBreakerStore {
 /// - **Idle timer safety**: Both `warmUp` and `infer` keep [status] at
 ///   [TallyBackendStatus.busy], and [onActivity] fires both after loading and
 ///   whenever operations return to idle (including after errors or cancels).
-class NativeTallyBackend implements TallyInferenceBackend {
+class NativeTallyBackend implements TallyInferenceBackend, TallyDeletionGate {
   NativeTallyBackend({
     required this.configProvider,
     TallyRuntimeExecutor? executor,
@@ -141,6 +141,7 @@ class NativeTallyBackend implements TallyInferenceBackend {
   int? _activeInferSeq;
   Object? _lifecycleOwner;
   bool _backgroundSuspended = false;
+  int _deletionSuspensionCount = 0;
   bool _disposed = false;
 
   @override
@@ -156,6 +157,24 @@ class NativeTallyBackend implements TallyInferenceBackend {
   int get operationGeneration => _operationGeneration;
 
   bool get isBackgroundSuspended => _backgroundSuspended;
+
+  @override
+  bool get isDeletionSuspended => _deletionSuspensionCount > 0;
+
+  bool get _isEntrySuspended =>
+      _backgroundSuspended || _deletionSuspensionCount > 0;
+
+  @override
+  void setDeletionSuspended(bool suspended) {
+    if (_disposed) return;
+    if (suspended) {
+      _deletionSuspensionCount++;
+      _operationGeneration++;
+      _activeInferSeq = null;
+    } else if (_deletionSuspensionCount > 0) {
+      _deletionSuspensionCount--;
+    }
+  }
 
   /// Registers [owner] as the active lifecycle controller managing background
   /// suspension so disposing a superseded controller cannot lift suspension.
@@ -268,7 +287,7 @@ class NativeTallyBackend implements TallyInferenceBackend {
 
   bool _isStale(int ledgerGen, int opGen) =>
       _disposed ||
-      _backgroundSuspended ||
+      _isEntrySuspended ||
       _ledgerGeneration != ledgerGen ||
       _operationGeneration != opGen;
 
@@ -283,10 +302,12 @@ class NativeTallyBackend implements TallyInferenceBackend {
   /// Loads model weights on the background Worker Isolate if not already ready.
   Future<void> ensureLoaded() async {
     _ensureNotDisposed();
-    if (_backgroundSuspended) {
-      throw const TallyNativeException(
+    if (_isEntrySuspended) {
+      throw TallyNativeException(
         TallyErrorCode.cancelled,
-        'Native runtime suspended in background',
+        isDeletionSuspended
+            ? 'Native runtime suspended during model deletion'
+            : 'Native runtime suspended in background',
       );
     }
     await _ensureLoadedFor(_ledgerGeneration, _operationGeneration);
@@ -317,8 +338,7 @@ class NativeTallyBackend implements TallyInferenceBackend {
       final inFlight = _loadInFlight;
       if (inFlight != null) {
         final sameGeneration =
-            _loadInFlightLedgerGen == ledgerGen &&
-            _loadInFlightOpGen == opGen;
+            _loadInFlightLedgerGen == ledgerGen && _loadInFlightOpGen == opGen;
         if (sameGeneration) {
           await inFlight;
           if (_isStale(ledgerGen, opGen)) {
@@ -554,7 +574,7 @@ class NativeTallyBackend implements TallyInferenceBackend {
   }) async {
     _ensureNotDisposed();
     final hash = prefixHash ?? tallySha256Hex(systemPrefix);
-    if (_backgroundSuspended) {
+    if (_isEntrySuspended) {
       return TallyWarmUpResult(systemPrefixHash: hash, cancelled: true);
     }
     final ledgerGen = _ledgerGeneration;
@@ -610,7 +630,7 @@ class NativeTallyBackend implements TallyInferenceBackend {
     void Function(String token)? onToken,
   }) async {
     _ensureNotDisposed();
-    if (_backgroundSuspended) {
+    if (_isEntrySuspended) {
       return const TallyInferenceResponse(rawOutput: '', cancelled: true);
     }
     final ledgerGen = _ledgerGeneration;

@@ -6,6 +6,26 @@ import '../../l10n/l10n.dart';
 import 'tally_model_manager.dart';
 import 'tally_model_registry.dart';
 
+/// Focused on-device model management screen opened from the entry screen's
+/// onboarding sheet. Intentionally contains only [TallySettingsSection] (with
+/// no server/ledger switcher) so managing the model can never switch the
+/// active ledger underneath open entry or transaction-detail routes.
+class TallyModelSettingsScreen extends StatelessWidget {
+  const TallyModelSettingsScreen({super.key});
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      key: const Key('tally.modelSettings.screen'),
+      appBar: AppBar(title: Text(context.l10n.tallySectionTitle)),
+      body: ListView(
+        padding: const EdgeInsets.only(bottom: 24),
+        children: const [TallySettingsSection()],
+      ),
+    );
+  }
+}
+
 /// Material 3 settings section for managing the on-device Tally-1 0.6B model.
 ///
 /// Strictly uses M3 [ColorScheme] container roles derived from the app seed

@@ -505,8 +505,14 @@ class TallyModelState {
 const Object _stateSentinel = Object();
 
 /// Hook invoked before deleting or replacing an installed model file so any
-/// live native runtime can `unload()` its `mmap` handle first.
+/// live native runtime can close load entry points and `unload()` its `mmap`
+/// handle first.
 typedef TallyBeforeDeleteHook = Future<void> Function();
+
+/// Hook invoked in a `finally` block once a model deletion or replacement
+/// window completes (whether it succeeded, failed, or was cancelled), allowing
+/// runtimes to re-open load entry points.
+typedef TallyAfterDeleteHook = void Function();
 
 /// Injectable file verifier (defaults to [verifyGgufFileInIsolate]).
 typedef TallyGgufVerifier = Future<TallyGgufVerificationResult> Function(
@@ -724,7 +730,18 @@ class TallyModelManager extends ValueNotifier<TallyModelState> {
   final Duration progressThrottle;
   final DateTime Function() _clock;
   final List<TallyBeforeDeleteHook> _beforeDeleteHooks = [];
+  final List<TallyAfterDeleteHook> _afterDeleteHooks = [];
   final Map<String, int> _ownedPartGenByDir = {};
+
+  /// Reference-counted critical-section depth while the official `.gguf` file
+  /// is being deleted, rolled back, or atomically replaced. Stays `> 0` until
+  /// the final [TallyModelState] has been published so newly constructed
+  /// runtimes synchronously inherit the suspension gate.
+  int _modelAccessSuspensionDepth = 0;
+
+  /// Whether model file access (`load` / `warmUp` / `infer`) is currently
+  /// suspended because deletion or replacement is in progress.
+  bool get isModelAccessSuspended => _modelAccessSuspensionDepth > 0;
 
   /// Strict single-writer mutex state. [_activeOp] and [_activeOpFuture] are
   /// ALWAYS published together synchronously via [_startExclusiveOp] BEFORE
@@ -901,6 +918,27 @@ class TallyModelManager extends ValueNotifier<TallyModelState> {
 
   void removeBeforeDeleteHook(TallyBeforeDeleteHook hook) {
     _beforeDeleteHooks.remove(hook);
+  }
+
+  /// Registers paired lifecycle hooks that bracket the entire model file
+  /// deletion/replacement window (`onBeginDelete` before unlinking/renaming,
+  /// `onEndDelete` guaranteed in a `finally` block once finished).
+  void addDeleteLifecycleHooks({
+    required TallyBeforeDeleteHook onBeginDelete,
+    required TallyAfterDeleteHook onEndDelete,
+  }) {
+    addBeforeDeleteHook(onBeginDelete);
+    if (!_afterDeleteHooks.contains(onEndDelete)) {
+      _afterDeleteHooks.add(onEndDelete);
+    }
+  }
+
+  void removeDeleteLifecycleHooks({
+    required TallyBeforeDeleteHook onBeginDelete,
+    required TallyAfterDeleteHook onEndDelete,
+  }) {
+    removeBeforeDeleteHook(onBeginDelete);
+    _afterDeleteHooks.remove(onEndDelete);
   }
 
   void _emit(TallyModelState next) {
@@ -2649,30 +2687,38 @@ class TallyModelManager extends ValueNotifier<TallyModelState> {
           return;
         }
 
-        // Pre-commit check & atomic install (M6).
-        if (await finalFile.exists()) {
-          await _runBeforeDeleteHooks();
-        }
-        if (_isOpStale(token) || _cancelling) {
-          await finishCancelledBeforeCommit();
-          return;
-        }
+        // Pre-commit check & atomic install (M6/M5).
+        final replacingExisting = await finalFile.exists();
+        var suspended = false;
+        try {
+          if (replacingExisting) {
+            await _beginModelAccessSuspension();
+            suspended = true;
+          }
+          if (_isOpStale(token) || _cancelling) {
+            await finishCancelledBeforeCommit();
+            return;
+          }
+          await partFile.rename(finalFile.path);
+          _releasePartOwnership(dirKey, expectedGen: claimedPartOwnerGen);
+          _installEpochByDir[dirKey] = ++_nextInstallEpoch;
 
-        await partFile.rename(finalFile.path);
-        _releasePartOwnership(dirKey, expectedGen: claimedPartOwnerGen);
-        _installEpochByDir[dirKey] = ++_nextInstallEpoch;
-
-        final installedSource = TallyInstalledSource.fromDownloadSource(
-          prefs.sourceMode,
-        );
-        await _finalizeCommittedModel(
-          token: token,
-          dirKey: dirKey,
-          modelDir: modelDir,
-          finalFile: finalFile,
-          spec: spec,
-          installedSource: installedSource,
-        );
+          final installedSource = TallyInstalledSource.fromDownloadSource(
+            prefs.sourceMode,
+          );
+          await _finalizeCommittedModel(
+            token: token,
+            dirKey: dirKey,
+            modelDir: modelDir,
+            finalFile: finalFile,
+            spec: spec,
+            installedSource: installedSource,
+          );
+        } finally {
+          if (suspended) {
+            _endModelAccessSuspension();
+          }
+        }
         return;
       } on _StorageWriteFailure catch (e) {
         _cancelRequest(cancelToken, 'storage_error');
@@ -3126,33 +3172,38 @@ class TallyModelManager extends ValueNotifier<TallyModelState> {
             return;
           }
 
-          // Pre-commit check: run before-delete hooks if replacing an existing
-          // official file, then re-verify token before atomic same-volume rename.
-          if (await finalFile.exists()) {
-            await _runBeforeDeleteHooks();
-          }
-          if (_isOpStale(token) || _cancelling) {
-            await finishCancelledImport();
-            return;
-          }
+          // Pre-commit check: suspend model access and run before-delete hooks
+          // when replacing an existing official file, keeping load entry points
+          // gated until final state is published (or unwinds).
+          final replacingExisting = await finalFile.exists();
+          var suspended = false;
+          try {
+            if (replacingExisting) {
+              await _beginModelAccessSuspension();
+              suspended = true;
+            }
+            if (_isOpStale(token) || _cancelling) {
+              await finishCancelledImport();
+              return;
+            }
+            await stagingFile.rename(finalFile.path);
+            committed = true;
+            stagingFile = null;
+            _installEpochByDir[dirKey] = ++_nextInstallEpoch;
 
-          // Commit point: atomic rename inside modelDir.
-          // M5a: Do NOT delete `.part` or clear `_partOwnersByDir` here — defer
-          // until backup exclusion succeeds and installation is irreversible so
-          // a post-rename rollback never destroys another instance's `.part`.
-          await stagingFile.rename(finalFile.path);
-          committed = true;
-          stagingFile = null;
-          _installEpochByDir[dirKey] = ++_nextInstallEpoch;
-
-          await _finalizeCommittedModel(
-            token: token,
-            dirKey: dirKey,
-            modelDir: modelDir,
-            finalFile: finalFile,
-            spec: spec,
-            installedSource: TallyInstalledSource.localImport,
-          );
+            await _finalizeCommittedModel(
+              token: token,
+              dirKey: dirKey,
+              modelDir: modelDir,
+              finalFile: finalFile,
+              spec: spec,
+              installedSource: TallyInstalledSource.localImport,
+            );
+          } finally {
+            if (suspended) {
+              _endModelAccessSuspension();
+            }
+          }
         } finally {
           if (stagingFile != null) {
             await _safeDeleteBestEffort(stagingFile);
@@ -3412,34 +3463,67 @@ class TallyModelManager extends ValueNotifier<TallyModelState> {
           final finalFile = _finalFileIn(dir);
           final partFile = _partFileIn(dir);
 
-          final officialRemoved = await _deleteOfficialModelFileSafely(
-            finalFile,
-            token: token,
-          );
-          if (_isOpStale(token)) return false;
-          if (!officialRemoved) {
-            final stillExists = await finalFile.exists();
-            _hasVerifiedPendingBackupExclusion = false;
-            _emitIfCurrent(
-              token,
-              value.copyWith(
-                stage: TallyModelStage.error,
-                bytesPerSecond: 0.0,
-                // Preserve installedFilePath only if the previously verified
-                // file still exists and was already ready; otherwise null.
-                installedFilePath: stillExists && value.isReady
-                    ? finalFile.path
-                    : null,
-                errorKind: TallyModelErrorKind.storageError,
-                errorDetail: 'Failed to delete installed model file',
-              ),
-            );
-            return false;
-          }
-
-          if (await partFile.exists()) {
+          var suspended = false;
+          try {
+            var beforeDeleteOk = true;
             try {
-              await _fileUnlinker(partFile);
+              await _beginModelAccessSuspension();
+              suspended = true;
+            } catch (_) {
+              beforeDeleteOk = false;
+            }
+            if (_isOpStale(token)) return false;
+
+            final officialRemoved = beforeDeleteOk
+                ? await _deleteOfficialModelFileSafely(finalFile, token: token)
+                : false;
+            if (_isOpStale(token)) return false;
+            if (!officialRemoved) {
+              final stillExists = await finalFile.exists();
+              _hasVerifiedPendingBackupExclusion = false;
+              _emitIfCurrent(
+                token,
+                value.copyWith(
+                  stage: TallyModelStage.error,
+                  bytesPerSecond: 0.0,
+                  // Preserve installedFilePath only if the previously verified
+                  // file still exists and was already ready; otherwise null.
+                  installedFilePath: stillExists && value.isReady
+                      ? finalFile.path
+                      : null,
+                  errorKind: TallyModelErrorKind.storageError,
+                  errorDetail: 'Failed to delete installed model file',
+                ),
+              );
+              return false;
+            }
+
+            if (await partFile.exists()) {
+              try {
+                await _fileUnlinker(partFile);
+              } catch (e) {
+                _hasVerifiedPendingBackupExclusion = false;
+                _emitIfCurrent(
+                  token,
+                  value.copyWith(
+                    stage: TallyModelStage.error,
+                    downloadedBytes: 0,
+                    bytesPerSecond: 0.0,
+                    installedFilePath: null,
+                    errorKind: TallyModelErrorKind.storageError,
+                    errorDetail: e.toString(),
+                  ),
+                );
+                return false;
+              }
+            }
+            _partOwnersByDir.remove(dirKey);
+            _ownedPartGenByDir.remove(dirKey);
+
+            // M11: Reclaim any unowned orphan staging files left by interrupted
+            // imports so deleting the model truly frees all disk space.
+            try {
+              await _reclaimOrphanStagingFiles(dir, failOnError: true);
             } catch (e) {
               _hasVerifiedPendingBackupExclusion = false;
               _emitIfCurrent(
@@ -3455,69 +3539,53 @@ class TallyModelManager extends ValueNotifier<TallyModelState> {
               );
               return false;
             }
-          }
-          _partOwnersByDir.remove(dirKey);
-          _ownedPartGenByDir.remove(dirKey);
 
-          // M11: Reclaim any unowned orphan staging files left by interrupted
-          // imports so deleting the model truly frees all disk space.
-          try {
-            await _reclaimOrphanStagingFiles(dir, failOnError: true);
-          } catch (e) {
+            // M7: Files are gone from disk; if clearing persisted preferences
+            // throws, NEVER stay in `ready` — reflect disk reality (null path)
+            // and return false cleanly without throwing.
+            final receiptCleared = await _trySetVerifiedReceipt(null);
+            final sourceCleared = await _trySetInstalledSource(null);
+            if (_isOpStale(token)) return false;
+
             _hasVerifiedPendingBackupExclusion = false;
+            if (!receiptCleared || !sourceCleared) {
+              _emitIfCurrent(
+                token,
+                value.copyWith(
+                  stage: TallyModelStage.error,
+                  downloadedBytes: 0,
+                  bytesPerSecond: 0.0,
+                  installedFilePath: null,
+                  errorKind: TallyModelErrorKind.storageError,
+                  errorDetail: 'Model removed but failed to clear preferences',
+                  preferences: value.preferences.copyWith(
+                    installedSource: null,
+                  ),
+                ),
+              );
+              return false;
+            }
+
             _emitIfCurrent(
               token,
               value.copyWith(
-                stage: TallyModelStage.error,
+                stage: value.stage == TallyModelStage.unsupported
+                    ? TallyModelStage.unsupported
+                    : TallyModelStage.notDownloaded,
                 downloadedBytes: 0,
                 bytesPerSecond: 0.0,
                 installedFilePath: null,
-                errorKind: TallyModelErrorKind.storageError,
-                errorDetail: e.toString(),
-              ),
-            );
-            return false;
-          }
-
-          // M7: Files are gone from disk; if clearing persisted preferences
-          // throws, NEVER stay in `ready` — reflect disk reality (null path)
-          // and return false cleanly without throwing.
-          final receiptCleared = await _trySetVerifiedReceipt(null);
-          final sourceCleared = await _trySetInstalledSource(null);
-          if (_isOpStale(token)) return false;
-
-          _hasVerifiedPendingBackupExclusion = false;
-          if (!receiptCleared || !sourceCleared) {
-            _emitIfCurrent(
-              token,
-              value.copyWith(
-                stage: TallyModelStage.error,
-                downloadedBytes: 0,
-                bytesPerSecond: 0.0,
-                installedFilePath: null,
-                errorKind: TallyModelErrorKind.storageError,
-                errorDetail: 'Model removed but failed to clear preferences',
+                errorKind: null,
+                errorDetail: null,
                 preferences: value.preferences.copyWith(installedSource: null),
               ),
             );
-            return false;
+            return true;
+          } finally {
+            if (suspended) {
+              _endModelAccessSuspension();
+            }
           }
-
-          _emitIfCurrent(
-            token,
-            value.copyWith(
-              stage: value.stage == TallyModelStage.unsupported
-                  ? TallyModelStage.unsupported
-                  : TallyModelStage.notDownloaded,
-              downloadedBytes: 0,
-              bytesPerSecond: 0.0,
-              installedFilePath: null,
-              errorKind: null,
-              errorDetail: null,
-              preferences: value.preferences.copyWith(installedSource: null),
-            ),
-          );
-          return true;
         });
       } catch (e) {
         _hasVerifiedPendingBackupExclusion = false;
@@ -3536,46 +3604,84 @@ class TallyModelManager extends ValueNotifier<TallyModelState> {
     });
   }
 
-  /// Unified safe deletion entry point for the official `.gguf` file (M2/M6).
+  /// Unified safe deletion entry point for the official `.gguf` file (M2/M5/M6).
   ///
-  /// Always invokes all before-delete hooks BEFORE unlinking and never swallows
-  /// hook or unlink failures.
+  /// Always invokes all before-delete hooks BEFORE unlinking, keeps load gates
+  /// suspended until the unlink attempt finishes, and always runs after-delete
+  /// hooks in `finally`.
   Future<bool> _deleteOfficialModelFileSafely(
     File finalFile, {
     int? token,
     bool ignoreStale = false,
   }) async {
+    var suspended = false;
     try {
-      await _runBeforeDeleteHooks();
-    } catch (_) {
-      return false;
-    }
-    if (!ignoreStale && token != null && _isOpStale(token)) return false;
-
-    if (!await finalFile.exists()) {
-      return true;
-    }
-    try {
-      await _fileUnlinker(finalFile);
-      final removed = !await finalFile.exists();
-      if (removed) {
-        final parentKey = _canonicalDirectoryKey(finalFile.parent.path);
-        _installEpochByDir[parentKey] = ++_nextInstallEpoch;
-        if (_verifiedInstallDirKey == parentKey) {
-          _verifiedInstallEpoch = null;
-          _verifiedInstallDirKey = null;
-        }
+      try {
+        await _beginModelAccessSuspension();
+        suspended = true;
+      } catch (_) {
+        return false;
       }
-      return removed;
-    } catch (_) {
-      return false;
+      if (!ignoreStale && token != null && _isOpStale(token)) return false;
+
+      if (!await finalFile.exists()) {
+        return true;
+      }
+      try {
+        await _fileUnlinker(finalFile);
+        final removed = !await finalFile.exists();
+        if (removed) {
+          final parentKey = _canonicalDirectoryKey(finalFile.parent.path);
+          _installEpochByDir[parentKey] = ++_nextInstallEpoch;
+          if (_verifiedInstallDirKey == parentKey) {
+            _verifiedInstallEpoch = null;
+            _verifiedInstallDirKey = null;
+          }
+        }
+        return removed;
+      } catch (_) {
+        return false;
+      }
+    } finally {
+      if (suspended) {
+        _endModelAccessSuspension();
+      }
     }
   }
 
-  Future<void> _runBeforeDeleteHooks() async {
-    final hooks = List<TallyBeforeDeleteHook>.of(_beforeDeleteHooks);
+  /// Enters a reference-counted model-access suspension window.
+  ///
+  /// Only the outermost `0 -> 1` transition runs `_beforeDeleteHooks`, and only
+  /// the matching `1 -> 0` transition in [_endModelAccessSuspension] runs
+  /// `_afterDeleteHooks`. Any runtime created while
+  /// [_modelAccessSuspensionDepth] `> 0` synchronously inherits one suspension
+  /// gate and is released on the `1 -> 0` transition.
+  Future<void> _beginModelAccessSuspension() async {
+    final wasSuspended = _modelAccessSuspensionDepth > 0;
+    _modelAccessSuspensionDepth++;
+    if (wasSuspended) return;
+    try {
+      final hooks = List<TallyBeforeDeleteHook>.of(_beforeDeleteHooks);
+      for (final hook in hooks) {
+        await hook();
+      }
+    } catch (_) {
+      _endModelAccessSuspension();
+      rethrow;
+    }
+  }
+
+  void _endModelAccessSuspension() {
+    if (_modelAccessSuspensionDepth <= 0) return;
+    _modelAccessSuspensionDepth--;
+    if (_modelAccessSuspensionDepth > 0) return;
+    final hooks = List<TallyAfterDeleteHook>.of(_afterDeleteHooks);
     for (final hook in hooks) {
-      await hook();
+      try {
+        hook();
+      } catch (_) {
+        // After-delete cleanup must never mask the deletion outcome.
+      }
     }
   }
 
@@ -3742,11 +3848,23 @@ final tallyModelManagerInstanceProvider = Provider<TallyModelManager>((ref) {
   if (slot != null) {
     return slot.getOrCreate(() {
       final prefs = ref.read(sharedPreferencesProvider);
-      return TallyModelManager(prefs: prefs, autoInitialize: true);
+      return TallyModelManager(
+        prefs: prefs,
+        deviceSupportChecker: DefaultTallyDeviceSupportChecker(
+          circuitBreakerStore: SharedPrefsTallyCircuitBreakerStore(prefs),
+        ),
+        autoInitialize: true,
+      );
     });
   }
   final prefs = ref.watch(sharedPreferencesProvider);
-  final manager = TallyModelManager(prefs: prefs, autoInitialize: true);
+  final manager = TallyModelManager(
+    prefs: prefs,
+    deviceSupportChecker: DefaultTallyDeviceSupportChecker(
+      circuitBreakerStore: SharedPrefsTallyCircuitBreakerStore(prefs),
+    ),
+    autoInitialize: true,
+  );
   ref.onDispose(manager.dispose);
   return manager;
 });

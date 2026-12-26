@@ -5,6 +5,7 @@ import 'package:go_router/go_router.dart';
 import '../../core/widgets/error_view.dart';
 import '../../data/models/account.dart';
 import '../../data/models/journal.dart';
+import '../../data/profiles/ledger_session_token.dart';
 import '../../data/repositories/journal_repository.dart';
 import '../../l10n/l10n.dart';
 import '../../router.dart';
@@ -42,6 +43,7 @@ Future<EntrySaved?> editTransaction(
 }) async {
   final l10n = context.l10n;
   final messenger = ScaffoldMessenger.of(context);
+  final sessionToken = ref.read(ledgerSessionTokenProvider);
   final EditCheck check;
   try {
     check = await checkEditable(ref.read(journalRepositoryProvider), tx);
@@ -51,7 +53,7 @@ Future<EntrySaved?> editTransaction(
     return null;
   }
   onChecked?.call();
-  if (!context.mounted) return null;
+  if (!context.mounted || !sessionToken.isActive) return null;
   if (check.block case final reason?) {
     await showDialog<void>(
       context: context,
@@ -65,23 +67,36 @@ Future<EntrySaved?> editTransaction(
     return null;
   }
   final fit = simpleFitFor(tx, await _accounts(ref));
-  if (!context.mounted) return null;
+  if (!context.mounted || !sessionToken.isActive) return null;
   if (fit != null) {
-    return context.push<EntrySaved>(AppRoutes.newTransaction, extra: EntryPrefill.edit(check.target!, fit));
+    return context.push<EntrySaved>(
+      AppRoutes.newTransactionPrefilled,
+      extra: EntryPrefill.edit(check.target!, fit, sessionToken: sessionToken),
+    );
   }
-  return pushAdvancedEntry(context, AdvancedEntryArgs.edit(check.target!));
+  return pushAdvancedEntry(
+    context,
+    AdvancedEntryArgs.edit(check.target!, sessionToken: sessionToken),
+  );
 }
 
 /// Opens [tx] as a new transaction dated "now" (everything but its
 /// metadata, see [copyBaseOf]) in the matching editor.
 Future<void> copyTransaction(BuildContext context, WidgetRef ref, JournalTransaction tx) async {
+  final sessionToken = ref.read(ledgerSessionTokenProvider);
   final fit = simpleFitFor(tx, await _accounts(ref));
-  if (!context.mounted) return;
+  if (!context.mounted || !sessionToken.isActive) return;
   if (fit != null) {
-    await context.push<EntrySaved>(AppRoutes.newTransaction, extra: EntryPrefill.copy(tx, fit));
+    await context.push<EntrySaved>(
+      AppRoutes.newTransactionPrefilled,
+      extra: EntryPrefill.copy(tx, fit, sessionToken: sessionToken),
+    );
     return;
   }
-  await pushAdvancedEntry(context, AdvancedEntryArgs.copy(tx));
+  await pushAdvancedEntry(
+    context,
+    AdvancedEntryArgs.copy(tx, sessionToken: sessionToken),
+  );
 }
 
 /// Whether the detail offers to delete [item]: a transaction listed with a

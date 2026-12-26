@@ -14,7 +14,7 @@
   },
   "newTransactionTitle": "New transaction",
   "editTransactionTitle": "Edit transaction",
-  "advTitle": "New transaction (advanced)",
+  "advTitle": "Advanced entry",
   "settingsTitle": "Settings",
   "comingSoon": "Coming soon",
   "activeLedger": "Ledger: {name}",
@@ -1092,5 +1092,58 @@
   "tallyErrorChecksumMismatch": "SHA-256 verification failed. The file may be corrupted or modified and was discarded.",
   "tallyErrorStorage": "Could not save the model to device storage.",
   "tallyErrorBackupExclusion": "Could not exclude the model from device backups. Tap retry to apply backup settings.",
-  "tallyErrorFilePick": "Could not read the selected file."
+  "tallyErrorFilePick": "Could not read the selected file.",
+  "tallySmartFillHint": "Quick entry, e.g. \"Coffee 32 CNY\"…",
+  "tallySmartFillPasteTooltip": "Paste from clipboard",
+  "tallySmartFillClipboardEmpty": "Clipboard is empty",
+  "tallySmartFillParseTooltip": "Parse with on-device AI",
+  "tallySmartFillWaitingAccounts": "Waiting for ledger accounts to load…",
+  "tallySmartFillParsing": "Parsing locally…",
+  "tallySmartFillExtracting": "Extracting accounts & amounts…",
+  "tallySmartFillCancelTooltip": "Cancel parsing",
+  "tallySmartFillSmsBadge": "Bank SMS detected",
+  "tallyOnboardingActionTooltip": "On-device AI smart fill",
+  "tallyOnboardingTitle": "Offline AI Smart Fill",
+  "tallyOnboardingBadge": "{model} · {size} · 100% offline",
+  "@tallyOnboardingBadge": {
+    "placeholders": {
+      "model": {
+        "type": "String"
+      },
+      "size": {
+        "type": "String"
+      }
+    }
+  },
+  "tallyOnboardingBody": "Type or paste a sentence, or dictate with your keyboard, to prefill draft entries completely on this device. Nothing is sent to the cloud or saved without your review.",
+  "tallyOnboardingOpenSettings": "Open model settings",
+  "tallyOnboardingDismiss": "Don't show again",
+  "tallyPrefillSummary": "{count, plural, =1{Prefilled 1 field from your input} other{Prefilled {count} fields from your input}}",
+  "@tallyPrefillSummary": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "tallyPrefillUndo": "Undo",
+  "tallyAdvancedPrefillBanner": "Prefilled multi-posting draft from your input. Review the postings before saving.",
+  "tallySentinelUncertain": "Category is ambiguous for this merchant. Please pick a category.",
+  "tallySentinelProposeNew": "No matching category in this ledger (suggested: {account}). Please choose an existing account.",
+  "@tallySentinelProposeNew": {
+    "placeholders": {
+      "account": {
+        "type": "String"
+      }
+    }
+  },
+  "tallySentinelProposeNewNoSuggestion": "No matching category in this ledger. Please choose an existing account.",
+  "tallySentinelInvalidAccount": "Some suggested accounts are not in this ledger. Please choose an existing account.",
+  "tallySentinelFlagged": "Flagged for review. Please verify the category and amount before saving.",
+  "tallySentinelChooseAccount": "Choose account",
+  "tallyNumericAnchorWarning": "Please verify the amount and accounts against your input.",
+  "tallyParseErrorGeneric": "Could not parse this input. Edit it and retry, or continue manually.",
+  "tallyParseErrorMemory": "Not enough available memory for local parsing right now. Retry later or enter manually.",
+  "tallyParseErrorUnavailable": "On-device parsing is unavailable on this device. You can continue entering manually.",
+  "tallyParseErrorRetry": "Retry"
 }

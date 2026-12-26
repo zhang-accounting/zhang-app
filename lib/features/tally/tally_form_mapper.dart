@@ -6,6 +6,7 @@ import '../../data/api/idempotency.dart';
 import '../../data/models/account.dart';
 import '../../data/models/amount.dart';
 import '../../data/models/transaction_request.dart';
+import '../../data/profiles/ledger_session_token.dart';
 import '../account_picker/account_picker_data.dart';
 import '../transaction_new/advanced_draft.dart';
 import '../transaction_new/amount_expression.dart';
@@ -16,6 +17,8 @@ import '../transaction_new/entry_mode.dart';
 import '../transaction_new/transaction_edit.dart';
 import 'tally_models.dart';
 import 'tally_validator.dart';
+
+export 'tally_models.dart' show TallySentinelKind, TallySentinelNotice;
 
 /// Fields populated by Tally on the entry form, used by the UI for subtle
 /// container highlighting and one-tap undo summaries.
@@ -36,51 +39,6 @@ enum TallyFilledField {
   links,
   metas,
   postings,
-}
-
-/// Kind of gentle review notice attached when a sentinel or non-open account
-/// was encountered during mapping.
-enum TallySentinelKind {
-  /// Model returned `__UNCERTAIN__` (ambiguous merchant/input).
-  uncertain,
-
-  /// Model returned `__PROPOSE_NEW__` (no matching open account; see
-  /// [TallySentinelNotice.suggestedAccount]).
-  proposeNew,
-
-  /// Model set `flag == "!"` or `confidence == "low"` without a sentinel.
-  flaggedForReview,
-
-  /// An account not in the open account set was stripped to `null` rather than
-  /// written into the form.
-  invalidAccountStripped,
-}
-
-/// Non-blocking UI hint produced when a draft requires human category choice or
-/// review before saving through the normal `preview -> create` pipeline.
-@immutable
-class TallySentinelNotice {
-  const TallySentinelNotice({
-    required this.kind,
-    this.suggestedAccount,
-    this.note,
-    this.strippedAccounts = const [],
-    this.candidateAccounts = const [],
-  });
-
-  final TallySentinelKind kind;
-
-  /// Proposed Zhang account path when [kind] is [TallySentinelKind.proposeNew].
-  final String? suggestedAccount;
-
-  /// Optional model note explaining uncertainty.
-  final String? note;
-
-  /// Any non-open / hallucinated accounts that were safely stripped to `null`.
-  final List<String> strippedAccounts;
-
-  /// Nearest open accounts from the ledger to offer as quick-pick options.
-  final List<Account> candidateAccounts;
 }
 
 /// Result of mapping a [TallyTransactionIr] into either a simple [EntryForm]
@@ -142,9 +100,17 @@ class TallyAdvancedDraftMapping extends TallyFormMappingResult {
 
   final AdvancedDraft draft;
 
-  /// Builds navigation arguments carrying the exact same [CreateIntent].
-  AdvancedEntryArgs toAdvancedEntryArgs() =>
-      AdvancedEntryArgs(draft: draft, intent: intent);
+  /// Builds navigation arguments carrying the exact same [CreateIntent],
+  /// originating [sessionToken], and any non-blocking review notice.
+  AdvancedEntryArgs toAdvancedEntryArgs({LedgerSessionToken? sessionToken}) =>
+      AdvancedEntryArgs(
+        draft: draft,
+        intent: intent,
+        sessionToken: sessionToken,
+        tallyNotice: sentinelNotice,
+        hasNumericAnchorWarning: warnings.isNotEmpty,
+        fromTallySmartFill: true,
+      );
 }
 
 /// Losslessly maps a [TallyTransactionIr] onto either a simple [EntryForm] or
@@ -324,6 +290,20 @@ TallySimpleFormMapping? _tryMapSimple(
       sentinelNotice: notice,
       warnings: warnings,
     );
+  }
+
+  bool isTransferAccountType(String account) {
+    final type = AccountType.ofAccount(account);
+    return type == AccountType.assets || type == AccountType.liabilities;
+  }
+
+  // Transfer with one closed/missing leg must NOT be misclassified as an
+  // expense or income entry with a missing category; route to AdvancedDraft so
+  // the closed leg stays `account: null` for explicit re-selection.
+  if (isTransferAccountType(source.account) &&
+      isTransferAccountType(target.account) &&
+      (!sourceOpen || !targetOpen)) {
+    return null;
   }
 
   // Case 2: One leg is an open funding account (Assets/Liabilities) and the
