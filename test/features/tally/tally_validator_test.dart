@@ -68,38 +68,57 @@ some reasoning
           '{"account":"Liabilities:CreditCard:Visa","amount":"-15.00","currency":"USD"}],'
           '"tags":[],"links":[],"meta":{},"confidence":"high","suggested_account":null,"note":null}';
 
-      // Arrays (even with log prefixes, trailing tags, or truncation) must be rejected.
-      expect(extractTallyJsonObject('[Log] [$validTxJson]'), isNull);
-      expect(extractTallyJsonObject('[$validTxJson] [done]'), isNull);
-      expect(extractTallyJsonObject('[$validTxJson'), isNull);
-      expect(extractTallyJsonObject('[Log] [$validTxJson'), isNull);
-      expect(extractTallyJsonObject('Here is: [$validTxJson]'), isNull);
+      // Arrays (even with log prefixes, trailing tags, or truncation) and
+      // multiple top-level JSON values (e.g. `J J`, `J [J]`) must be rejected.
+      const escapedTxJson =
+          '{"date":"2026-12-26","time":null,"flag":"*","payee":"Cafe \\"A\\" [1] {2}\\\\","narration":"Coffee",'
+          '"postings":[{"account":"Expenses:Food:DiningOut","amount":"15.00","currency":"USD"},'
+          '{"account":"Liabilities:CreditCard:Visa","amount":"-15.00","currency":"USD"}],'
+          '"tags":[],"links":[],"meta":{},"confidence":"high","suggested_account":null,"note":null}';
 
-      // End-to-end validator also rejects all array/truncated forms.
-      for (final rawText in [
+      for (final rejectedText in [
         '[Log] [$validTxJson]',
         '[$validTxJson] [done]',
         '[$validTxJson',
+        '[Log] [$validTxJson',
         'Here is: [$validTxJson]',
+        '$validTxJson $validTxJson',
+        '$validTxJson\n$validTxJson',
+        '$validTxJson [$validTxJson]',
+        '[Log] $validTxJson $validTxJson [done]',
+        '[Log] $validTxJson [$validTxJson]',
+        '$validTxJson [$validTxJson',
+        '$validTxJson {"date":',
+        '$escapedTxJson $escapedTxJson',
+        '$escapedTxJson [$escapedTxJson]',
+        '[Log] [$escapedTxJson]',
       ]) {
-        final report = validateTallyTransaction(
-          extractTallyJsonObject(rawText),
+        expect(
+          extractTallyJsonObject(rejectedText),
+          isNull,
+          reason: 'extractTallyJsonObject must reject: $rejectedText',
+        );
+        final report = parseAndValidateTallyOutput(
+          rejectedText,
           openAccounts: _sampleAccounts,
           sourceText: 'Cafe 15.00 USD',
         );
-        expect(report.valid, isFalse, reason: 'Must reject $rawText');
+        expect(report.valid, isFalse, reason: 'Must reject $rejectedText');
       }
 
-      // Plain prose or non-JSON log prefixes before a top-level object still pass.
+      // Plain prose or non-JSON log prefixes/suffixes around a unique top-level
+      // object (including escaped quotes, backslashes, and brackets in strings)
+      // still pass.
       for (final rawText in [
         'Here is: $validTxJson',
         '[Log] $validTxJson',
         '[Log] $validTxJson [done]',
+        '[Log] $escapedTxJson [done]',
       ]) {
         final parsed = extractTallyJsonObject(rawText);
         expect(parsed, isNotNull, reason: 'Should parse $rawText');
-        final report = validateTallyTransaction(
-          parsed,
+        final report = parseAndValidateTallyOutput(
+          rawText,
           openAccounts: _sampleAccounts,
           sourceText: 'Cafe 15.00 USD',
         );
@@ -1034,6 +1053,101 @@ some reasoning
               '14.75',
               ['420000192837'],
             ),
+            // Mixed-width thousands grouping with fullwidth comma: full amount
+            // must pass and split fragments must be rejected.
+            (
+              'mixed-width fullwidth comma with yen symbol and decimal',
+              '实付 ￥1，280.50元',
+              'CNY',
+              '1280.50',
+              ['1', '280.50'],
+            ),
+            (
+              'mixed-width fullwidth leading digit + halfwidth trailing group',
+              '合計 １，382円',
+              'JPY',
+              '1382',
+              ['1', '382'],
+            ),
+            (
+              'mixed-width halfwidth leading digit + fullwidth trailing group',
+              '合計 1，３８２円',
+              'JPY',
+              '1382',
+              ['1', '382'],
+            ),
+            (
+              'labeled masked card before mixed-width fullwidth comma amount',
+              '银行卡号 **** 8821 123，456.78元',
+              'CNY',
+              '123456.78',
+              ['8821', '123', '456.78'],
+            ),
+            // Parenthesized and colon-separated card tails (English & CJK).
+            (
+              'VISA Card with parenthesized last-4',
+              'TOTAL 14.75 USD\nVISA Card (4242)',
+              'USD',
+              '14.75',
+              ['4242'],
+            ),
+            (
+              'Card with colon-separated last-4',
+              'TOTAL 14.75 USD\nCard: 4242',
+              'USD',
+              '14.75',
+              ['4242'],
+            ),
+            (
+              'Card with fullwidth colon last-4',
+              'TOTAL 14.75 USD\nCard：4242',
+              'USD',
+              '14.75',
+              ['4242'],
+            ),
+            (
+              'Chinese credit card with halfwidth parens last-4',
+              '信用卡(8821) 消费128.00元',
+              'CNY',
+              '128.00',
+              ['8821'],
+            ),
+            (
+              'Chinese credit card with fullwidth parens last-4',
+              '信用卡（8821）消费128.00元',
+              'CNY',
+              '128.00',
+              ['8821'],
+            ),
+            (
+              'Chinese bank card with colon last-4',
+              '银行卡: 8821，消费128.00元',
+              'CNY',
+              '128.00',
+              ['8821'],
+            ),
+            // Real amount preceding an explicit mask must never be swallowed.
+            (
+              'real amount with yen symbol before card mask',
+              '实付 ¥1280 **** 4242',
+              'CNY',
+              '1280',
+              ['4242'],
+            ),
+            (
+              'real amount after payment label before card mask',
+              '实付 1280 **** 4242',
+              'CNY',
+              '1280',
+              ['4242'],
+            ),
+            (
+              'explicit card-number label with 6-digit BIN before mask',
+              '卡号 622202 **** 8821 实付 ¥1280',
+              'CNY',
+              '1280',
+              ['622202', '8821'],
+            ),
           ];
 
       for (final (name, text, cur, goodAmt, badAmts) in regressions) {
@@ -1060,7 +1174,8 @@ some reasoning
       }
 
       // Reverse protection: real decimal/currency/grouped amounts on the line
-      // after a bare label or mask must never be masked out.
+      // after a bare label or mask, or payment-method amount lines, must never
+      // be masked out.
       final reverseProtections =
           <(String name, String text, String currency, String goodAmount)>[
             (
@@ -1094,10 +1209,40 @@ some reasoning
               '1280',
             ),
             (
-              'bare payment method Card + amount',
+              'bare payment method Card + integer amount with currency',
               'Card 1280 JPY',
               'JPY',
               '1280',
+            ),
+            (
+              'bare payment method Card + dollar amount',
+              'Card \$14.75',
+              'USD',
+              '14.75',
+            ),
+            (
+              'bare payment method Card + decimal amount with currency',
+              'Card 14.75 USD',
+              'USD',
+              '14.75',
+            ),
+            (
+              'Chinese payment method credit card + decimal yuan amount',
+              '信用卡 128.00元',
+              'CNY',
+              '128.00',
+            ),
+            (
+              'Card with colon + integer amount with currency unit',
+              'Card: 1280 JPY',
+              'JPY',
+              '1280',
+            ),
+            (
+              'Card with colon + dollar amount',
+              'Card: \$14.75',
+              'USD',
+              '14.75',
             ),
           ];
 
