@@ -865,10 +865,8 @@ class DynamicLibraryTallyNativeApi implements TallyNativeApi {
   }
 
   @override
-  int destroyEnginesForEpoch(int ownerEpoch) {
-    if (ownerEpoch == 0) return 0;
-    return _engineDestroyForEpoch(ownerEpoch);
-  }
+  int destroyEnginesForEpoch(int ownerEpoch) =>
+      _engineDestroyForEpoch(ownerEpoch);
 
   @override
   int activeEngineCount() => _activeEngineCount();

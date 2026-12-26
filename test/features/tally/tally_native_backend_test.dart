@@ -22,6 +22,11 @@ void _testFakeCancelFlagWriter(Pointer<Int32> flag, int value) {
 /// that do not open a real native `.so` / `.framework`.
 int _testNoOpEpochReclaimer(int ownerEpoch) => 0;
 
+int _testOwnerEpochSeq = 0;
+
+/// Explicit test-only owner epoch allocator for pure-Dart fake worker isolates.
+int _testOwnerEpochAllocator() => ++_testOwnerEpochSeq;
+
 /// Top-level fake native API factory that runs inside a real background
 /// `Isolate` to exercise `IsolateTallyWorkerClient`, cancel-flag ownership,
 /// atomic prefix+generate reconciliation, streaming token ports, and lifecycle
@@ -597,6 +602,7 @@ void main() {
       apiFactory: _createIsolateFakeApi,
       cancelFlagWriter: _testFakeCancelFlagWriter,
       epochReclaimer: _testNoOpEpochReclaimer,
+      ownerEpochAllocator: _testOwnerEpochAllocator,
       disposeTimeout: disposeTimeout,
     );
     final backend = NativeTallyBackend(
@@ -807,6 +813,7 @@ void main() {
         apiFactory: _createIsolateFakeApi,
         cancelFlagWriter: _testFakeCancelFlagWriter,
         epochReclaimer: _testNoOpEpochReclaimer,
+        ownerEpochAllocator: _testOwnerEpochAllocator,
         disposeTimeout: const Duration(milliseconds: 40),
       );
       await worker.load(const TallyEngineConfig(modelPath: '/tmp/tally.gguf'));
@@ -847,6 +854,7 @@ void main() {
         apiFactory: _createIsolateFakeApi,
         cancelFlagWriter: _testFakeCancelFlagWriter,
         epochReclaimer: _testNoOpEpochReclaimer,
+        ownerEpochAllocator: _testOwnerEpochAllocator,
       );
       final infoFuture = worker.runtimeInfo();
       final expectInfoErr = expectLater(
@@ -1545,6 +1553,108 @@ void main() {
     );
 
     test(
+      'manual bindToBackend syncs initial paused state and detach releases '
+      'ownership even when not attached as WidgetsBinding observer',
+      () {
+        TestWidgetsFlutterBinding.ensureInitialized();
+        fakeAsync((async) {
+          // Part 1: manual bindToBackend() with initial paused state immediately
+          // closes the background suspension gate and blocks new loads.
+          final exec1 = _SyncTimerExecutor();
+          final backend1 = NativeTallyBackend(
+            configProvider: () => const TallyEngineConfig(modelPath: '/m.gguf'),
+            executor: exec1,
+          );
+          final pausedController = TallyLifecycleController(
+            backend: backend1,
+            backgroundTaskBridge: _FakeBackgroundTaskBridge(grant: true),
+            lifecycleStateProvider: () => AppLifecycleState.paused,
+            clock: () => async.getClock(DateTime(2026, 12, 26, 12)).now(),
+          );
+          expect(backend1.isBackgroundSuspended, isFalse);
+
+          pausedController.bindToBackend();
+          async.flushMicrotasks();
+          expect(pausedController.isBoundToBackend, isTrue);
+          expect(pausedController.isAttached, isFalse);
+          expect(backend1.isBackgroundSuspended, isTrue);
+
+          TallyInferenceResponse? blockedRes;
+          backend1
+              .infer(buildRequest('sys', 'usr'))
+              .then((r) => blockedRes = r);
+          async.flushMicrotasks();
+          expect(blockedRes?.cancelled, isTrue);
+          expect(exec1.loadCount, 0);
+
+          pausedController.detach();
+          expect(pausedController.isBoundToBackend, isFalse);
+          expect(backend1.isBackgroundSuspended, isTrue);
+          expect(backend1.onActivity, isNull);
+          pausedController.dispose();
+
+          // Part 2: A is attached in foreground; B manually calls bindToBackend
+          // then detach() (without attach); A MUST still control pause & resume.
+          final exec2 = _SyncTimerExecutor();
+          final backend2 = NativeTallyBackend(
+            configProvider: () => const TallyEngineConfig(modelPath: '/m.gguf'),
+            executor: exec2,
+          );
+          final bg = _FakeBackgroundTaskBridge(grant: true);
+
+          final controllerA = TallyLifecycleController(
+            backend: backend2,
+            backgroundTaskBridge: bg,
+            lifecycleStateProvider: () => AppLifecycleState.resumed,
+            clock: () => async.getClock(DateTime(2026, 12, 26, 12)).now(),
+            autoAttach: true,
+          );
+          final controllerB = TallyLifecycleController(
+            backend: backend2,
+            backgroundTaskBridge: bg,
+            lifecycleStateProvider: () => AppLifecycleState.resumed,
+            clock: () => async.getClock(DateTime(2026, 12, 26, 12)).now(),
+          );
+
+          controllerB.bindToBackend();
+          expect(controllerB.isAttached, isFalse);
+          expect(controllerB.isBoundToBackend, isTrue);
+          controllerB.detach();
+          expect(controllerB.isBoundToBackend, isFalse);
+
+          // A now receives pause -> MUST suspend backend and block new loads.
+          controllerA.didChangeAppLifecycleState(AppLifecycleState.paused);
+          async.flushMicrotasks();
+          expect(backend2.isBackgroundSuspended, isTrue);
+
+          TallyInferenceResponse? blockedAfterBDetach;
+          backend2
+              .infer(buildRequest('sys', 'usr'))
+              .then((r) => blockedAfterBDetach = r);
+          async.flushMicrotasks();
+          expect(blockedAfterBDetach?.cancelled, isTrue);
+          expect(exec2.loadCount, 0);
+
+          // A now receives resume -> MUST lift suspension and allow infer.
+          controllerA.didChangeAppLifecycleState(AppLifecycleState.resumed);
+          async.flushMicrotasks();
+          expect(backend2.isBackgroundSuspended, isFalse);
+
+          TallyInferenceResponse? okAfterResume;
+          backend2
+              .infer(buildRequest('sys', 'usr'))
+              .then((r) => okAfterResume = r);
+          async.flushMicrotasks();
+          expect(okAfterResume?.cancelled, isFalse);
+          expect(exec2.loadCount, 1);
+
+          controllerB.dispose();
+          controllerA.dispose();
+        });
+      },
+    );
+
+    test(
       'recreated controllers share monotonic tokens and native task table so '
       'delayed begin reply from disposed controller A never ends controller B',
       () {
@@ -1839,6 +1949,7 @@ void main() {
           apiFactory: _createIsolateFakeApi,
           cancelFlagWriter: _testFakeCancelFlagWriter,
           epochReclaimer: _testNoOpEpochReclaimer,
+          ownerEpochAllocator: _testOwnerEpochAllocator,
         );
         addTearDown(() async {
           await worker.unload();

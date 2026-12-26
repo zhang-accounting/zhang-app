@@ -111,8 +111,6 @@ class IsolateTallyWorkerClient implements TallyRuntimeExecutor {
     this.onWorkerExited,
   });
 
-  static int _fallbackTestEpochSeq = 0;
-
   final String? libraryPath;
   final TallyNativeApiFactory apiFactory;
   final TallyCancelFlagWriter? cancelFlagWriter;
@@ -169,12 +167,9 @@ class IsolateTallyWorkerClient implements TallyRuntimeExecutor {
       }
       return epoch;
     }
-    // Pure-Dart fake test doubles explicitly inject an epochReclaimer; real
-    // native paths (even when an explicit cancelFlagWriter is provided) MUST
-    // allocate globally unique non-zero epochs from the shared native library.
-    if (epochReclaimer != null) {
-      return ++_fallbackTestEpochSeq;
-    }
+    // Always allocate process-wide unique non-zero epochs from the shared
+    // native library whenever no explicit ownerEpochAllocator is supplied,
+    // even if a caller passes a custom/real epochReclaimer.
     final allocator = _resolvedEpochAllocator ??=
         lookupNativeOwnerEpochAllocator(libraryPath: libraryPath);
     final epoch = allocator();

@@ -37,6 +37,7 @@ class TallyLifecycleController with WidgetsBindingObserver {
   }) : _backgroundTaskBridge =
            backgroundTaskBridge ?? MethodChannelTallyBackgroundTaskBridge(),
        _clock = clock ?? DateTime.now,
+       _hasCustomLifecycleStateProvider = lifecycleStateProvider != null,
        _lifecycleStateProvider =
            lifecycleStateProvider ??
            (() => WidgetsBinding.instance.lifecycleState) {
@@ -58,6 +59,7 @@ class TallyLifecycleController with WidgetsBindingObserver {
   final Duration idleUnloadDelay;
   final TallyBackgroundTaskBridge _backgroundTaskBridge;
   final DateTime Function() _clock;
+  final bool _hasCustomLifecycleStateProvider;
   final AppLifecycleState? Function() _lifecycleStateProvider;
 
   /// Unique identity token representing this controller instance when managing
@@ -74,26 +76,53 @@ class TallyLifecycleController with WidgetsBindingObserver {
   int? _activeBgTaskToken;
   bool _isBackgrounded = false;
   bool _attached = false;
+  bool _boundToBackend = false;
   bool _disposed = false;
 
   bool get isAttached => _attached;
+  bool get isBoundToBackend => _boundToBackend;
   bool get isBackgrounded => _isBackgrounded;
   bool get hasPendingBackgroundUnload => _backgroundTimer?.isActive ?? false;
   bool get hasPendingIdleUnload => _idleTimer?.isActive ?? false;
 
+  void _syncLifecycleState(AppLifecycleState? state) {
+    switch (state) {
+      case AppLifecycleState.paused:
+      case AppLifecycleState.hidden:
+      case AppLifecycleState.detached:
+        _onBackgrounded();
+        break;
+      case AppLifecycleState.resumed:
+        _onResumed();
+        break;
+      case AppLifecycleState.inactive:
+      case null:
+        break;
+    }
+  }
+
   /// Explicitly claims ownership of [backend]'s lifecycle gate and activity
-  /// hook. Called automatically by [attach] and may be called directly in
-  /// headless unit tests that drive [didChangeAppLifecycleState] manually.
-  void bindToBackend() {
+  /// hook, and synchronizes against [initialState] (or the injected
+  /// `lifecycleStateProvider` / current `WidgetsBinding` state when attached)
+  /// so manual takeover while backgrounded immediately enforces the gate.
+  void bindToBackend({AppLifecycleState? initialState}) {
     if (_disposed) return;
+    _boundToBackend = true;
     if (backend is NativeTallyBackend) {
       final nativeBackend = backend as NativeTallyBackend;
       nativeBackend.claimLifecycleOwner(_lifecycleOwner);
       nativeBackend.onActivity = _activityCallback;
     }
+    final stateToSync =
+        initialState ??
+        ((_hasCustomLifecycleStateProvider || _attached)
+            ? _lifecycleStateProvider()
+            : null);
+    _syncLifecycleState(stateToSync);
   }
 
   void _unbindBackendIfOwner() {
+    _boundToBackend = false;
     if (backend is NativeTallyBackend) {
       final nativeBackend = backend as NativeTallyBackend;
       // Never lift background suspension on detach/disposal: releasing an old
@@ -115,29 +144,17 @@ class TallyLifecycleController with WidgetsBindingObserver {
     if (_attached || _disposed) return;
     WidgetsBinding.instance.addObserver(this);
     _attached = true;
-    bindToBackend();
-    final currentState = _lifecycleStateProvider();
-    switch (currentState) {
-      case AppLifecycleState.paused:
-      case AppLifecycleState.hidden:
-      case AppLifecycleState.detached:
-        _onBackgrounded();
-        break;
-      case AppLifecycleState.resumed:
-        _onResumed();
-        break;
-      case AppLifecycleState.inactive:
-      case null:
-        break;
-    }
+    bindToBackend(initialState: _lifecycleStateProvider());
   }
 
-  /// Unregisters from [WidgetsBinding.instance] and conditionally releases
-  /// backend ownership without lifting any active background suspension gate.
+  /// Unregisters from [WidgetsBinding.instance] (when attached) and always
+  /// conditionally releases backend ownership by identity without lifting any
+  /// active background suspension gate.
   void detach() {
-    if (!_attached) return;
-    WidgetsBinding.instance.removeObserver(this);
-    _attached = false;
+    if (_attached) {
+      WidgetsBinding.instance.removeObserver(this);
+      _attached = false;
+    }
     _unbindBackendIfOwner();
   }
 

@@ -299,7 +299,7 @@ jobs:
           test -f "$FW" || { echo "::error::Missing embedded tally_llm_native.framework in Runner.app"; exit 1; }
           test -s "$METALLIB" || { echo "::error::Missing precompiled default.metallib in tally_llm_native.framework"; exit 1; }
           for SYM in _tally_abi_version _tally_cancel_flag_set _tally_cancel_flag_get _tally_signal_global_cancel _tally_query_available_memory _tally_available_memory_bytes _tally_alloc_owner_epoch _tally_engine_create _tally_engine_create_with_owner _tally_engine_set_prefix _tally_engine_generate _tally_engine_bind_owner_epoch _tally_engine_destroy_for_epoch _tally_active_engine_count _tally_runtime_info; do
-            nm -gU "$FW" | grep -q "$SYM" || { echo "::error::Missing exported symbol $SYM in $FW"; exit 1; }
+            nm -gU "$FW" | awk '{print $NF}' | grep -Fxq "$SYM" || { echo "::error::Missing exported symbol $SYM in $FW"; exit 1; }
           done
           echo "=== iOS unsigned bundle sizes ==="
           du -sh build/ios/iphoneos/Runner.app

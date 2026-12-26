@@ -49,6 +49,31 @@ Future<void> _runSecondParentIsolateClient(String libraryPath) async {
 Future<void> _spawnSecondParentIsolateClient(String libraryPath) =>
     Isolate.run<void>(() => _runSecondParentIsolateClient(libraryPath));
 
+/// Runs an independent parent isolate client that passes ONLY an explicit real
+/// `epochReclaimer` (omitting `ownerEpochAllocator`) to verify it still draws
+/// globally unique epochs from `tally_alloc_owner_epoch()`.
+Future<void> _runSecondParentIsolateClientWithReclaimer(
+  String libraryPath,
+) async {
+  final clientA = IsolateTallyWorkerClient(
+    libraryPath: libraryPath,
+    epochReclaimer: lookupNativeEpochReclaimer(libraryPath: libraryPath),
+  );
+  try {
+    final info = await clientA.runtimeInfo();
+    if (info.abiVersion != kTallyExpectedAbiVersion) {
+      throw StateError('Unexpected ABI version: ${info.abiVersion}');
+    }
+  } finally {
+    await clientA.dispose();
+  }
+}
+
+Future<void> _spawnSecondParentIsolateClientWithReclaimer(String libraryPath) =>
+    Isolate.run<void>(
+      () => _runSecondParentIsolateClientWithReclaimer(libraryPath),
+    );
+
 class _CrashingRealNativeApi implements TallyNativeApi {
   _CrashingRealNativeApi(
     this._inner, {
@@ -455,6 +480,7 @@ void main() {
 
           api.clearKv(0);
           api.destroyEngine(0);
+          expect(api.destroyEnginesForEpoch(0), -1);
         },
       );
 
@@ -712,6 +738,63 @@ void main() {
           await _spawnSecondParentIsolateClient(libPath);
 
           // Client B's engine MUST still be alive and functional.
+          expect(probeApi.activeEngineCount(), 1);
+          final res = await clientB.infer(
+            systemPrefix: '',
+            prefixHash: '',
+            userSuffix: 'U:1',
+            gbnfGrammar: 'root ::= "{\\"a\\":1}"',
+            maxTokens: 32,
+          );
+          expect(res.cancelled, isFalse);
+          expect(res.text, '{"a":1}');
+
+          await clientB.unload();
+          expect(probeApi.activeEngineCount(), 0);
+        },
+      );
+
+      test(
+        'two independent parent isolates passing only real epochReclaimer '
+        'still allocate unique native epochs and never collide',
+        () async {
+          if (requireRealGguf) {
+            expect(testGgufPath, isNotNull);
+            expect(File(testGgufPath!).existsSync(), isTrue);
+          }
+          if (testGgufPath == null || testGgufPath.isEmpty) return;
+
+          final libPath = nativeLibPath!;
+          final probeApi = DynamicLibraryTallyNativeApi.open(
+            libraryPath: libPath,
+          );
+          expect(probeApi.activeEngineCount(), 0);
+
+          final clientB = IsolateTallyWorkerClient(
+            libraryPath: libPath,
+            epochReclaimer: lookupNativeEpochReclaimer(libraryPath: libPath),
+          );
+          addTearDown(() async {
+            await clientB.unload();
+            await clientB.dispose();
+            expect(clientB.hasExited, isTrue);
+            expect(probeApi.activeEngineCount(), 0);
+          });
+
+          await clientB.load(
+            TallyEngineConfig(
+              modelPath: testGgufPath,
+              nCtx: 256,
+              nBatch: 64,
+              nUbatch: 32,
+              nGpuLayers: 0,
+              minAvailableMemoryBytes: 0,
+            ),
+          );
+          expect(probeApi.activeEngineCount(), 1);
+
+          await _spawnSecondParentIsolateClientWithReclaimer(libPath);
+
           expect(probeApi.activeEngineCount(), 1);
           final res = await clientB.infer(
             systemPrefix: '',
