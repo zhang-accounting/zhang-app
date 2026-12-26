@@ -1,5 +1,9 @@
+import 'dart:convert';
+import 'dart:io';
+
 import 'package:decimal/decimal.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:zhang_app/data/api/idempotency.dart';
 import 'package:zhang_app/features/tally/tally.dart';
 
 const _sampleAccounts = <String>[
@@ -32,6 +36,22 @@ some reasoning
       expect(extractTallyJsonObject('prefix {"a": 1} suffix'), {'a': 1});
       expect(extractTallyJsonObject('not json at all'), isNull);
       expect(extractTallyJsonObject('[1, 2, 3]'), isNull);
+    });
+
+    test('rejects single-element object arrays and preserves <think> inside valid JSON strings', () {
+      expect(extractTallyJsonObject('[{"payee": "Cafe"}]'), isNull);
+      expect(
+        extractTallyJsonObject(
+          '{"payee": "x<think>y</think>z", "narration": "kept"}',
+        ),
+        {'payee': 'x<think>y</think>z', 'narration': 'kept'},
+      );
+      expect(
+        extractTallyJsonObject(
+          '<think>outer</think>\n{"payee": "x<think>inner</think>z"}',
+        ),
+        {'payee': 'x<think>inner</think>z'},
+      );
     });
   });
 
@@ -397,6 +417,404 @@ some reasoning
           'a"b',
         ]),
         ['trip-2026', 'work-lunch', 'a-b'],
+      );
+    });
+
+    test('Gate 1 rejects reserved idempotency-key metadata (including trimmed variants) while keeping normal meta', () {
+      for (final reservedKey in [
+        Idempotency.metaKey,
+        ' ${Idempotency.metaKey} ',
+      ]) {
+        final raw = <String, Object?>{
+          'date': '2026-12-26',
+          'flag': '*',
+          'payee': 'Cafe',
+          'narration': 'Latte',
+          'postings': [
+            {
+              'account': 'Expenses:Food:DiningOut',
+              'amount': '20',
+              'currency': 'CNY',
+            },
+            {
+              'account': 'Assets:Bank:Checking',
+              'amount': '-20',
+              'currency': 'CNY',
+            },
+          ],
+          'meta': {reservedKey: 'injected', 'channel': 'freeform'},
+          'confidence': 'high',
+        };
+        final report = validateTallyTransaction(
+          raw,
+          openAccounts: _sampleAccounts,
+          sourceText: 'Paid 20 at Cafe',
+        );
+        expect(report.valid, isFalse);
+        expect(report.gateResults['schema'], isFalse);
+        expect(report.issues.map((i) => i.code), contains('RESERVED_META_KEY'));
+      }
+    });
+
+    test('Gate 3 rejects 0.01 imbalance on total_price (@@) in both directions while keeping unit_price (@) tolerance', () {
+      final forwardBad = <String, Object?>{
+        'date': '2026-07-10',
+        'flag': '*',
+        'payee': 'Host',
+        'narration': 'Server',
+        'postings': [
+          {
+            'account': 'Expenses:Food:DiningOut',
+            'amount': '100.00',
+            'currency': 'USD',
+            'total_price': {'amount': '725.00', 'currency': 'CNY'},
+          },
+          {
+            'account': 'Liabilities:CreditCard:Visa',
+            'amount': '-725.01',
+            'currency': 'CNY',
+          },
+        ],
+        'confidence': 'high',
+      };
+      final forwardReport = validateTallyTransaction(
+        forwardBad,
+        openAccounts: _sampleAccounts,
+        sourceText: '100.00 USD 725.00 CNY 725.01 CNY',
+      );
+      expect(forwardReport.valid, isFalse);
+      expect(forwardReport.gateResults['balance'], isFalse);
+      expect(
+        forwardReport.issues.map((i) => i.code),
+        contains('UNBALANCED_CURRENCY'),
+      );
+
+      final reverseBad = <String, Object?>{
+        'date': '2026-07-10',
+        'flag': '*',
+        'payee': 'Refund',
+        'narration': 'Server refund',
+        'postings': [
+          {
+            'account': 'Expenses:Food:DiningOut',
+            'amount': '-100.00',
+            'currency': 'USD',
+            'total_price': {'amount': '725.00', 'currency': 'CNY'},
+          },
+          {
+            'account': 'Liabilities:CreditCard:Visa',
+            'amount': '725.01',
+            'currency': 'CNY',
+          },
+        ],
+        'confidence': 'high',
+      };
+      final reverseReport = validateTallyTransaction(
+        reverseBad,
+        openAccounts: _sampleAccounts,
+        sourceText: '100.00 USD 725.00 CNY 725.01 CNY',
+      );
+      expect(reverseReport.valid, isFalse);
+      expect(reverseReport.gateResults['balance'], isFalse);
+
+      final exactReverse = <String, Object?>{
+        'date': '2026-07-10',
+        'flag': '*',
+        'payee': 'Refund',
+        'narration': 'Server refund',
+        'postings': [
+          {
+            'account': 'Expenses:Food:DiningOut',
+            'amount': '-100.00',
+            'currency': 'USD',
+            'total_price': {'amount': '725.00', 'currency': 'CNY'},
+          },
+          {
+            'account': 'Liabilities:CreditCard:Visa',
+            'amount': '725.00',
+            'currency': 'CNY',
+          },
+        ],
+        'confidence': 'high',
+      };
+      expect(
+        validateTallyTransaction(
+          exactReverse,
+          openAccounts: _sampleAccounts,
+          sourceText: '100.00 USD 725.00 CNY',
+        ).valid,
+        isTrue,
+      );
+
+      final unitWithinTol = <String, Object?>{
+        'date': '2026-07-11',
+        'flag': '*',
+        'payee': 'FX',
+        'narration': 'Rounding',
+        'postings': [
+          {
+            'account': 'Assets:Bank:Checking',
+            'amount': '3',
+            'currency': 'USD',
+            'unit_price': {'amount': '3.333', 'currency': 'CNY'},
+          },
+          {'account': 'Assets:Cash:JPY', 'amount': '-10.00', 'currency': 'CNY'},
+        ],
+        'confidence': 'high',
+      };
+      expect(
+        validateTallyTransaction(
+          unitWithinTol,
+          openAccounts: _sampleAccounts,
+          sourceText: '3 USD at 3.333 for 10.00 CNY',
+        ).valid,
+        isTrue,
+      );
+
+      final unitExceedsTol = <String, Object?>{
+        'date': '2026-07-11',
+        'flag': '*',
+        'payee': 'FX',
+        'narration': 'Too far off',
+        'postings': [
+          {
+            'account': 'Assets:Bank:Checking',
+            'amount': '3',
+            'currency': 'USD',
+            'unit_price': {'amount': '3.333', 'currency': 'CNY'},
+          },
+          {'account': 'Assets:Cash:JPY', 'amount': '-10.02', 'currency': 'CNY'},
+        ],
+        'confidence': 'high',
+      };
+      final unitBadReport = validateTallyTransaction(
+        unitExceedsTol,
+        openAccounts: _sampleAccounts,
+        sourceText: '3 USD at 3.333 for 10.02 CNY',
+      );
+      expect(unitBadReport.valid, isFalse);
+      expect(unitBadReport.gateResults['balance'], isFalse);
+    });
+
+    test('Gates 1, 2, and 3 block zero-amount postings with prices and handle 0/-0.00/all-zero', () {
+      final exploitRaw = <String, Object?>{
+        'date': '2026-12-26',
+        'flag': '*',
+        'payee': 'Shop',
+        'narration': '',
+        'postings': [
+          {
+            'account': 'Assets:Bank:Checking',
+            'amount': '-100',
+            'currency': 'CNY',
+          },
+          {
+            'account': 'Expenses:Food:DiningOut',
+            'amount': '0',
+            'currency': 'USD',
+            'total_price': {'amount': '37', 'currency': 'CNY'},
+          },
+          {
+            'account': 'Expenses:Travel:Transit',
+            'amount': '-0.00',
+            'currency': 'USD',
+            'total_price': {'amount': '63', 'currency': 'CNY'},
+          },
+        ],
+        'confidence': 'high',
+      };
+      final fullReport = validateTallyTransaction(
+        exploitRaw,
+        openAccounts: _sampleAccounts,
+        sourceText: 'paid 100',
+      );
+      expect(fullReport.valid, isFalse);
+      expect(fullReport.gateResults['schema'], isFalse);
+      expect(
+        fullReport.issues.map((i) => i.code),
+        contains('ZERO_AMOUNT_WITH_PRICE'),
+      );
+
+      final exploitIr = TallyTransactionIr.fromJson(exploitRaw);
+      final g2 = validateTallyGate2NumericAnchor(exploitIr, 'paid 100');
+      expect(g2.map((i) => i.code), contains('UNANCHORED_TOTAL_PRICE'));
+      final g3 = validateTallyGate3Balance(exploitIr);
+      expect(g3.map((i) => i.code), contains('ZERO_AMOUNT_WITH_PRICE'));
+      expect(g3.map((i) => i.code), contains('UNBALANCED_CURRENCY'));
+
+      final zeroUnitPrice = <String, Object?>{
+        'date': '2026-12-26',
+        'flag': '*',
+        'payee': 'Shop',
+        'narration': '',
+        'postings': [
+          {
+            'account': 'Assets:Bank:Checking',
+            'amount': '-100',
+            'currency': 'CNY',
+          },
+          {
+            'account': 'Expenses:Food:DiningOut',
+            'amount': '100',
+            'currency': 'CNY',
+          },
+          {
+            'account': 'Expenses:Travel:Transit',
+            'amount': '-0.00',
+            'currency': 'USD',
+            'unit_price': {'amount': '7.25', 'currency': 'CNY'},
+          },
+        ],
+        'confidence': 'high',
+      };
+      final zeroUnitReport = validateTallyTransaction(
+        zeroUnitPrice,
+        openAccounts: _sampleAccounts,
+        sourceText: 'paid 100 at 7.25',
+      );
+      expect(zeroUnitReport.valid, isFalse);
+      expect(
+        zeroUnitReport.issues.map((i) => i.code),
+        contains('ZERO_AMOUNT_WITH_PRICE'),
+      );
+
+      final mixedPlainZero = <String, Object?>{
+        'date': '2026-12-26',
+        'flag': '*',
+        'payee': 'Shop',
+        'narration': '',
+        'postings': [
+          {
+            'account': 'Assets:Bank:Checking',
+            'amount': '-100',
+            'currency': 'CNY',
+          },
+          {
+            'account': 'Expenses:Food:DiningOut',
+            'amount': '100',
+            'currency': 'CNY',
+          },
+          {
+            'account': 'Expenses:Travel:Transit',
+            'amount': '0',
+            'currency': 'CNY',
+          },
+        ],
+        'confidence': 'high',
+      };
+      expect(
+        validateTallyTransaction(
+          mixedPlainZero,
+          openAccounts: _sampleAccounts,
+          sourceText: 'paid 100',
+        ).valid,
+        isTrue,
+      );
+
+      final allZero = <String, Object?>{
+        'date': '2026-12-26',
+        'flag': '*',
+        'payee': 'Shop',
+        'narration': '',
+        'postings': [
+          {'account': 'Assets:Bank:Checking', 'amount': '0', 'currency': 'CNY'},
+          {
+            'account': 'Expenses:Food:DiningOut',
+            'amount': '-0.00',
+            'currency': 'CNY',
+          },
+        ],
+        'confidence': 'high',
+      };
+      final allZeroReport = validateTallyTransaction(
+        allZero,
+        openAccounts: _sampleAccounts,
+        sourceText: 'paid 100',
+      );
+      expect(allZeroReport.valid, isFalse);
+      expect(allZeroReport.gateResults['balance'], isFalse);
+      expect(
+        allZeroReport.issues.map((i) => i.code),
+        contains('ZERO_TRANSACTION'),
+      );
+    });
+
+    test('Gate 2 strips labeled receipt/SMS identifiers (fixtures 04, 06, 20) while keeping real totals', () {
+      final bundle = jsonDecode(
+        File('test/fixtures/tally/golden_snapshots_v1.json').readAsStringSync(),
+      ) as Map<String, Object?>;
+      final casesById = <String, Map<String, Object?>>{
+        for (final c in (bundle['cases'] as List).cast<Map<String, Object?>>())
+          c['id'] as String: c,
+      };
+
+      Map<String, Object?> makeTwoLeg(String amount, String currency) => {
+        'date': '2026-12-26',
+        'flag': '*',
+        'payee': 'Merchant',
+        'narration': '',
+        'postings': [
+          {
+            'account': 'Expenses:Food:DiningOut',
+            'amount': amount,
+            'currency': currency,
+          },
+          {
+            'account': 'Liabilities:CreditCard:Visa',
+            'amount': '-$amount',
+            'currency': currency,
+          },
+        ],
+        'confidence': 'high',
+      };
+
+      final cases = <(String id, String badId, String goodTotal, String cur)>[
+        ('04_zh_receipt_ocr_dirty', '420000192837', '62.80', 'CNY'),
+        ('06_en_receipt_ocr_restaurant', '4242', '14.75', 'USD'),
+        ('20_email_sms_bank_notification', '8821', '128.00', 'CNY'),
+      ];
+
+      for (final (id, badId, goodTotal, cur) in cases) {
+        final rawText =
+            ((casesById[id]!['input'] as Map)['raw_text']) as String;
+
+        final badReport = validateTallyTransaction(
+          makeTwoLeg(badId, cur),
+          openAccounts: _sampleAccounts,
+          sourceText: rawText,
+        );
+        expect(
+          badReport.valid,
+          isFalse,
+          reason: '$id should reject identifier $badId as amount',
+        );
+        expect(badReport.gateResults['numeric_anchor'], isFalse);
+        expect(
+          badReport.issues.map((i) => i.code),
+          contains('UNANCHORED_AMOUNT'),
+        );
+
+        final goodReport = validateTallyTransaction(
+          makeTwoLeg(goodTotal, cur),
+          openAccounts: _sampleAccounts,
+          sourceText: rawText,
+        );
+        expect(
+          goodReport.valid,
+          isTrue,
+          reason:
+              '$id should accept real total $goodTotal: ${goodReport.formatFeedback()}',
+        );
+      }
+
+      const sameValueElsewhere = 'VISA **** 4242\nTOTAL USD 4242.00';
+      expect(
+        validateTallyTransaction(
+          makeTwoLeg('4242.00', 'USD'),
+          openAccounts: _sampleAccounts,
+          sourceText: sameValueElsewhere,
+        ).valid,
+        isTrue,
       );
     });
   });

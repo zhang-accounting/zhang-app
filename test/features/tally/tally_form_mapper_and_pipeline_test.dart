@@ -1,13 +1,25 @@
+import 'dart:async';
+import 'dart:convert';
+
 import 'package:decimal/decimal.dart';
+import 'package:dio/dio.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:zhang_app/data/api/idempotency.dart';
+import 'package:zhang_app/data/api/zhang_api_client.dart';
 import 'package:zhang_app/data/models/account.dart';
 import 'package:zhang_app/data/models/amount.dart';
+import 'package:zhang_app/data/models/transaction_request.dart';
+import 'package:zhang_app/data/profiles/server_profile.dart';
+import 'package:zhang_app/data/repositories/journal_repository.dart';
 import 'package:zhang_app/features/tally/tally.dart';
 import 'package:zhang_app/features/transaction_new/advanced_draft.dart';
 import 'package:zhang_app/features/transaction_new/create_intent.dart';
+import 'package:zhang_app/features/transaction_new/entry_form.dart';
 import 'package:zhang_app/features/transaction_new/entry_mode.dart';
 import 'package:zhang_app/features/transaction_new/transaction_builder.dart';
 import 'package:zhang_app/features/transaction_new/transaction_history.dart';
+
+import '../../helpers/fake_adapter.dart';
 
 Account _acct(
   String name, {
@@ -34,9 +46,51 @@ final _ledgerAccounts = <Account>[
   _acct('Expenses:Food:Dining', alias: '正餐'),
   _acct('Expenses:Medical:Dental', alias: '牙科'),
   _acct('Expenses:ClosedCat', status: AccountStatus.close),
+  _acct('Assets:ClosedBank', status: AccountStatus.close),
   _acct('Income:Salary', alias: '工资'),
   _acct('Equity:OpeningBalances'),
 ];
+
+class _FakeIdempotentServer {
+  final seenKeys = <String?>[];
+  final written = <(String?, Map<String, Object?>)>[];
+
+  late final repository = JournalRepository(
+    ZhangApiClient(
+      const ServerProfile(
+        id: 'p',
+        name: 'Test',
+        baseUrl: 'http://127.0.0.1:18012',
+      ),
+      dio: Dio(BaseOptions(baseUrl: 'http://127.0.0.1:18012/api'))
+        ..httpClientAdapter = FakeAdapter(_handle),
+    ),
+  );
+
+  ResponseBody _handle(RequestOptions options) {
+    final key = options.headers[Idempotency.keyHeader] as String?;
+    seenKeys.add(key);
+    final existing = key == null
+        ? -1
+        : written.indexWhere((entry) => entry.$1 == key);
+    if (existing >= 0) {
+      return ResponseBody.fromString(
+        jsonEncode({
+          'data': {'id': 'tx-$existing', 'version': 'v-$existing'},
+        }),
+        200,
+        headers: {
+          Headers.contentTypeHeader: [Headers.jsonContentType],
+          'Idempotency-Replayed': ['true'],
+        },
+      );
+    }
+    written.add((key, (options.data as Map).cast<String, Object?>()));
+    return jsonResponse({
+      'data': {'id': 'tx-${written.length - 1}', 'version': 'v-0'},
+    });
+  }
+}
 
 void main() {
   final today = DateTime(2026, 12, 26, 10, 30);
@@ -465,6 +519,232 @@ void main() {
         contains(AdvancedIssue.accountMissing),
       );
     });
+
+    test('strips reserved idempotency-key metadata so CreateIntent.create sends intent.key on retries', () async {
+      // Case 1: Only reserved idempotency-key in meta -> stripped, still sends intent.key twice.
+      final intent1 = CreateIntent();
+      const irOnlyReserved = TallyTransactionIr(
+        date: '2026-12-26',
+        flag: '*',
+        payee: '瑞幸咖啡',
+        narration: '美式',
+        postings: [
+          TallyPostingIr(
+            account: 'Expenses:Food:Coffee',
+            amount: '15',
+            currency: 'CNY',
+          ),
+          TallyPostingIr(
+            account: 'Assets:WeChat',
+            amount: '-15',
+            currency: 'CNY',
+          ),
+        ],
+        meta: {Idempotency.metaKey: 'test'},
+        confidence: 'high',
+      );
+      final mapped1 = mapTallyIrToDraft(
+        irOnlyReserved,
+        accounts: _ledgerAccounts,
+        today: today,
+        intent: intent1,
+      );
+      final CreateTransactionRequest req1;
+      if (mapped1 is TallySimpleFormMapping) {
+        req1 = buildTransactionRequest(
+          EntryDraft(
+            mode: mapped1.form.mode,
+            amount: mapped1.form.amount.value,
+            commodity: mapped1.form.commodity,
+            datetime: mapped1.form.date ?? today,
+            categoryChosen: mapped1.form.category != null,
+            categoryAccount: mapped1.form.categoryAccount,
+            funding: mapped1.form.funding,
+            payee: mapped1.payee,
+            narration: mapped1.narration,
+            tags: mapped1.form.tags,
+          ),
+        );
+      } else {
+        req1 = buildAdvancedRequest(
+          (mapped1 as TallyAdvancedDraftMapping).draft,
+          now: today,
+        );
+      }
+      expect(req1.metas.any((m) => m.key == Idempotency.metaKey), isFalse);
+      final server1 = _FakeIdempotentServer();
+      final first = await mapped1.intent.create(server1.repository, req1);
+      final second = await mapped1.intent.create(server1.repository, req1);
+      expect(first.written.replayed, isFalse);
+      expect(second.written.replayed, isTrue);
+      expect(server1.written, hasLength(1));
+      expect(server1.seenKeys, [intent1.key, intent1.key]);
+
+      // Case 2: Reserved key alongside normal meta -> strips reserved key, preserves normal meta.
+      final intent2 = CreateIntent();
+      const irMixedMeta = TallyTransactionIr(
+        date: '2026-12-26',
+        flag: '*',
+        payee: '瑞幸咖啡',
+        narration: '美式',
+        postings: [
+          TallyPostingIr(
+            account: 'Expenses:Food:Coffee',
+            amount: '15',
+            currency: 'CNY',
+          ),
+          TallyPostingIr(
+            account: 'Assets:WeChat',
+            amount: '-15',
+            currency: 'CNY',
+          ),
+        ],
+        meta: {' idempotency-key ': 'spoof', 'channel': 'receipt_ocr'},
+        confidence: 'high',
+      );
+      final mapped2 = mapTallyIrToDraft(
+        irMixedMeta,
+        accounts: _ledgerAccounts,
+        today: today,
+        intent: intent2,
+      ) as TallyAdvancedDraftMapping;
+      expect(mapped2.draft.metas, [const Meta('channel', 'receipt_ocr')]);
+      final req2 = buildAdvancedRequest(mapped2.draft, now: today);
+      final server2 = _FakeIdempotentServer();
+      await mapped2.intent.create(server2.repository, req2);
+      await mapped2.intent.create(server2.repository, req2);
+      expect(server2.written, hasLength(1));
+      expect(server2.seenKeys, [intent2.key, intent2.key]);
+    });
+
+    test('unresolved funding leg (sentinel or closed) routes to AdvancedDraft instead of silent resolveFunding fallback', () {
+      final openNames = [
+        for (final a in _ledgerAccounts)
+          if (a.isOpen) a.name,
+      ];
+      bool isOpen(String name) => openNames.contains(name);
+      final historyIndex = SuggestionIndex.build([
+        HistoryEntry(
+          datetime: DateTime(2026, 12, 20),
+          payee: '瑞幸咖啡',
+          postings: [
+            HistoryPosting('Expenses:Food:Coffee', Decimal.parse('16'), 'CNY'),
+            HistoryPosting('Assets:WeChat', Decimal.parse('-16'), 'CNY'),
+          ],
+        ),
+      ]);
+
+      // Confirm that an EntryForm with funding == null would silently resolve
+      // to a default account both with and without history.
+      const formWithNullFunding = EntryForm(
+        mode: EntryMode.expense,
+        category: 'Expenses:Food',
+        subcategory: 'Expenses:Food:Coffee',
+        funding: null,
+      );
+      expect(
+        resolveFunding(
+          formWithNullFunding,
+          isOpen: isOpen,
+          index: SuggestionIndex.empty,
+          openAccounts: openNames,
+        ),
+        isNotNull,
+      );
+      expect(
+        resolveFunding(
+          formWithNullFunding,
+          isOpen: isOpen,
+          index: historyIndex,
+          openAccounts: openNames,
+        ),
+        'Assets:WeChat',
+      );
+
+      // Therefore, any unresolved funding leg (sentinel or closed) MUST route
+      // to AdvancedDraft with account == null so accountMissing blocks saving.
+      for (final badFunding in [
+        tallyUncertainAccount,
+        tallyProposeNewAccount,
+        'Assets:ClosedBank',
+        'Assets:NonExistent',
+      ]) {
+        final ir = TallyTransactionIr(
+          date: '2026-12-26',
+          flag: '!',
+          payee: 'Cafe',
+          postings: [
+            const TallyPostingIr(
+              account: 'Expenses:Food:Coffee',
+              amount: '10',
+              currency: 'CNY',
+            ),
+            TallyPostingIr(account: badFunding, amount: '-10', currency: 'CNY'),
+          ],
+          confidence: 'low',
+          suggestedAccount: badFunding == tallyProposeNewAccount
+              ? 'Assets:Cash:Wallet'
+              : null,
+        );
+        final mapped = mapTallyIrToDraft(
+          ir,
+          accounts: _ledgerAccounts,
+          today: today,
+          intent: CreateIntent(),
+        );
+        expect(
+          mapped,
+          isA<TallyAdvancedDraftMapping>(),
+          reason:
+              'Unresolved funding $badFunding must not silently fall back via EntryForm',
+        );
+        final adv = mapped as TallyAdvancedDraftMapping;
+        expect(adv.draft.postings[0].account, 'Expenses:Food:Coffee');
+        expect(adv.draft.postings[1].account, isNull);
+        expect(
+          validateAdvanced(adv.draft),
+          contains(AdvancedIssue.accountMissing),
+        );
+        expect(adv.sentinelNotice, isNotNull);
+      }
+    });
+
+    test('preserves flag="!" for non-sentinel transactions via AdvancedDraft round-trip', () {
+      final intent = CreateIntent();
+      const flaggedIr = TallyTransactionIr(
+        date: '2026-12-26',
+        flag: '!',
+        payee: 'Market',
+        narration: 'Check receipt',
+        postings: [
+          TallyPostingIr(
+            account: 'Expenses:Food:Dining',
+            amount: '50',
+            currency: 'CNY',
+          ),
+          TallyPostingIr(
+            account: 'Assets:WeChat',
+            amount: '-50',
+            currency: 'CNY',
+          ),
+        ],
+        confidence: 'medium',
+      );
+
+      final result = mapTallyIrToDraft(
+        flaggedIr,
+        accounts: _ledgerAccounts,
+        today: today,
+        intent: intent,
+      );
+      expect(result, isA<TallyAdvancedDraftMapping>());
+      final adv = result as TallyAdvancedDraftMapping;
+      expect(adv.draft.flag, TransactionFlag.pending);
+      expect(adv.sentinelNotice?.kind, TallySentinelKind.flaggedForReview);
+
+      final request = buildAdvancedRequest(adv.draft, now: today);
+      expect(request.flag, TransactionFlag.pending);
+    });
   });
 
   group('FakeTallyBackend and end-to-end contract pipeline', () {
@@ -551,6 +831,68 @@ void main() {
       );
       expect(outcome.isCancelled, isTrue);
       expect(outcome.hasDraft, isFalse);
+    });
+
+    test('async unload during in-flight infer keeps backend unloaded and invalidates stale completion', () async {
+      final completer = Completer<String>();
+      final backend = FakeTallyBackend(handler: (_) => completer.future);
+
+      final futureOutcome = runTallyContractPipeline(
+        backend: backend,
+        rawText: '微信买咖啡 20',
+        accounts: _ledgerAccounts,
+        today: today,
+        intent: CreateIntent(),
+        defaultCurrency: 'CNY',
+      );
+
+      // Let warmUp + infer reach the awaited handler.
+      await Future<void>.delayed(Duration.zero);
+      expect(backend.status, TallyBackendStatus.busy);
+
+      await backend.unload();
+      expect(backend.status, TallyBackendStatus.unloaded);
+
+      completer.complete(
+        '{"date": "2026-12-26", "time": null, "flag": "*", "payee": "Cafe", '
+        '"narration": "", "postings": ['
+        '{"account": "Expenses:Food:Coffee", "amount": "20", "currency": "CNY"}, '
+        '{"account": "Assets:WeChat", "amount": "-20", "currency": "CNY"}], '
+        '"tags": [], "links": [], "meta": {}, "confidence": "high", '
+        '"suggested_account": null, "note": null}',
+      );
+
+      final outcome = await futureOutcome;
+      expect(outcome.isCancelled, isTrue);
+      expect(outcome.hasDraft, isFalse);
+      expect(backend.status, TallyBackendStatus.unloaded);
+    });
+
+    test('per-request cancellation token is isolated across sequential/overlapping requests', () async {
+      final c1 = Completer<String>();
+      final c2 = Completer<String>();
+      var call = 0;
+      final backend = FakeTallyBackend(
+        handler: (_) => (++call == 1) ? c1.future : c2.future,
+      );
+
+      final req = TallyInferenceRequest(
+        prompt: buildTallyChatMlPrompt(systemPrompt: 'sys', userPrompt: 'usr'),
+      );
+
+      final f1 = backend.infer(req);
+      await backend.cancel();
+
+      // Starting request 2 must NOT reset request 1's cancellation state or inherit it.
+      final f2 = backend.infer(req);
+      c1.complete('{"ok": 1}');
+      c2.complete('{"ok": 2}');
+
+      final r1 = await f1;
+      final r2 = await f2;
+      expect(r1.cancelled, isTrue);
+      expect(r2.cancelled, isFalse);
+      expect(r2.rawOutput, '{"ok": 2}');
     });
   });
 }

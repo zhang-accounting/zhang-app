@@ -176,7 +176,8 @@ class FakeTallyBackend implements TallyInferenceBackend {
   TallyBackendStatus _status = TallyBackendStatus.unloaded;
   String? _warmedPrefix;
   String? _warmedPrefixHash;
-  bool _cancelRequested = false;
+  int _sessionGeneration = 0;
+  _FakeRequestToken? _activeRequest;
 
   /// Recorded diagnostics for test assertions.
   final List<TallyInferenceRequest> recordedRequests = [];
@@ -219,11 +220,25 @@ class FakeTallyBackend implements TallyInferenceBackend {
     void Function(String token)? onToken,
   }) async {
     recordedRequests.add(request);
-    _cancelRequested = false;
+    final generation = _sessionGeneration;
+    final token = _FakeRequestToken();
+    _activeRequest = token;
     final cacheHit =
         _warmedPrefixHash == request.prompt.systemPrefixHash &&
         _status == TallyBackendStatus.ready;
     _status = TallyBackendStatus.busy;
+
+    bool isStaleOrCancelled() =>
+        token.cancelled || _sessionGeneration != generation;
+
+    TallyInferenceResponse cancelledResponse([String partial = '']) =>
+        TallyInferenceResponse(
+          rawOutput: partial,
+          promptTokens: request.prompt.fullPrompt.length ~/ 4,
+          completionTokens: partial.length ~/ 4,
+          prefixCacheHit: cacheHit,
+          cancelled: true,
+        );
 
     try {
       final String output;
@@ -237,17 +252,13 @@ class FakeTallyBackend implements TallyInferenceBackend {
         );
       }
 
+      if (isStaleOrCancelled()) return cancelledResponse();
+
       if (tokenChunkSize > 0) {
         final buf = StringBuffer();
         for (var i = 0; i < output.length; i += tokenChunkSize) {
-          if (_cancelRequested) {
-            return TallyInferenceResponse(
-              rawOutput: buf.toString(),
-              promptTokens: request.prompt.fullPrompt.length ~/ 4,
-              completionTokens: buf.length ~/ 4,
-              prefixCacheHit: cacheHit,
-              cancelled: true,
-            );
+          if (isStaleOrCancelled()) {
+            return cancelledResponse(buf.toString());
           }
           final end = (i + tokenChunkSize < output.length)
               ? i + tokenChunkSize
@@ -259,19 +270,13 @@ class FakeTallyBackend implements TallyInferenceBackend {
             await Future<void>.delayed(perTokenDelay);
           }
         }
-      } else if (!_cancelRequested && onToken != null && output.isNotEmpty) {
+      } else if (!isStaleOrCancelled() &&
+          onToken != null &&
+          output.isNotEmpty) {
         onToken(output);
       }
 
-      if (_cancelRequested) {
-        return TallyInferenceResponse(
-          rawOutput: '',
-          promptTokens: request.prompt.fullPrompt.length ~/ 4,
-          completionTokens: 0,
-          prefixCacheHit: cacheHit,
-          cancelled: true,
-        );
-      }
+      if (isStaleOrCancelled()) return cancelledResponse();
 
       return TallyInferenceResponse(
         rawOutput: output,
@@ -283,13 +288,19 @@ class FakeTallyBackend implements TallyInferenceBackend {
         cancelled: false,
       );
     } finally {
-      _status = TallyBackendStatus.ready;
+      if (identical(_activeRequest, token)) {
+        _activeRequest = null;
+      }
+      if (_sessionGeneration == generation &&
+          _status != TallyBackendStatus.unloaded) {
+        _status = TallyBackendStatus.ready;
+      }
     }
   }
 
   @override
   Future<void> cancel() async {
-    _cancelRequested = true;
+    _activeRequest?.cancelled = true;
   }
 
   @override
@@ -302,8 +313,15 @@ class FakeTallyBackend implements TallyInferenceBackend {
   @override
   Future<void> unload() async {
     unloadCount++;
+    _sessionGeneration++;
+    _activeRequest?.cancelled = true;
+    _activeRequest = null;
     _warmedPrefix = null;
     _warmedPrefixHash = null;
     _status = TallyBackendStatus.unloaded;
   }
+}
+
+class _FakeRequestToken {
+  bool cancelled = false;
 }

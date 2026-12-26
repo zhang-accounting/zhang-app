@@ -112,10 +112,7 @@ PreparedTallyRequest prepareTallyInference({
     defaultFunding: defaultFundingAccount,
   );
 
-  final examples = <TallyFewShotExample>[
-    for (var i = 0; i < history.length; i++)
-      TallyFewShotExample.fromHistoryEntry(history[i], entryId: 'hist-$i'),
-  ];
+  final examples = buildTallyFewShotExamplesFromHistory(history);
 
   final usedPruning = openNames.toSet().length > maxInlineAccounts;
   final candidateAccounts = recallTallyAccounts(
@@ -222,10 +219,21 @@ Future<TallyPipelineOutcome> runTallyContractPipeline({
     onToken: onToken,
   );
 
-  if (response.cancelled) {
+  if (response.cancelled || backend.status == TallyBackendStatus.unloaded) {
+    final cancelledResp = response.cancelled
+        ? response
+        : TallyInferenceResponse(
+            rawOutput: '',
+            promptTokens: response.promptTokens,
+            completionTokens: 0,
+            ttftMs: response.ttftMs,
+            latencyMs: response.latencyMs,
+            prefixCacheHit: response.prefixCacheHit,
+            cancelled: true,
+          );
     return TallyPipelineOutcome(
       prepared: prepared,
-      response: response,
+      response: cancelledResp,
       validation: const TallyValidationReport(
         valid: false,
         issues: [],

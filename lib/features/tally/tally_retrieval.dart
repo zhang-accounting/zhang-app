@@ -456,8 +456,8 @@ List<TallyFewShotMatch> retrieveTallyFewShot(
   final matches = <TallyFewShotMatch>[];
   for (var i = 0; i < history.length; i++) {
     final entry = history[i];
-    if (activeSet != null && entry.targetAccounts.isNotEmpty) {
-      if (!entry.targetAccounts.every(activeSet.contains)) continue;
+    if (activeSet != null && !_entryAccountsAreActive(entry, activeSet)) {
+      continue;
     }
 
     final textSim = _cosineCounter(qTextFeats, textFeats[i], idf);
@@ -493,6 +493,54 @@ List<TallyFewShotMatch> retrieveTallyFewShot(
   return matches.take(topK).toList(growable: false);
 }
 
+/// Checks whether a cached [HistoryEntry] can be reconstructed into a valid,
+/// balanced few-shot example (at least 2 postings, non-empty accounts and
+/// commodities, non-zero, and exact per-currency balance to 0).
+bool isValidTallyHistoryExample(HistoryEntry entry) {
+  if (entry.postings.length < 2) return false;
+  final sums = <String, Decimal>{};
+  var allZero = true;
+  for (final p in entry.postings) {
+    if (p.account.trim().isEmpty || p.commodity.trim().isEmpty) return false;
+    if (p.number != Decimal.zero) allZero = false;
+    sums[p.commodity] = (sums[p.commodity] ?? Decimal.zero) + p.number;
+  }
+  if (allZero) return false;
+  return sums.values.every((residual) => residual == Decimal.zero);
+}
+
+/// Converts valid, balanced [HistoryEntry] items into [TallyFewShotExample]s,
+/// skipping incomplete or unbalanced entries (e.g. cross-currency or
+/// auto-balanced entries whose price/leg is not carried in [HistoryEntry]).
+List<TallyFewShotExample> buildTallyFewShotExamplesFromHistory(
+  List<HistoryEntry> history,
+) => [
+  for (var i = 0; i < history.length; i++)
+    if (isValidTallyHistoryExample(history[i]))
+      TallyFewShotExample.fromHistoryEntry(history[i], entryId: 'hist-$i'),
+];
+
+bool _entryAccountsAreActive(TallyFewShotExample entry, Set<String> activeSet) {
+  if (entry.sourceAccount.isNotEmpty &&
+      !activeSet.contains(entry.sourceAccount)) {
+    return false;
+  }
+  if (entry.targetAccounts.isNotEmpty &&
+      !entry.targetAccounts.every(activeSet.contains)) {
+    return false;
+  }
+  final postings = entry.irDict?['postings'];
+  if (postings is List) {
+    for (final item in postings) {
+      if (item is Map) {
+        final acct = item['account'];
+        if (acct is String && !activeSet.contains(acct)) return false;
+      }
+    }
+  }
+  return true;
+}
+
 /// Convenience wrapper that builds [TallyFewShotExample]s directly from
 /// `transactionHistoryProvider` [HistoryEntry] items and retrieves Top-K
 /// high-similarity matches.
@@ -508,10 +556,7 @@ List<TallyFewShotMatch> retrieveTallyFewShotFromHistory(
   double minScore = tallyDefaultFewShotMinScore,
 }) {
   if (history.isEmpty || topK <= 0) return const [];
-  final examples = <TallyFewShotExample>[
-    for (var i = 0; i < history.length; i++)
-      TallyFewShotExample.fromHistoryEntry(history[i], entryId: 'hist-$i'),
-  ];
+  final examples = buildTallyFewShotExamplesFromHistory(history);
   return retrieveTallyFewShot(
     queryText,
     examples,
@@ -716,5 +761,5 @@ String? resolveTallySourceAccount(
       fundingAccounts.any((a) => a.name == defaultFunding)) {
     return defaultFunding;
   }
-  return defaultFunding;
+  return null;
 }

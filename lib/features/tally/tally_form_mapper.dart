@@ -2,6 +2,7 @@ import 'package:decimal/decimal.dart';
 import 'package:flutter/foundation.dart';
 
 import '../../core/utils/dates.dart';
+import '../../data/api/idempotency.dart';
 import '../../data/models/account.dart';
 import '../../data/models/amount.dart';
 import '../../data/models/transaction_request.dart';
@@ -221,7 +222,10 @@ TallySimpleFormMapping? _tryMapSimple(
   required List<TallyValidationIssue> warnings,
 }) {
   if (ir.postings.length != 2) return null;
-  if (ir.links.isNotEmpty || ir.meta.isNotEmpty) return null;
+  final hasNonReservedMeta = ir.meta.keys.any(
+    (k) => k.trim() != Idempotency.metaKey,
+  );
+  if (ir.links.isNotEmpty || hasNonReservedMeta) return null;
 
   final a = ir.postings[0];
   final b = ir.postings[1];
@@ -251,6 +255,10 @@ TallySimpleFormMapping? _tryMapSimple(
 
   // Case 1: Both legs are real open accounts.
   if (sourceOpen && targetOpen) {
+    // Preserve explicit pending flag ('!') losslessly in AdvancedDraft so the
+    // simple form does not silently reset it to '*'.
+    if (ir.flag != TransactionFlag.complete) return null;
+
     final sourceType = AccountType.ofAccount(source.account);
     final targetType = AccountType.ofAccount(target.account);
     EntryMode? mode;
@@ -292,7 +300,7 @@ TallySimpleFormMapping? _tryMapSimple(
       form = form.withCategoryAccount(categoryAcct, tree);
     }
 
-    final notice = (ir.flag == '!' || ir.confidence == 'low')
+    final notice = ir.confidence == 'low'
         ? TallySentinelNotice(
             kind: TallySentinelKind.flaggedForReview,
             suggestedAccount: ir.suggestedAccount,
@@ -401,47 +409,9 @@ TallySimpleFormMapping? _tryMapSimple(
     );
   }
 
-  // Case 3: Category leg is open (Expenses/Income) but funding leg was invalid
-  // or a sentinel — still safely representable on the simple form with
-  // funding cleared to null.
-  if (targetOpen &&
-      AccountType.ofAccount(target.account) == AccountType.expenses &&
-      !sourceOpen) {
-    final tree = CategoryTree.fromAccounts(accounts, AccountType.expenses);
-    if (tree.locate(target.account) != null) {
-      final form = EntryForm(
-        mode: EntryMode.expense,
-        amount: AmountExpression.number(absAmount),
-        commodity: commodity,
-        funding: null,
-        fundingExplicit: false,
-        date: mappedDate,
-        tags: List.unmodifiable(normalizedTags),
-      ).withCategoryAccount(target.account, tree);
-      return TallySimpleFormMapping(
-        form: form,
-        payee: ir.payee,
-        narration: ir.narration,
-        intent: intent,
-        changedFields: _diffSimpleFields(
-          previousForm: previousForm,
-          nextForm: form,
-          previousPayee: previousPayee,
-          nextPayee: ir.payee,
-          previousNarration: previousNarration,
-          nextNarration: ir.narration,
-        ),
-        sentinelNotice: _buildNotice(
-          ir: ir,
-          accounts: accounts,
-          strippedAccounts: strippedAccounts,
-          searchTypes: const {AccountType.assets, AccountType.liabilities},
-        ),
-        warnings: warnings,
-      );
-    }
-  }
-
+  // Unresolved funding legs (sentinel, closed, or non-existent) intentionally
+  // fall through to AdvancedDraft so `accountMissing` blocks submission rather
+  // than letting `resolveFunding` silently substitute a default account.
   return null;
 }
 
@@ -471,8 +441,11 @@ TallyAdvancedDraftMapping _mapToAdvanced(
       ),
   ];
 
+  // Strip the reserved `idempotency-key` metadata key so model output can never
+  // disable CreateIntent's Idempotency-Key request header.
   final metas = <Meta>[
-    for (final entry in ir.meta.entries) Meta(entry.key, entry.value),
+    for (final entry in ir.meta.entries)
+      if (entry.key.trim() != Idempotency.metaKey) Meta(entry.key, entry.value),
   ];
 
   final draft = AdvancedDraft(

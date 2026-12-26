@@ -175,18 +175,60 @@ void main() {
       expect(matches, isEmpty);
     });
 
-    test(
-      'filters out historical entries targeting closed/non-active accounts',
-      () {
-        final matches = retrieveTallyFewShotFromHistory(
+    test('filters out historical entries targeting closed/non-active accounts, closed source accounts, or unbalanced postings', () {
+      final matchesClosedTarget = retrieveTallyFewShotFromHistory(
+        '瑞幸咖啡 生椰拿铁 16.5',
+        history,
+        sourceAccount: 'Assets:WeChat',
+        activeAccounts: const ['Assets:WeChat', 'Expenses:Food:Dining'],
+      );
+      expect(matchesClosedTarget, isEmpty);
+
+      final matchesClosedSource = retrieveTallyFewShotFromHistory(
+        '瑞幸咖啡 生椰拿铁 16.5',
+        history,
+        sourceAccount: 'Assets:Bank:CMB',
+        activeAccounts: const ['Expenses:Food:Coffee', 'Assets:Bank:CMB'],
+      );
+      expect(matchesClosedSource, isEmpty);
+
+      final brokenHistory = [
+        HistoryEntry(
+          datetime: DateTime(2026, 12, 24),
+          payee: '瑞幸咖啡',
+          narration: '生椰拿铁',
+          postings: [
+            HistoryPosting(
+              'Expenses:Food:Coffee',
+              Decimal.parse('16.50'),
+              'CNY',
+            ),
+            HistoryPosting('Assets:WeChat', Decimal.parse('-15.00'), 'CNY'),
+          ],
+        ),
+        HistoryEntry(
+          datetime: DateTime(2026, 12, 25),
+          payee: '瑞幸咖啡',
+          narration: '生椰拿铁',
+          postings: [
+            HistoryPosting(
+              'Expenses:Food:Coffee',
+              Decimal.parse('16.50'),
+              'CNY',
+            ),
+          ],
+        ),
+      ];
+      expect(
+        retrieveTallyFewShotFromHistory(
           '瑞幸咖啡 生椰拿铁 16.5',
-          history,
+          brokenHistory,
           sourceAccount: 'Assets:WeChat',
-          activeAccounts: const ['Assets:WeChat', 'Expenses:Food:Dining'],
-        );
-        expect(matches, isEmpty);
-      },
-    );
+          activeAccounts: const ['Expenses:Food:Coffee', 'Assets:WeChat'],
+        ),
+        isEmpty,
+      );
+    });
   });
 
   group('resolveTallySourceAccount', () {
@@ -223,7 +265,7 @@ void main() {
         ),
         'Assets:Bank:CMB',
       );
-      // Unmentioned funding falls back to defaultFunding.
+      // Unmentioned funding falls back to open defaultFunding.
       expect(
         resolveTallySourceAccount(
           '买咖啡 20',
@@ -231,6 +273,23 @@ void main() {
           defaultFunding: 'Assets:Bank:CMB',
         ),
         'Assets:Bank:CMB',
+      );
+      // Closed or nonexistent defaultFunding must return null rather than leaking.
+      expect(
+        resolveTallySourceAccount(
+          '买咖啡 20',
+          accounts,
+          defaultFunding: 'Assets:OldCard',
+        ),
+        isNull,
+      );
+      expect(
+        resolveTallySourceAccount(
+          '买咖啡 20',
+          accounts,
+          defaultFunding: 'Assets:DoesNotExist',
+        ),
+        isNull,
       );
     });
   });

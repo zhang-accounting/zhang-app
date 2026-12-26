@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'package:decimal/decimal.dart';
 import 'package:flutter/foundation.dart';
 
+import '../../data/api/idempotency.dart';
 import '../transaction_new/transaction_builder.dart';
 import 'tally_models.dart';
 
@@ -32,8 +33,8 @@ const _knownPostingKeys = <String>{
 
 const _knownPriceKeys = <String>{'amount', 'currency'};
 
-final _thinkBlockRe = RegExp(
-  r'<think>.*?</think>\s*',
+final _leadingThinkBlockRe = RegExp(
+  r'^(?:\s*<think>.*?</think>\s*)+',
   dotAll: true,
   caseSensitive: false,
 );
@@ -54,6 +55,22 @@ final _dateSpanRe = RegExp(
   r'(?<!\d)(?:\d{4}[-/.年]\d{1,2}[-/.月]\d{1,2}日?|\d{1,2}月\d{1,2}日|\d{4}-\d{2})(?!\d)',
 );
 final _timeSpanRe = RegExp(r'(?<!\d)\d{1,2}:\d{2}(?::\d{2})?(?!\d)');
+// Contextually labeled receipt/card/transaction identifiers that must not be
+// mistaken for transaction amounts (real amounts with the same digits
+// elsewhere in the text remain untouched).
+final _maskedCardSpanRe = RegExp(
+  r'(?:\*{2,}|[Xx]{4,}|[•●]{2,})\s*[-]?\s*\d{3,6}(?!\d)',
+);
+final _labeledCardSpanRe = RegExp(
+  r'(?:(?:尾号|卡号|后四位|後四位|下4桁|カード番号)\s*[:#]?\s*\d{3,}(?!\d)'
+  r'|\b(?:ending\s+in|last\s*4(?:\s*digits?)?|card\s*(?:no\.?|#|number)?)\s*[:#]?\s*\d{4,}(?!\d))',
+  caseSensitive: false,
+);
+final _labeledRefIdSpanRe = RegExp(
+  r'(?:(?:微信支付流水号|支付宝流水号|交易单号|商户单号|订单号|订单编号|流水号|参考号|授权码|凭证号|小票号|发票号|发票代码|发票号码|终端号|商户号|伝票番号|取引番号|注文番号|領収書番号|照会番号|承認番号|登録番号|店舗番号|レジ番号)\s*[:#]?\s*[A-Za-z]*\d[\d-]*'
+  r'|\b(?:order|receipt|invoice|ref(?:erence)?|trans(?:action)?|tx|trx|auth(?:orization)?|approval|trace|terminal|merchant|store|check|ticket|confirmation|seq(?:uence)?)\s*(?:no\.?|num(?:ber)?|id|#)\s*[:#]?\s*[A-Za-z]*\d[\d-]*)',
+  caseSensitive: false,
+);
 final _percentRe = RegExp(r'(\d+(?:\.\d+)?)\s*%');
 final _numberTokenRe = RegExp(
   r'(?<![A-Za-z0-9_.])(?:\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?)(?![A-Za-z0-9_.])',
@@ -149,30 +166,51 @@ class TallyValidationReport {
   }
 }
 
-/// Strips stray `<think>` tags or markdown fences and decodes a JSON object,
-/// matching `zhang_ai.llm.extract_json_object`.
+/// Decodes a JSON object from raw model output, falling back to stripping
+/// outer `<think>` blocks, markdown code fences, or surrounding prose only
+/// when direct JSON decoding fails.
+///
+/// Valid non-object JSON (such as a JSON array) is rejected rather than
+/// unwrapped, and `<think>` text inside valid JSON string values is preserved
+/// verbatim.
 Map<String, Object?>? extractTallyJsonObject(String text) {
-  var cleaned = text.replaceAll(_thinkBlockRe, '').trim();
-  cleaned = cleaned.replaceAll(_codeFenceRe, '').trim();
+  final trimmed = text.trim();
+  if (trimmed.isEmpty) return null;
 
-  Map<String, Object?>? tryDecode(String candidate) {
-    try {
-      final decoded = jsonDecode(candidate);
-      if (decoded is Map<String, Object?>) return decoded;
-      if (decoded is Map) return decoded.cast<String, Object?>();
-      return null;
-    } on FormatException {
-      return null;
-    }
+  Map<String, Object?>? decodeObjectStrict(String candidate) {
+    final decoded = jsonDecode(candidate);
+    if (decoded is Map<String, Object?>) return decoded;
+    if (decoded is Map) return decoded.cast<String, Object?>();
+    return null;
   }
 
-  final direct = tryDecode(cleaned);
-  if (direct != null) return direct;
+  // First try parsing the full text as strict JSON without mutating content.
+  try {
+    return decodeObjectStrict(trimmed);
+  } on FormatException {
+    // Fall through to outer wrapper stripping.
+  }
+
+  var cleaned = trimmed.replaceFirst(_leadingThinkBlockRe, '').trim();
+  cleaned = cleaned.replaceAll(_codeFenceRe, '').trim();
+  cleaned = cleaned.replaceFirst(_leadingThinkBlockRe, '').trim();
+
+  try {
+    return decodeObjectStrict(cleaned);
+  } on FormatException {
+    // Fall through to outer brace extraction.
+  }
+
+  if (cleaned.startsWith('[')) return null;
 
   final start = cleaned.indexOf('{');
   final end = cleaned.lastIndexOf('}');
   if (start != -1 && end > start) {
-    return tryDecode(cleaned.substring(start, end + 1));
+    try {
+      return decodeObjectStrict(cleaned.substring(start, end + 1));
+    } on FormatException {
+      return null;
+    }
   }
   return null;
 }
@@ -389,7 +427,18 @@ bool _isValidCalendarDate(String dateStr) {
     for (final entry in metaVal.entries) {
       final mk = entry.key;
       final mv = entry.value;
-      if (mk is! String || !_metaKeyRe.hasMatch(mk)) {
+      final isReservedKey = mk is String && mk.trim() == Idempotency.metaKey;
+      if (isReservedKey) {
+        issues.add(
+          TallyValidationIssue(
+            gate: 'schema',
+            code: 'RESERVED_META_KEY',
+            message:
+                "Metadata key '${Idempotency.metaKey}' is reserved for request idempotency.",
+            path: 'meta.$mk',
+          ),
+        );
+      } else if (mk is! String || !_metaKeyRe.hasMatch(mk)) {
         issues.add(
           TallyValidationIssue(
             gate: 'schema',
@@ -409,7 +458,7 @@ bool _isValidCalendarDate(String dateStr) {
           ),
         );
       }
-      if (mk is String && mv is String) {
+      if (mk is String && !isReservedKey && mv is String) {
         parsedMeta[mk] = mv;
       }
     }
@@ -521,6 +570,18 @@ bool _isValidCalendarDate(String dateStr) {
           code: 'CONFLICTING_PRICES',
           message:
               "Posting cannot specify both 'unit_price' and 'total_price'.",
+          path: pPath,
+        ),
+      );
+    }
+    if (decAmount != null &&
+        decAmount == Decimal.zero &&
+        (unitPriceRaw != null || totalPriceRaw != null)) {
+      issues.add(
+        TallyValidationIssue(
+          gate: 'schema',
+          code: 'ZERO_AMOUNT_WITH_PRICE',
+          message: 'Posting with zero amount cannot specify unit_price or total_price.',
           path: pPath,
         ),
       );
@@ -710,6 +771,9 @@ extractTallySourceNumbers(String sourceText) {
   final normalized = _normalizeNumericNfkc(sourceText);
   var cleaned = normalized.replaceAll(_dateSpanRe, ' ');
   cleaned = cleaned.replaceAll(_timeSpanRe, ' ');
+  cleaned = cleaned.replaceAll(_maskedCardSpanRe, ' ');
+  cleaned = cleaned.replaceAll(_labeledCardSpanRe, ' ');
+  cleaned = cleaned.replaceAll(_labeledRefIdSpanRe, ' ');
 
   final percents = <Decimal>{};
   for (final match in _percentRe.allMatches(cleaned)) {
@@ -906,66 +970,68 @@ List<TallyValidationIssue> validateTallyGate2NumericAnchor(
   for (var idx = 0; idx < ir.postings.length; idx++) {
     final p = ir.postings[idx];
     final absAmt = Decimal.parse(p.amount).abs();
-    if (absAmt == Decimal.zero) continue;
+    if (absAmt > Decimal.zero) {
+      final isDirect = sourceNums.contains(absAmt);
+      final isDerived = derivedNums.contains(absAmt);
 
-    final isDirect = sourceNums.contains(absAmt);
-    final isDerived = derivedNums.contains(absAmt);
-
-    var isLegSum = false;
-    if (!isDirect && !isDerived && allowDerived) {
-      final sameCur = [
-        for (final pair in perCurrencyAmounts[p.currency]!)
-          if (pair.$1 != idx) pair.$2,
-      ];
-      if (sameCur.isNotEmpty &&
-          sameCur.every((x) => allAnchored.contains(x.abs()))) {
-        var sum = Decimal.zero;
-        for (final x in sameCur) {
-          sum += x;
+      var isLegSum = false;
+      if (!isDirect && !isDerived && allowDerived) {
+        final sameCur = [
+          for (final pair in perCurrencyAmounts[p.currency]!)
+            if (pair.$1 != idx) pair.$2,
+        ];
+        if (sameCur.isNotEmpty &&
+            sameCur.every((x) => allAnchored.contains(x.abs()))) {
+          var sum = Decimal.zero;
+          for (final x in sameCur) {
+            sum += x;
+          }
+          if (sum.abs() == absAmt) isLegSum = true;
         }
-        if (sum.abs() == absAmt) isLegSum = true;
       }
-    }
 
-    var isFxConverted = false;
-    if (!isDirect && !isDerived && !isLegSum && allowDerived) {
-      for (final other in ir.postings) {
-        final otherAmt = Decimal.parse(other.amount).abs();
-        if (other.unitPrice != null &&
-            other.unitPrice!.currency == p.currency) {
-          final up = Decimal.parse(other.unitPrice!.amount);
-          if (allAnchored.contains(otherAmt) && allAnchored.contains(up)) {
-            if (_quantizeDecimalCandidates(otherAmt * up).contains(absAmt)) {
+      var isFxConverted = false;
+      if (!isDirect && !isDerived && !isLegSum && allowDerived) {
+        for (final other in ir.postings) {
+          final otherAmt = Decimal.parse(other.amount).abs();
+          if (otherAmt == Decimal.zero) continue;
+          if (other.unitPrice != null &&
+              other.unitPrice!.currency == p.currency) {
+            final up = Decimal.parse(other.unitPrice!.amount);
+            if (allAnchored.contains(otherAmt) && allAnchored.contains(up)) {
+              if (_quantizeDecimalCandidates(otherAmt * up).contains(absAmt)) {
+                isFxConverted = true;
+                break;
+              }
+            }
+          }
+          if (other.totalPrice != null &&
+              other.totalPrice!.currency == p.currency) {
+            final tp = Decimal.parse(other.totalPrice!.amount);
+            if (allAnchored.contains(tp) && absAmt == tp) {
               isFxConverted = true;
               break;
             }
           }
         }
-        if (other.totalPrice != null &&
-            other.totalPrice!.currency == p.currency) {
-          final tp = Decimal.parse(other.totalPrice!.amount);
-          if (allAnchored.contains(tp) && absAmt == tp) {
-            isFxConverted = true;
-            break;
-          }
-        }
+      }
+
+      if (isDirect) {
+        anchoredDirectCount++;
+      } else if (!isDerived && !isLegSum && !isFxConverted) {
+        issues.add(
+          TallyValidationIssue(
+            gate: 'numeric_anchor',
+            code: 'UNANCHORED_AMOUNT',
+            message:
+                "Amount '${p.amount}' (${p.currency}) is not anchored to any number in source text.",
+            path: 'postings[$idx].amount',
+          ),
+        );
       }
     }
 
-    if (isDirect) {
-      anchoredDirectCount++;
-    } else if (!isDerived && !isLegSum && !isFxConverted) {
-      issues.add(
-        TallyValidationIssue(
-          gate: 'numeric_anchor',
-          code: 'UNANCHORED_AMOUNT',
-          message:
-              "Amount '${p.amount}' (${p.currency}) is not anchored to any number in source text.",
-          path: 'postings[$idx].amount',
-        ),
-      );
-    }
-
+    // Independently validate price annotations even when posting amount is 0.
     if (p.unitPrice != null) {
       final up = Decimal.parse(p.unitPrice!.amount);
       if (!sourceNums.contains(up) &&
@@ -1050,21 +1116,35 @@ List<TallyValidationIssue> validateTallyGate3Balance(
   final fxCurrencies = <String>{};
   var allZero = true;
 
-  for (final p in ir.postings) {
+  for (var idx = 0; idx < ir.postings.length; idx++) {
+    final p = ir.postings[idx];
     final amt = Decimal.parse(p.amount);
-    if (amt != Decimal.zero) allZero = false;
+    if (amt == Decimal.zero) {
+      if (p.unitPrice != null || p.totalPrice != null) {
+        issues.add(
+          TallyValidationIssue(
+            gate: 'balance',
+            code: 'ZERO_AMOUNT_WITH_PRICE',
+            message: 'Zero-amount posting cannot carry a conversion price.',
+            path: 'postings[$idx]',
+          ),
+        );
+      }
+      continue;
+    }
+    allZero = false;
 
     if (p.unitPrice != null) {
       final converted = amt * Decimal.parse(p.unitPrice!.amount);
       final cur = p.unitPrice!.currency;
       buckets[cur] = (buckets[cur] ?? Decimal.zero) + converted;
+      // Only unit-price (@) conversions introduce rounding tolerance.
       fxCurrencies.add(cur);
     } else if (p.totalPrice != null) {
       final tp = Decimal.parse(p.totalPrice!.amount);
-      final signedTp = amt >= Decimal.zero ? tp : -tp;
+      final signedTp = amt > Decimal.zero ? tp : -tp;
       final cur = p.totalPrice!.currency;
       buckets[cur] = (buckets[cur] ?? Decimal.zero) + signedTp;
-      fxCurrencies.add(cur);
     } else {
       buckets[p.currency] = (buckets[p.currency] ?? Decimal.zero) + amt;
     }
