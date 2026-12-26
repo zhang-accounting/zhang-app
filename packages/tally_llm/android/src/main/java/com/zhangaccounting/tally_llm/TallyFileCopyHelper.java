@@ -1,19 +1,30 @@
 package com.zhangaccounting.tally_llm;
 
+import java.io.Closeable;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.LongSupplier;
 
 /**
- * Pure-Java file copy and single-reply helper for {@link TallyLlmPlugin}.
+ * Pure-Java file copy, stream interruption, and engine-generation-guarded
+ * single-reply helper for {@link TallyLlmPlugin}.
  *
- * <p>Guarantees that all {@code InputStream} and {@code OutputStream} resources
- * exit their {@code try-with-resources} scopes BEFORE any result is delivered,
- * deletes temporary files on every failure or cancellation path, and enforces
- * at-most-once callback delivery.
+ * <p>Guarantees:
+ * <ul>
+ *   <li>All {@code InputStream} and {@code OutputStream} resources completely
+ *       exit {@code try-with-resources} BEFORE any outcome is decided.</li>
+ *   <li>Blocking reads are interrupted on detach/cancel by closing the active
+ *       stream references immediately.</li>
+ *   <li>Jobs remain tracked until main-thread delivery completes; if the
+ *       engine detaches between background completion and main-thread
+ *       execution, the temporary file is deleted and the detached {@code Result}
+ *       is never invoked.</li>
+ * </ul>
  */
 final class TallyFileCopyHelper {
 
@@ -27,6 +38,11 @@ final class TallyFileCopyHelper {
   @FunctionalInterface
   interface OutputStreamFactory {
     OutputStream open(File file) throws IOException;
+  }
+
+  @FunctionalInterface
+  interface MainThreadDispatcher {
+    void post(Runnable action);
   }
 
   interface CopyCallback {
@@ -78,15 +94,23 @@ final class TallyFileCopyHelper {
     }
   }
 
-  /** Tracks an active or queued copy job through a single completion point. */
+  /**
+   * Tracks an active, queued, or awaiting-main-thread-delivery copy job until
+   * main-thread delivery finishes or engine detachment invalidates it (M8).
+   */
   static final class ActiveCopyJob {
     final File tempFile;
+    final long engineGeneration;
     final AtomicBoolean cancelled = new AtomicBoolean(false);
+
     private final AtomicBoolean replied = new AtomicBoolean(false);
+    private final AtomicReference<InputStream> activeInput = new AtomicReference<>();
+    private final AtomicReference<OutputStream> activeOutput = new AtomicReference<>();
     private final CopyCallback callback;
 
-    ActiveCopyJob(File tempFile, CopyCallback callback) {
+    ActiveCopyJob(File tempFile, long engineGeneration, CopyCallback callback) {
       this.tempFile = tempFile;
+      this.engineGeneration = engineGeneration;
       this.callback = callback;
     }
 
@@ -94,13 +118,67 @@ final class TallyFileCopyHelper {
       return cancelled.get();
     }
 
-    /** Delivers [outcome] at most once; cleans up temp file if already cancelled. */
-    void deliverOnce(CopyOutcome outcome) {
+    void attachInput(InputStream input) {
+      activeInput.set(input);
+      if (cancelled.get()) {
+        closeQuietly(activeInput.getAndSet(null));
+      }
+    }
+
+    void attachOutput(OutputStream output) {
+      activeOutput.set(output);
+      if (cancelled.get()) {
+        closeQuietly(activeOutput.getAndSet(null));
+      }
+    }
+
+    void clearStreams() {
+      activeInput.set(null);
+      activeOutput.set(null);
+    }
+
+    /**
+     * Posts final delivery to [dispatcher] while keeping the job tracked until
+     * [onMainSettled] runs on the main thread (M8).
+     */
+    void dispatchToMain(
+        CopyOutcome outcome,
+        MainThreadDispatcher dispatcher,
+        LongSupplier currentEngineGeneration,
+        Runnable onMainSettled) {
+      // If already cancelled or engine generation already changed before post,
+      // clean up immediately without invoking a detached callback.
+      if (cancelled.get() || currentEngineGeneration.getAsLong() != engineGeneration) {
+        deleteQuietly(tempFile);
+        replied.set(true);
+        if (onMainSettled != null) {
+          onMainSettled.run();
+        }
+        return;
+      }
+
+      dispatcher.post(
+          () -> {
+            try {
+              if (cancelled.get() || currentEngineGeneration.getAsLong() != engineGeneration) {
+                deleteQuietly(tempFile);
+                replied.set(true);
+                return;
+              }
+              deliverOnceOnMain(outcome);
+            } finally {
+              if (onMainSettled != null) {
+                onMainSettled.run();
+              }
+            }
+          });
+    }
+
+    /** Direct synchronous single-reply delivery for callers already on main thread. */
+    void deliverOnceOnMain(CopyOutcome outcome) {
       if (cancelled.get()) {
         deleteQuietly(tempFile);
-        if (replied.compareAndSet(false, true)) {
-          callback.onError("DETACHED", "Plugin detached before selected file could be copied");
-        }
+        replied.set(true);
         return;
       }
       if (!replied.compareAndSet(false, true)) {
@@ -119,11 +197,17 @@ final class TallyFileCopyHelper {
       }
     }
 
-    /** Marks the job cancelled (e.g. on engine detach), removes temp file, and replies once. */
-    void cancelAndCleanup(String code, String message) {
+    /**
+     * Invalidates the job on engine detach: interrupts any blocked stream
+     * reads by closing active streams, deletes the temp file, and optionally
+     * replies with an error if [notifyCallback] is true (false on detach).
+     */
+    void cancelAndCleanup(String code, String message, boolean notifyCallback) {
       cancelled.set(true);
+      closeQuietly(activeInput.getAndSet(null));
+      closeQuietly(activeOutput.getAndSet(null));
       deleteQuietly(tempFile);
-      if (replied.compareAndSet(false, true)) {
+      if (replied.compareAndSet(false, true) && notifyCallback) {
         callback.onError(code, message);
       }
     }
@@ -135,13 +219,13 @@ final class TallyFileCopyHelper {
       InputStreamSupplier inputSupplier,
       File tempFile,
       long maxBytes,
-      AtomicBoolean cancelled) {
+      ActiveCopyJob job) {
     return copyStreamToTempFile(
         inputSupplier,
         file -> new FileOutputStream(file),
         tempFile,
         maxBytes,
-        cancelled);
+        job);
   }
 
   static CopyOutcome copyStreamToTempFile(
@@ -149,10 +233,10 @@ final class TallyFileCopyHelper {
       OutputStreamFactory outputFactory,
       File tempFile,
       long maxBytes,
-      AtomicBoolean cancelled) {
+      ActiveCopyJob job) {
     boolean tooLarge = false;
     boolean openFailed = false;
-    boolean wasCancelled = cancelled != null && cancelled.get();
+    boolean wasCancelled = job != null && job.isCancelled();
     String failureMessage = null;
 
     if (!wasCancelled) {
@@ -161,36 +245,56 @@ final class TallyFileCopyHelper {
           openFailed = true;
           failureMessage = "Unable to open selected document stream";
         } else {
-          long totalCopied = 0L;
-          byte[] buffer = new byte[CHUNK_SIZE];
-          try (OutputStream output = outputFactory.open(tempFile)) {
-            int read;
-            while ((read = input.read(buffer)) != -1) {
-              if (cancelled != null && cancelled.get()) {
-                wasCancelled = true;
-                break;
-              }
-              totalCopied += read;
-              if (maxBytes > 0L && totalCopied > maxBytes) {
-                tooLarge = true;
-                break;
-              }
-              output.write(buffer, 0, read);
+          if (job != null) {
+            job.attachInput(input);
+            if (job.isCancelled()) {
+              wasCancelled = true;
             }
-            if (!tooLarge && !wasCancelled) {
-              output.flush();
-              if (output instanceof FileOutputStream) {
-                ((FileOutputStream) output).getFD().sync();
+          }
+          if (!wasCancelled) {
+            long totalCopied = 0L;
+            byte[] buffer = new byte[CHUNK_SIZE];
+            try (OutputStream output = outputFactory.open(tempFile)) {
+              if (job != null) {
+                job.attachOutput(output);
+                if (job.isCancelled()) {
+                  wasCancelled = true;
+                }
+              }
+              if (!wasCancelled) {
+                int read;
+                while ((read = input.read(buffer)) != -1) {
+                  if (job != null && job.isCancelled()) {
+                    wasCancelled = true;
+                    break;
+                  }
+                  totalCopied += read;
+                  if (maxBytes > 0L && totalCopied > maxBytes) {
+                    tooLarge = true;
+                    break;
+                  }
+                  output.write(buffer, 0, read);
+                }
+                if (!tooLarge && !wasCancelled) {
+                  output.flush();
+                  if (output instanceof FileOutputStream) {
+                    ((FileOutputStream) output).getFD().sync();
+                  }
+                }
               }
             }
           }
         }
       } catch (Exception e) {
         failureMessage = e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName();
+      } finally {
+        if (job != null) {
+          job.clearStreams();
+        }
       }
     }
 
-    if (cancelled != null && cancelled.get()) {
+    if (job != null && job.isCancelled()) {
       wasCancelled = true;
     }
 
@@ -213,6 +317,15 @@ final class TallyFileCopyHelper {
       return CopyOutcome.copyFailed(failureMessage);
     }
     return CopyOutcome.success(tempFile);
+  }
+
+  static void closeQuietly(Closeable closeable) {
+    if (closeable == null) return;
+    try {
+      closeable.close();
+    } catch (Exception ignored) {
+      // Best-effort interruption/cleanup.
+    }
   }
 
   static void deleteQuietly(File file) {

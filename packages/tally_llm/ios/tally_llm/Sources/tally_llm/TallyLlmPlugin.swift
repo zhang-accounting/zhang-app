@@ -203,21 +203,27 @@ private final class TallyStorageChannelHandler: NSObject,
         return
       }
       if self.pendingPickResult != nil {
-        // Recover cleanly if a previously tracked picker was already dismissed
-        // without triggering a delegate callback.
-        if let existing = self.activePicker,
-          existing.presentingViewController == nil && !existing.isBeingPresented
-        {
-          self.finishPendingPick(for: existing, value: nil)
-        } else {
-          result(
-            FlutterError(
-              code: "PENDING_PICK",
-              message: "A file picker session is already active",
-              details: nil
+        // Recover cleanly if a previously tracked picker was deallocated or
+        // dismissed without triggering a delegate callback.
+        if let existing = self.activePicker {
+          if existing.presentingViewController == nil && !existing.isBeingPresented {
+            self.finishPendingPick(for: existing, value: nil)
+          } else {
+            result(
+              FlutterError(
+                code: "PENDING_PICK",
+                message: "A file picker session is already active",
+                details: nil
+              )
             )
-          )
-          return
+            return
+          }
+        } else {
+          // Weak picker reference already deallocated without callback.
+          let stale = self.pendingPickResult
+          self.pendingPickResult = nil
+          self.pendingPickMaxBytes = nil
+          stale?(nil)
         }
       }
 
@@ -418,8 +424,9 @@ private final class TallyStorageChannelHandler: NSObject,
     return callback
   }
 
-  /// Returns the top-most presentable view controller strictly from a
-  /// `.foregroundActive` `UIWindowScene`, rejecting controllers mid-transition.
+  /// Returns the top-most presentable view controller strictly from the key
+  /// window of a `.foregroundActive` `UIWindowScene`, rejecting controllers
+  /// mid-transition.
   private func activeForegroundPresenter() -> UIViewController? {
     let activeScenes = UIApplication.shared.connectedScenes
       .compactMap { $0 as? UIWindowScene }
@@ -429,8 +436,7 @@ private final class TallyStorageChannelHandler: NSObject,
       return nil
     }
 
-    let visibleWindows = scene.windows.filter { !$0.isHidden }
-    guard let window = visibleWindows.first(where: { $0.isKeyWindow }) ?? visibleWindows.first,
+    guard let window = scene.windows.first(where: { $0.isKeyWindow && !$0.isHidden }),
       var controller = window.rootViewController
     else {
       return nil

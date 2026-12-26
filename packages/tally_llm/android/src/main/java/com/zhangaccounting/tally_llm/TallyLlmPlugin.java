@@ -20,7 +20,8 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
-import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 
 import io.flutter.embedding.engine.plugins.FlutterPlugin;
 import io.flutter.embedding.engine.plugins.activity.ActivityAware;
@@ -34,9 +35,10 @@ import io.flutter.plugin.common.PluginRegistry;
  *
  * <p>Provides zero-third-party-dependency document picking via
  * {@link Intent#ACTION_OPEN_DOCUMENT} and a no-op {@code excludeFromBackup}
- * matching the iOS storage bridge. All background copy jobs are tracked to a
- * single atomic completion point so replies are sent at most once and temporary
- * files are cleaned up on errors or engine detachment.
+ * matching the iOS storage bridge. All background copy jobs are tracked
+ * through main-thread delivery against a monotonic {@code engineGeneration}
+ * so detaching mid-copy or mid-post interrupts blocked streams, deletes
+ * undelivered temporary copies, and never invokes a detached {@code Result}.
  */
 public final class TallyLlmPlugin
     implements FlutterPlugin,
@@ -50,6 +52,7 @@ public final class TallyLlmPlugin
   private final Handler mainHandler = new Handler(Looper.getMainLooper());
   private final Object jobsLock = new Object();
   private final Set<TallyFileCopyHelper.ActiveCopyJob> activeCopyJobs = new HashSet<>();
+  private final AtomicLong engineGeneration = new AtomicLong(0L);
 
   private ExecutorService ioExecutor;
   private Context applicationContext;
@@ -61,6 +64,7 @@ public final class TallyLlmPlugin
 
   @Override
   public void onAttachedToEngine(FlutterPluginBinding binding) {
+    engineGeneration.incrementAndGet();
     applicationContext = binding.getApplicationContext();
     ioExecutor = Executors.newSingleThreadExecutor();
     storageChannel = new MethodChannel(binding.getBinaryMessenger(), STORAGE_CHANNEL);
@@ -69,23 +73,17 @@ public final class TallyLlmPlugin
 
   @Override
   public void onDetachedFromEngine(FlutterPluginBinding binding) {
+    // M8: Advance engine generation first so any queued main-thread runnable
+    // immediately discards its result and deletes its temp file.
+    engineGeneration.incrementAndGet();
+
     if (storageChannel != null) {
       storageChannel.setMethodCallHandler(null);
       storageChannel = null;
     }
 
-    if (pendingPickResult != null) {
-      MethodChannel.Result callback = pendingPickResult;
-      pendingPickResult = null;
-      pendingPickMaxBytes = -1L;
-      callback.success(null);
-    }
-
-    ExecutorService executor = ioExecutor;
-    ioExecutor = null;
-    if (executor != null) {
-      executor.shutdownNow();
-    }
+    pendingPickResult = null;
+    pendingPickMaxBytes = -1L;
 
     List<TallyFileCopyHelper.ActiveCopyJob> jobsToCancel;
     synchronized (jobsLock) {
@@ -93,7 +91,16 @@ public final class TallyLlmPlugin
       activeCopyJobs.clear();
     }
     for (TallyFileCopyHelper.ActiveCopyJob job : jobsToCancel) {
-      job.cancelAndCleanup("DETACHED", "Plugin detached before selected file could be copied");
+      // Interrupt blocked streams and delete undelivered temp files without
+      // invoking a detached FlutterJNI Result.
+      job.cancelAndCleanup(
+          "DETACHED", "Plugin detached before selected file could be copied", false);
+    }
+
+    ExecutorService executor = ioExecutor;
+    ioExecutor = null;
+    if (executor != null) {
+      executor.shutdownNow();
     }
 
     applicationContext = null;
@@ -207,6 +214,7 @@ public final class TallyLlmPlugin
     final Uri uri = data.getData();
     final Context ctx = applicationContext;
     final ExecutorService executor = ioExecutor;
+    final long generation = engineGeneration.get();
     if (ctx == null || executor == null) {
       callback.error("DETACHED", "Plugin detached before selected file could be copied", null);
       return true;
@@ -215,37 +223,25 @@ public final class TallyLlmPlugin
     final File tempFile =
         new File(ctx.getCacheDir(), "tally_import_" + UUID.randomUUID().toString() + ".gguf");
     final ContentResolver resolver = ctx.getContentResolver();
-    final String displayName = queryDisplayName(resolver, uri);
-    final AtomicBoolean deliveredOnMain = new AtomicBoolean(false);
+    final AtomicReference<String> displayNameRef = new AtomicReference<>("model.gguf");
 
     final TallyFileCopyHelper.ActiveCopyJob job =
         new TallyFileCopyHelper.ActiveCopyJob(
             tempFile,
+            generation,
             new TallyFileCopyHelper.CopyCallback() {
               @Override
               public void onSuccess(File file) {
                 Map<String, Object> response = new HashMap<>();
                 response.put("path", file.getAbsolutePath());
-                response.put("displayName", displayName);
+                response.put("displayName", displayNameRef.get());
                 response.put("isTemporaryCopy", Boolean.TRUE);
-                mainHandler.post(
-                    () -> {
-                      if (deliveredOnMain.compareAndSet(false, true)) {
-                        callback.success(response);
-                      } else {
-                        TallyFileCopyHelper.deleteQuietly(file);
-                      }
-                    });
+                callback.success(response);
               }
 
               @Override
               public void onError(String code, String message) {
-                mainHandler.post(
-                    () -> {
-                      if (deliveredOnMain.compareAndSet(false, true)) {
-                        callback.error(code, message, null);
-                      }
-                    });
+                callback.error(code, message, null);
               }
             });
 
@@ -254,12 +250,12 @@ public final class TallyLlmPlugin
     }
 
     try {
-      executor.execute(() -> runTrackedCopyJob(resolver, uri, maxBytes, job));
+      executor.execute(() -> runTrackedCopyJob(resolver, uri, maxBytes, displayNameRef, job));
     } catch (Exception e) {
       synchronized (jobsLock) {
         activeCopyJobs.remove(job);
       }
-      job.cancelAndCleanup("DETACHED", e.getMessage());
+      job.cancelAndCleanup("DETACHED", e.getMessage(), true);
     }
     return true;
   }
@@ -268,18 +264,32 @@ public final class TallyLlmPlugin
       ContentResolver resolver,
       Uri uri,
       long maxBytes,
+      AtomicReference<String> displayNameRef,
       TallyFileCopyHelper.ActiveCopyJob job) {
+    // M9: Query provider display name off the main thread.
+    if (!job.isCancelled()) {
+      displayNameRef.set(queryDisplayName(resolver, uri));
+    }
+
     TallyFileCopyHelper.CopyOutcome outcome =
         TallyFileCopyHelper.copyStreamToTempFile(
             () -> resolver.openInputStream(uri),
             job.tempFile,
             maxBytes,
-            job.cancelled);
+            job);
 
-    synchronized (jobsLock) {
-      activeCopyJobs.remove(job);
-    }
-    job.deliverOnce(outcome);
+    // M8: Keep job in activeCopyJobs until main-thread delivery executes (or
+    // detach drains it) so an engine detach between copy completion and
+    // mainHandler execution still cleans up tempFile and suppresses callback.
+    job.dispatchToMain(
+        outcome,
+        mainHandler::post,
+        engineGeneration::get,
+        () -> {
+          synchronized (jobsLock) {
+            activeCopyJobs.remove(job);
+          }
+        });
   }
 
   private String queryDisplayName(ContentResolver resolver, Uri uri) {
