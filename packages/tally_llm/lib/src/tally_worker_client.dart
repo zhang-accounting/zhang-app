@@ -30,6 +30,16 @@ int _reclaimNativeEpochInIsolate(String? libraryPath, int ownerEpoch) {
   }
 }
 
+/// Top-level wrapper so the closure passed to [Isolate.run] captures ONLY
+/// sendable primitives ([libraryPath], [ownerEpoch]) and never captures an
+/// enclosing [IsolateTallyWorkerClient] instance containing [ReceivePort]s.
+Future<int> _runNativeEpochReclaimOffUiThread(
+  String? libraryPath,
+  int ownerEpoch,
+) => Isolate.run<int>(
+  () => _reclaimNativeEpochInIsolate(libraryPath, ownerEpoch),
+);
+
 TallyNativeApi _defaultNativeApiFactory(String? libraryPath) =>
     DynamicLibraryTallyNativeApi.open(libraryPath: libraryPath);
 
@@ -331,9 +341,7 @@ class IsolateTallyWorkerClient implements TallyRuntimeExecutor {
           if (customReclaimer != null) {
             await customReclaimer(exitedOwnerEpoch);
           } else {
-            await Isolate.run(
-              () => _reclaimNativeEpochInIsolate(libPath, exitedOwnerEpoch),
-            );
+            await _runNativeEpochReclaimOffUiThread(libPath, exitedOwnerEpoch);
           }
         } catch (_) {
           // Best-effort cleanup; never crash the main isolate on exit.
