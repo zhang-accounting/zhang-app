@@ -60,6 +60,56 @@ some reasoning
         {'payee': 'x<think>inner</think>z'},
       );
     });
+
+    test('scans balanced outer JSON boundaries for log prefixes, trailing tags, and truncated arrays', () {
+      const validTxJson =
+          '{"date":"2026-12-26","time":null,"flag":"*","payee":"Cafe","narration":"Coffee",'
+          '"postings":[{"account":"Expenses:Food:DiningOut","amount":"15.00","currency":"USD"},'
+          '{"account":"Liabilities:CreditCard:Visa","amount":"-15.00","currency":"USD"}],'
+          '"tags":[],"links":[],"meta":{},"confidence":"high","suggested_account":null,"note":null}';
+
+      // Arrays (even with log prefixes, trailing tags, or truncation) must be rejected.
+      expect(extractTallyJsonObject('[Log] [$validTxJson]'), isNull);
+      expect(extractTallyJsonObject('[$validTxJson] [done]'), isNull);
+      expect(extractTallyJsonObject('[$validTxJson'), isNull);
+      expect(extractTallyJsonObject('[Log] [$validTxJson'), isNull);
+      expect(extractTallyJsonObject('Here is: [$validTxJson]'), isNull);
+
+      // End-to-end validator also rejects all array/truncated forms.
+      for (final rawText in [
+        '[Log] [$validTxJson]',
+        '[$validTxJson] [done]',
+        '[$validTxJson',
+        'Here is: [$validTxJson]',
+      ]) {
+        final report = validateTallyTransaction(
+          extractTallyJsonObject(rawText),
+          openAccounts: _sampleAccounts,
+          sourceText: 'Cafe 15.00 USD',
+        );
+        expect(report.valid, isFalse, reason: 'Must reject $rawText');
+      }
+
+      // Plain prose or non-JSON log prefixes before a top-level object still pass.
+      for (final rawText in [
+        'Here is: $validTxJson',
+        '[Log] $validTxJson',
+        '[Log] $validTxJson [done]',
+      ]) {
+        final parsed = extractTallyJsonObject(rawText);
+        expect(parsed, isNotNull, reason: 'Should parse $rawText');
+        final report = validateTallyTransaction(
+          parsed,
+          openAccounts: _sampleAccounts,
+          sourceText: 'Cafe 15.00 USD',
+        );
+        expect(
+          report.valid,
+          isTrue,
+          reason: '$rawText should pass: ${report.formatFeedback()}',
+        );
+      }
+    });
   });
 
   group('Gates 1-4 deterministic validator', () {
@@ -898,6 +948,92 @@ some reasoning
               '128.00',
               ['8821'],
             ),
+            (
+              'multiline masked card before comma amount on next line',
+              '银行卡号 **** 8821\n123,456.78元',
+              'CNY',
+              '123456.78',
+              ['8821', '456.78'],
+            ),
+            (
+              'fullwidth comma between card last-4 and date+amount',
+              '【招商银行】信用卡尾号8821，12月26日10:15消费人民币128.00元（星巴克）',
+              'CNY',
+              '128.00',
+              ['8821'],
+            ),
+            (
+              'fullwidth comma between bank card last-4 and amount',
+              '银行卡尾号8821，128.00元',
+              'CNY',
+              '128.00',
+              ['8821'],
+            ),
+            (
+              'fullwidth digits and fullwidth comma between last-4 and amount',
+              '信用卡尾号８８２１，１２８．００元',
+              'CNY',
+              '128.00',
+              ['8821'],
+            ),
+            (
+              'fullwidth comma between masked card number and amount',
+              '卡号 **** 8821，128.00元',
+              'CNY',
+              '128.00',
+              ['8821'],
+            ),
+            (
+              'ASCII comma between card last-4 and date+amount',
+              '信用卡尾号8821,12月26日10:15消费人民币128.00元',
+              'CNY',
+              '128.00',
+              ['8821'],
+            ),
+            (
+              'ASCII comma between card last-4 and decimal amount',
+              '银行卡尾号8821,128.00元',
+              'CNY',
+              '128.00',
+              ['8821'],
+            ),
+            (
+              'ASCII comma between masked card number and decimal amount',
+              '卡号 **** 8821,128.00元',
+              'CNY',
+              '128.00',
+              ['8821'],
+            ),
+            (
+              'fixture 04 newline between WeChat serial label and number',
+              ((casesById['04_zh_receipt_ocr_dirty']!['input']
+                          as Map)['raw_text']
+                      as String)
+                  .replaceFirst(
+                    '微信支付流水号 420000192837',
+                    '微信支付流水号\n420000192837',
+                  ),
+              'CNY',
+              '62.80',
+              ['420000192837'],
+            ),
+            (
+              'fixture 06 newline between VISA mask and last-4 digits',
+              ((casesById['06_en_receipt_ocr_restaurant']!['input']
+                          as Map)['raw_text']
+                      as String)
+                  .replaceFirst('VISA **** 4242', 'VISA ****\n4242'),
+              'USD',
+              '14.75',
+              ['4242'],
+            ),
+            (
+              'newline between Transaction ID label and date-prefixed ID',
+              'TOTAL 14.75\nTransaction ID:\n2026-12-25-420000192837',
+              'USD',
+              '14.75',
+              ['420000192837'],
+            ),
           ];
 
       for (final (name, text, cur, goodAmt, badAmts) in regressions) {
@@ -921,6 +1057,61 @@ some reasoning
           expect(badReport.valid, isFalse, reason: '$name must reject $badAmt');
           expect(badReport.gateResults['numeric_anchor'], isFalse);
         }
+      }
+
+      // Reverse protection: real decimal/currency/grouped amounts on the line
+      // after a bare label or mask must never be masked out.
+      final reverseProtections =
+          <(String name, String text, String currency, String goodAmount)>[
+            (
+              'serial label followed by decimal amount on next line',
+              '微信支付流水号\n62.80',
+              'CNY',
+              '62.80',
+            ),
+            (
+              'order label followed by yen amount on next line',
+              '交易单号：\n¥62.80',
+              'CNY',
+              '62.80',
+            ),
+            (
+              'mask followed by decimal+currency on next line',
+              'VISA ****\n14.75 USD',
+              'USD',
+              '14.75',
+            ),
+            (
+              'mask followed by dollar amount on next line',
+              'VISA ****\n\$14.75',
+              'USD',
+              '14.75',
+            ),
+            (
+              'mask followed by grouped integer on next line',
+              'VISA ****\n1,280',
+              'JPY',
+              '1280',
+            ),
+            (
+              'bare payment method Card + amount',
+              'Card 1280 JPY',
+              'JPY',
+              '1280',
+            ),
+          ];
+
+      for (final (name, text, cur, goodAmt) in reverseProtections) {
+        final report = validateTallyTransaction(
+          makeTwoLeg(goodAmt, cur),
+          openAccounts: _sampleAccounts,
+          sourceText: text,
+        );
+        expect(
+          report.valid,
+          isTrue,
+          reason: '$name must preserve $goodAmt: ${report.formatFeedback()}',
+        );
       }
     });
   });

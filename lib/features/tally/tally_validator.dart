@@ -54,24 +54,73 @@ final _decimalStrRe = RegExp(r'^-?(?:0|[1-9]\d*)(?:\.\d+)?$');
 final _dateSpanRe = RegExp(
   r'(?<!\d)(?:\d{4}[-/.年]\d{1,2}[-/.月]\d{1,2}日?|\d{1,2}月\d{1,2}日|\d{4}-\d{2})(?!\d)',
 );
-final _timeSpanRe = RegExp(r'(?<!\d)\d{1,2}:\d{2}(?::\d{2})?(?!\d)');
+final _timeSpanRe = RegExp(r'(?<!\d)\d{1,2}[:：]\d{2}(?:[:：]\d{2})?(?!\d)');
 // Contextually labeled receipt/card/transaction identifiers matched directly
-// on the normalized source text (same-line horizontal whitespace only, so a
-// label never swallows an amount on the next line). All exclusion spans are
-// collected in one pass, merged, and masked at once so deleting an identifier
-// can never re-attach its label to a trailing real amount.
+// on the normalized source text (which preserves CJK clause punctuation such
+// as fullwidth '，' so clause boundaries are never confused with thousands
+// separators). All exclusion spans are collected in one pass, merged, and
+// masked at once so deleting an identifier can never re-attach its label to a
+// trailing real amount.
+const _refIdLabelPattern =
+    r'(?:微信支付流水号|支付宝流水号|交易单号|商户单号|订单号|订单编号|流水号|参考号|授权码|凭证号|小票号|发票号|发票代码|发票号码|终端号|商户号|伝票番号|取引番号|注文番号|領収書番号|照会番号|承認番号|登録番号|店舗番号|レジ番号'
+    r'|\b(?:order|receipt|invoice|ref(?:erence)?|trans(?:action)?|tx|trx|auth(?:orization)?|approval|trace|terminal|merchant|store|check|ticket|confirmation|seq(?:uence)?)[ \t]*(?:no\.?|num(?:ber)?|id|#))';
+const _last4LabelPattern =
+    r'(?:信用卡尾号|银行卡尾号|储蓄卡尾号|借记卡尾号|尾号|后四位|後四位|下4桁'
+    r'|\bending[ \t]+in|\blast[ \t]*4(?:[ \t]*digits?)?)';
+const _cardNumberLabelPattern =
+    r'(?:银行卡号|信用卡号|储蓄卡号|借记卡号|卡号|カード番号'
+    r'|\bcard[ \t]*(?:no\.?|#|number))';
+const _optionalMaskedCardLabelPattern =
+    r'(?:(?:银行卡号|信用卡号|储蓄卡号|借记卡号|卡号|カード番号|\bcard(?:[ \t]*(?:no\.?|#|number))?)[ \t]*(?:[:：#]|为|為|是)?[ \t]*)?';
+const _maskRunPattern = r'(?:(?:\*{2,}|[Xx]{4,}|[•●]{2,})[ \t-]*)+';
+
+const _isoCurrencyCodesPattern =
+    r'(?:CNY|RMB|USD|JPY|EUR|GBP|HKD|TWD|SGD|AUD|CAD)';
+
+// Same-line reference/serial/order IDs (horizontal whitespace only).
 final _labeledRefIdSpanRe = RegExp(
-  r'(?:(?:微信支付流水号|支付宝流水号|交易单号|商户单号|订单号|订单编号|流水号|参考号|授权码|凭证号|小票号|发票号|发票代码|发票号码|终端号|商户号|伝票番号|取引番号|注文番号|領収書番号|照会番号|承認番号|登録番号|店舗番号|レジ番号)[ \t]*(?:[:#]|为|為|是)?[ \t]*[A-Za-z0-9]*\d(?:[A-Za-z0-9/_-]*\d)?'
-  r'|\b(?:order|receipt|invoice|ref(?:erence)?|trans(?:action)?|tx|trx|auth(?:orization)?|approval|trace|terminal|merchant|store|check|ticket|confirmation|seq(?:uence)?)[ \t]*(?:no\.?|num(?:ber)?|id|#)[ \t]*[:#]?[ \t]*[A-Za-z0-9]*\d(?:[A-Za-z0-9/_-]*\d)?)',
+  '$_refIdLabelPattern[ \\t]*(?:[:：#]|为|為|是)?[ \\t]*'
+  '(?!$_isoCurrencyCodesPattern\\d|\\d+$_isoCurrencyCodesPattern\\b)'
+  r'(?=[A-Za-z0-9/_-]*\d)[A-Za-z0-9][A-Za-z0-9/_-]*(?!\d|\.\d|,\d{3}(?!\d))',
   caseSensitive: false,
 );
-final _labeledCardSpanRe = RegExp(
-  r'(?:(?:银行卡号|信用卡号|储蓄卡号|借记卡号|信用卡尾号|银行卡尾号|尾号|卡号|后四位|後四位|下4桁|カード番号)[ \t]*(?:[:#]|为|為|是)?[ \t]*(?:[(][ \t]*(?:(?:\d{4,6}[ \t-]+)?(?:(?:\*{2,}|[Xx]{4,}|[•●]{2,})[ \t-]*)+)?\d{3,6}[ \t]*[)]|(?:(?:\d{4,6}[ \t-]+)?(?:(?:\*{2,}|[Xx]{4,}|[•●]{2,})[ \t-]*)+)?\d{3,}(?!\d|[.,]\d))'
-  r'|\b(?:ending[ \t]+in|last[ \t]*4(?:[ \t]*digits?)?|card(?:[ \t]*(?:no\.?|#|number))?)[ \t]*[:#]?[ \t]*(?:[(][ \t]*(?:(?:\d{4,6}[ \t-]+)?(?:(?:\*{2,}|[Xx]{4,}|[•●]{2,})[ \t-]*)+)?\d{3,6}[ \t]*[)]|(?:(?:\d{4,6}[ \t-]+)?(?:(?:\*{2,}|[Xx]{4,}|[•●]{2,})[ \t-]*)+)?\d{4,}(?!\d|[.,]\d)))',
+// Line-end strong identifier label followed by a standalone identifier line
+// (no decimal point, thousands comma, currency symbol/unit, or leading sign).
+final _multilineRefIdSpanRe = RegExp(
+  '(?:$_refIdLabelPattern|$_last4LabelPattern|$_cardNumberLabelPattern)[ \\t]*(?:[:：#]|为|為|是)?[ \\t]*\\r?\\n'
+  '[ \\t]*(?!$_isoCurrencyCodesPattern\\d|\\d+$_isoCurrencyCodesPattern\\b)'
+  r'(?:\d{4,}|(?=[A-Za-z0-9/_-]*[A-Za-z/_-])[A-Za-z0-9][A-Za-z0-9/_-]*\d[A-Za-z0-9/_-]*)[ \t]*(?=\r?\n|$)',
   caseSensitive: false,
 );
+// Explicit last-4 / tail-digits labels (same line). A 4-6 digit tail is never
+// a valid thousands-grouped prefix, so a trailing comma (ASCII or fullwidth)
+// terminates the tail cleanly; 3-digit tails still guard against `,ddd`.
+final _labeledLast4SpanRe = RegExp(
+  '$_last4LabelPattern[ \\t]*(?:[:：#]|为|為|是)?[ \\t]*'
+  '(?:[(（][ \\t]*(?:(?:\\d{4,6}[ \\t-]+)?$_maskRunPattern)?\\d{3,6}[ \\t]*[)）]'
+  '|(?:(?:\\d{4,6}[ \\t-]+)?$_maskRunPattern)?(?:\\d{4,6}(?!\\d|\\.\\d)|\\d{3}(?!\\d|\\.\\d|,\\d{3}(?!\\d))))',
+  caseSensitive: false,
+);
+// Masked card numbers with or without a leading card label (same line).
 final _maskedCardSpanRe = RegExp(
-  r'(?:\*{2,}|[Xx]{4,}|[•●]{2,})[ \t-]*\d{3,6}(?!\d|[.,]\d)',
+  '$_optionalMaskedCardLabelPattern(?:\\d{4,6}[ \\t-]+)?$_maskRunPattern'
+  r'(?:[(（][ \t]*\d{3,6}[ \t]*[)）]|\d{4,6}(?!\d|\.\d)|\d{3}(?!\d|\.\d|,\d{3}(?!\d)))',
+  caseSensitive: false,
+);
+// Line-end explicit mask (e.g. `VISA ****\n4242`) followed by a standalone
+// 4-digit line with no decimal point, comma, or currency unit.
+final _multilineMaskedCardSpanRe = RegExp(
+  '$_optionalMaskedCardLabelPattern(?:\\d{4,6}[ \\t-]+)?$_maskRunPattern[ \\t]*\\r?\\n'
+  r'[ \t]*\d{4}[ \t]*(?=\r?\n|$)',
+  caseSensitive: false,
+);
+// Explicit unmasked card-number labels (e.g. `卡号 8821`, `Card #4242`). Bare
+// `card` without `no./#/number` or a mask is excluded so payment-method +
+// amount lines (e.g. `Card 1280 JPY`) are never masked.
+final _labeledCardNumberSpanRe = RegExp(
+  '$_cardNumberLabelPattern[ \\t]*(?:[:：#]|为|為|是)?[ \\t]*'
+  r'(?:[(（][ \t]*\d{4,6}[ \t]*[)）]|\d{4,}(?!\d|\.\d|[ \t]*(?:元|块|塊|円|CNY|RMB|USD|JPY|EUR|GBP|HKD|TWD|SGD|AUD|CAD)\b))',
+  caseSensitive: false,
 );
 final _percentRe = RegExp(r'(\d+(?:\.\d+)?)\s*%');
 final _numberTokenRe = RegExp(
@@ -203,29 +252,80 @@ Map<String, Object?>? extractTallyJsonObject(String text) {
     // Fall through to outer brace extraction.
   }
 
-  // When stripping surrounding prose, inspect the earliest outer JSON
-  // delimiter first so an outer JSON array (e.g. `Here is the output: [{...}]`)
-  // is rejected rather than having an inner `{...}` unwrapped out of it.
-  final objStart = cleaned.indexOf('{');
-  final arrStart = cleaned.indexOf('[');
-  if (arrStart != -1 && (objStart == -1 || arrStart < objStart)) {
-    final arrEnd = cleaned.lastIndexOf(']');
-    if (arrEnd > arrStart) {
-      try {
-        final decoded = jsonDecode(cleaned.substring(arrStart, arrEnd + 1));
-        if (decoded is List) return null;
-      } on FormatException {
-        // Non-JSON leading bracket (e.g. `[Log] {...}`): continue to `{...}`.
+  // Scan top-level JSON containers with a string-aware bracket balance stack
+  // so non-JSON prefixes like `[Log]` are skipped while closed or truncated
+  // outer JSON arrays (e.g. `Here: [J]`, `[Log] [J]`, `[J] [done]`, `[J`)
+  // are rejected rather than having an inner `{...}` unwrapped out of them.
+  return _scanOuterJsonObject(cleaned, decodeObjectStrict);
+}
+
+int? _findBalancedJsonEnd(String text, int start) {
+  final stack = <int>[];
+  var inString = false;
+  var escaped = false;
+
+  for (var i = start; i < text.length; i++) {
+    final code = text.codeUnitAt(i);
+    if (inString) {
+      if (escaped) {
+        escaped = false;
+      } else if (code == 0x5C /* \ */ ) {
+        escaped = true;
+      } else if (code == 0x22 /* " */ ) {
+        inString = false;
       }
+      continue;
+    }
+
+    if (code == 0x22 /* " */ ) {
+      inString = true;
+    } else if (code == 0x7B /* { */ ) {
+      stack.add(0x7D /* } */);
+    } else if (code == 0x5B /* [ */ ) {
+      stack.add(0x5D /* ] */);
+    } else if (code == 0x7D /* } */ || code == 0x5D /* ] */ ) {
+      if (stack.isEmpty || stack.last != code) return null;
+      stack.removeLast();
+      if (stack.isEmpty) return i;
     }
   }
+  return null;
+}
 
-  final objEnd = cleaned.lastIndexOf('}');
-  if (objStart != -1 && objEnd > objStart) {
-    try {
-      return decodeObjectStrict(cleaned.substring(objStart, objEnd + 1));
-    } on FormatException {
-      return null;
+Map<String, Object?>? _scanOuterJsonObject(
+  String text,
+  Map<String, Object?>? Function(String candidate) decodeObjectStrict,
+) {
+  for (var i = 0; i < text.length; i++) {
+    final code = text.codeUnitAt(i);
+    if (code == 0x5B /* [ */ ) {
+      final end = _findBalancedJsonEnd(text, i);
+      if (end == null) {
+        // Unclosed `[` enclosing an object (e.g. truncated `[J` or `[Log] [J`):
+        // never unwrap an object from inside an unclosed array.
+        if (text.indexOf('{', i + 1) != -1) return null;
+        continue;
+      }
+      final segment = text.substring(i, end + 1);
+      try {
+        final decoded = jsonDecode(segment);
+        if (decoded is List) return null;
+      } on FormatException {
+        // Non-JSON tag like `[Log]` or `[2026-12-26]` has no `{` inside; skip
+        // past it. Reject malformed bracket containers that wrap `{...}`.
+        if (segment.contains('{')) return null;
+      }
+      i = end;
+    } else if (code == 0x7B /* { */ ) {
+      final end = _findBalancedJsonEnd(text, i);
+      if (end == null) return null;
+      try {
+        final parsed = decodeObjectStrict(text.substring(i, end + 1));
+        if (parsed != null) return parsed;
+      } on FormatException {
+        // Skip non-JSON brace prose like `{note}` and continue scanning.
+      }
+      i = end;
     }
   }
   return null;
@@ -798,8 +898,11 @@ extractTallySourceNumbers(String sourceText) {
   }
 
   collect(_labeledRefIdSpanRe);
-  collect(_labeledCardSpanRe);
+  collect(_multilineRefIdSpanRe);
+  collect(_labeledLast4SpanRe);
   collect(_maskedCardSpanRe);
+  collect(_multilineMaskedCardSpanRe);
+  collect(_labeledCardNumberSpanRe);
   collect(_dateSpanRe);
   collect(_timeSpanRe);
 
@@ -874,16 +977,43 @@ String _maskSpansWithSpaces(String text, List<(int, int)> spans) {
   return buf.toString();
 }
 
+final _fullwidthThousandsRe = RegExp(
+  r'(?<![０-９])[０-９]{1,3}(?:，[０-９]{3})+(?![０-９])',
+);
+
 String _normalizeNumericNfkc(String input) {
+  // Only convert fullwidth '，' to ASCII ',' inside genuine fullwidth-digit
+  // thousands groups (e.g. `１，３８２円`); everywhere else preserve '，' so CJK
+  // clause boundaries (e.g. `尾号8821，128.00元` or `尾号８８２１，１２８．００元`)
+  // are never confused with numeric separators.
+  final withFullwidthThousands = input.replaceAllMapped(
+    _fullwidthThousandsRe,
+    (m) => m.group(0)!.replaceAll('，', ','),
+  );
   final buf = StringBuffer();
-  for (final code in input.runes) {
-    if (code >= 0xFF01 && code <= 0xFF5E) {
+  for (final code in withFullwidthThousands.runes) {
+    if ((code >= 0xFF10 && code <= 0xFF19) || // Fullwidth digits 0-9
+        (code >= 0xFF21 && code <= 0xFF3A) || // Fullwidth A-Z
+        (code >= 0xFF41 && code <= 0xFF5A)) {
+      // Fullwidth a-z
+      buf.writeCharCode(code - 0xFEE0);
+    } else if (code == 0xFF03 || // ＃ -> #
+        code == 0xFF04 || // ＄ -> $
+        code == 0xFF05 || // ％ -> %
+        code == 0xFF0A || // ＊ -> *
+        code == 0xFF0B || // ＋ -> +
+        code == 0xFF0D || // － -> -
+        code == 0xFF0E || // ． -> .
+        code == 0xFF0F) {
+      // ／ -> /
       buf.writeCharCode(code - 0xFEE0);
     } else if (code == 0x3000 || code == 0x00A0) {
       buf.writeCharCode(0x0020);
     } else if (code == 0xFFE5) {
       buf.writeCharCode(0x00A5);
     } else {
+      // Preserve CJK fullwidth punctuation (e.g. '，', '：', '；', '（', '）', '、', '。')
+      // so clause separators are never mistaken for ASCII thousands commas.
       buf.writeCharCode(code);
     }
   }
