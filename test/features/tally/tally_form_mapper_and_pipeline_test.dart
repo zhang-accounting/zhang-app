@@ -868,31 +868,62 @@ void main() {
       expect(backend.status, TallyBackendStatus.unloaded);
     });
 
-    test('per-request cancellation token is isolated across sequential/overlapping requests', () async {
-      final c1 = Completer<String>();
-      final c2 = Completer<String>();
-      var call = 0;
-      final backend = FakeTallyBackend(
-        handler: (_) => (++call == 1) ? c1.future : c2.future,
-      );
-
+    test('per-request cancellation and busy status stay accurate across both A-first and B-first completion orders', () async {
       final req = TallyInferenceRequest(
         prompt: buildTallyChatMlPrompt(systemPrompt: 'sys', userPrompt: 'usr'),
       );
 
-      final f1 = backend.infer(req);
-      await backend.cancel();
+      // Order 1: A cancelled, B starts, A finishes first while B is still pending ->
+      // backend must stay busy until B completes.
+      final a1 = Completer<String>();
+      final b1 = Completer<String>();
+      var call1 = 0;
+      final backend1 = FakeTallyBackend(
+        handler: (_) => (++call1 == 1) ? a1.future : b1.future,
+      );
 
-      // Starting request 2 must NOT reset request 1's cancellation state or inherit it.
-      final f2 = backend.infer(req);
-      c1.complete('{"ok": 1}');
-      c2.complete('{"ok": 2}');
+      final fa1 = backend1.infer(req);
+      expect(backend1.status, TallyBackendStatus.busy);
+      await backend1.cancel();
 
-      final r1 = await f1;
-      final r2 = await f2;
-      expect(r1.cancelled, isTrue);
-      expect(r2.cancelled, isFalse);
-      expect(r2.rawOutput, '{"ok": 2}');
+      final fb1 = backend1.infer(req);
+      a1.complete('{"ok": "A"}');
+      final ra1 = await fa1;
+      expect(ra1.cancelled, isTrue);
+      // B is still pending, so backend must remain busy.
+      expect(backend1.status, TallyBackendStatus.busy);
+
+      b1.complete('{"ok": "B"}');
+      final rb1 = await fb1;
+      expect(rb1.cancelled, isFalse);
+      expect(rb1.rawOutput, '{"ok": "B"}');
+      expect(backend1.status, TallyBackendStatus.ready);
+
+      // Order 2: A and B overlap, B finishes first while A is still pending ->
+      // backend stays busy and a subsequent cancel() still cancels A.
+      final a2 = Completer<String>();
+      final b2 = Completer<String>();
+      var call2 = 0;
+      final backend2 = FakeTallyBackend(
+        handler: (_) => (++call2 == 1) ? a2.future : b2.future,
+      );
+
+      final fa2 = backend2.infer(req);
+      final fb2 = backend2.infer(req);
+      expect(backend2.status, TallyBackendStatus.busy);
+
+      b2.complete('{"ok": "B2"}');
+      final rb2 = await fb2;
+      expect(rb2.cancelled, isFalse);
+      expect(rb2.rawOutput, '{"ok": "B2"}');
+      // A is still pending, so backend remains busy and cancel() still reaches A.
+      expect(backend2.status, TallyBackendStatus.busy);
+
+      await backend2.cancel();
+      a2.complete('{"ok": "A2"}');
+      final ra2 = await fa2;
+      expect(ra2.cancelled, isTrue);
+      expect(backend2.status, TallyBackendStatus.ready);
     });
   });
 }

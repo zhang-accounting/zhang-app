@@ -177,7 +177,7 @@ class FakeTallyBackend implements TallyInferenceBackend {
   String? _warmedPrefix;
   String? _warmedPrefixHash;
   int _sessionGeneration = 0;
-  _FakeRequestToken? _activeRequest;
+  final Set<_FakeRequestToken> _inFlight = <_FakeRequestToken>{};
 
   /// Recorded diagnostics for test assertions.
   final List<TallyInferenceRequest> recordedRequests = [];
@@ -222,7 +222,7 @@ class FakeTallyBackend implements TallyInferenceBackend {
     recordedRequests.add(request);
     final generation = _sessionGeneration;
     final token = _FakeRequestToken();
-    _activeRequest = token;
+    _inFlight.add(token);
     final cacheHit =
         _warmedPrefixHash == request.prompt.systemPrefixHash &&
         _status == TallyBackendStatus.ready;
@@ -288,11 +288,10 @@ class FakeTallyBackend implements TallyInferenceBackend {
         cancelled: false,
       );
     } finally {
-      if (identical(_activeRequest, token)) {
-        _activeRequest = null;
-      }
+      _inFlight.remove(token);
       if (_sessionGeneration == generation &&
-          _status != TallyBackendStatus.unloaded) {
+          _status != TallyBackendStatus.unloaded &&
+          _inFlight.isEmpty) {
         _status = TallyBackendStatus.ready;
       }
     }
@@ -300,7 +299,9 @@ class FakeTallyBackend implements TallyInferenceBackend {
 
   @override
   Future<void> cancel() async {
-    _activeRequest?.cancelled = true;
+    for (final token in _inFlight) {
+      token.cancelled = true;
+    }
   }
 
   @override
@@ -314,8 +315,10 @@ class FakeTallyBackend implements TallyInferenceBackend {
   Future<void> unload() async {
     unloadCount++;
     _sessionGeneration++;
-    _activeRequest?.cancelled = true;
-    _activeRequest = null;
+    for (final token in _inFlight) {
+      token.cancelled = true;
+    }
+    _inFlight.clear();
     _warmedPrefix = null;
     _warmedPrefixHash = null;
     _status = TallyBackendStatus.unloaded;

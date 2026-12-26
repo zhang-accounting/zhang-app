@@ -55,21 +55,23 @@ final _dateSpanRe = RegExp(
   r'(?<!\d)(?:\d{4}[-/.年]\d{1,2}[-/.月]\d{1,2}日?|\d{1,2}月\d{1,2}日|\d{4}-\d{2})(?!\d)',
 );
 final _timeSpanRe = RegExp(r'(?<!\d)\d{1,2}:\d{2}(?::\d{2})?(?!\d)');
-// Contextually labeled receipt/card/transaction identifiers that must not be
-// mistaken for transaction amounts (real amounts with the same digits
-// elsewhere in the text remain untouched).
-final _maskedCardSpanRe = RegExp(
-  r'(?:\*{2,}|[Xx]{4,}|[•●]{2,})\s*[-]?\s*\d{3,6}(?!\d)',
+// Contextually labeled receipt/card/transaction identifiers matched directly
+// on the normalized source text (same-line horizontal whitespace only, so a
+// label never swallows an amount on the next line). All exclusion spans are
+// collected in one pass, merged, and masked at once so deleting an identifier
+// can never re-attach its label to a trailing real amount.
+final _labeledRefIdSpanRe = RegExp(
+  r'(?:(?:微信支付流水号|支付宝流水号|交易单号|商户单号|订单号|订单编号|流水号|参考号|授权码|凭证号|小票号|发票号|发票代码|发票号码|终端号|商户号|伝票番号|取引番号|注文番号|領収書番号|照会番号|承認番号|登録番号|店舗番号|レジ番号)[ \t]*(?:[:#]|为|為|是)?[ \t]*[A-Za-z0-9]*\d(?:[A-Za-z0-9/_-]*\d)?'
+  r'|\b(?:order|receipt|invoice|ref(?:erence)?|trans(?:action)?|tx|trx|auth(?:orization)?|approval|trace|terminal|merchant|store|check|ticket|confirmation|seq(?:uence)?)[ \t]*(?:no\.?|num(?:ber)?|id|#)[ \t]*[:#]?[ \t]*[A-Za-z0-9]*\d(?:[A-Za-z0-9/_-]*\d)?)',
+  caseSensitive: false,
 );
 final _labeledCardSpanRe = RegExp(
-  r'(?:(?:尾号|卡号|后四位|後四位|下4桁|カード番号)\s*[:#]?\s*\d{3,}(?!\d)'
-  r'|\b(?:ending\s+in|last\s*4(?:\s*digits?)?|card\s*(?:no\.?|#|number)?)\s*[:#]?\s*\d{4,}(?!\d))',
+  r'(?:(?:银行卡号|信用卡号|储蓄卡号|借记卡号|信用卡尾号|银行卡尾号|尾号|卡号|后四位|後四位|下4桁|カード番号)[ \t]*(?:[:#]|为|為|是)?[ \t]*(?:[(][ \t]*(?:(?:\d{4,6}[ \t-]+)?(?:(?:\*{2,}|[Xx]{4,}|[•●]{2,})[ \t-]*)+)?\d{3,6}[ \t]*[)]|(?:(?:\d{4,6}[ \t-]+)?(?:(?:\*{2,}|[Xx]{4,}|[•●]{2,})[ \t-]*)+)?\d{3,}(?!\d|[.,]\d))'
+  r'|\b(?:ending[ \t]+in|last[ \t]*4(?:[ \t]*digits?)?|card(?:[ \t]*(?:no\.?|#|number))?)[ \t]*[:#]?[ \t]*(?:[(][ \t]*(?:(?:\d{4,6}[ \t-]+)?(?:(?:\*{2,}|[Xx]{4,}|[•●]{2,})[ \t-]*)+)?\d{3,6}[ \t]*[)]|(?:(?:\d{4,6}[ \t-]+)?(?:(?:\*{2,}|[Xx]{4,}|[•●]{2,})[ \t-]*)+)?\d{4,}(?!\d|[.,]\d)))',
   caseSensitive: false,
 );
-final _labeledRefIdSpanRe = RegExp(
-  r'(?:(?:微信支付流水号|支付宝流水号|交易单号|商户单号|订单号|订单编号|流水号|参考号|授权码|凭证号|小票号|发票号|发票代码|发票号码|终端号|商户号|伝票番号|取引番号|注文番号|領収書番号|照会番号|承認番号|登録番号|店舗番号|レジ番号)\s*[:#]?\s*[A-Za-z]*\d[\d-]*'
-  r'|\b(?:order|receipt|invoice|ref(?:erence)?|trans(?:action)?|tx|trx|auth(?:orization)?|approval|trace|terminal|merchant|store|check|ticket|confirmation|seq(?:uence)?)\s*(?:no\.?|num(?:ber)?|id|#)\s*[:#]?\s*[A-Za-z]*\d[\d-]*)',
-  caseSensitive: false,
+final _maskedCardSpanRe = RegExp(
+  r'(?:\*{2,}|[Xx]{4,}|[•●]{2,})[ \t-]*\d{3,6}(?!\d|[.,]\d)',
 );
 final _percentRe = RegExp(r'(\d+(?:\.\d+)?)\s*%');
 final _numberTokenRe = RegExp(
@@ -201,13 +203,27 @@ Map<String, Object?>? extractTallyJsonObject(String text) {
     // Fall through to outer brace extraction.
   }
 
-  if (cleaned.startsWith('[')) return null;
+  // When stripping surrounding prose, inspect the earliest outer JSON
+  // delimiter first so an outer JSON array (e.g. `Here is the output: [{...}]`)
+  // is rejected rather than having an inner `{...}` unwrapped out of it.
+  final objStart = cleaned.indexOf('{');
+  final arrStart = cleaned.indexOf('[');
+  if (arrStart != -1 && (objStart == -1 || arrStart < objStart)) {
+    final arrEnd = cleaned.lastIndexOf(']');
+    if (arrEnd > arrStart) {
+      try {
+        final decoded = jsonDecode(cleaned.substring(arrStart, arrEnd + 1));
+        if (decoded is List) return null;
+      } on FormatException {
+        // Non-JSON leading bracket (e.g. `[Log] {...}`): continue to `{...}`.
+      }
+    }
+  }
 
-  final start = cleaned.indexOf('{');
-  final end = cleaned.lastIndexOf('}');
-  if (start != -1 && end > start) {
+  final objEnd = cleaned.lastIndexOf('}');
+  if (objStart != -1 && objEnd > objStart) {
     try {
-      return decodeObjectStrict(cleaned.substring(start, end + 1));
+      return decodeObjectStrict(cleaned.substring(objStart, objEnd + 1));
     } on FormatException {
       return null;
     }
@@ -769,11 +785,25 @@ bool _isValidCalendarDate(String dateStr) {
 ({Set<Decimal> numbers, Set<Decimal> percents, Set<int> divisors})
 extractTallySourceNumbers(String sourceText) {
   final normalized = _normalizeNumericNfkc(sourceText);
-  var cleaned = normalized.replaceAll(_dateSpanRe, ' ');
-  cleaned = cleaned.replaceAll(_timeSpanRe, ' ');
-  cleaned = cleaned.replaceAll(_maskedCardSpanRe, ' ');
-  cleaned = cleaned.replaceAll(_labeledCardSpanRe, ' ');
-  cleaned = cleaned.replaceAll(_labeledRefIdSpanRe, ' ');
+
+  // Collect all excluded spans on the unmodified normalized text, then merge
+  // and mask once with equal-length spaces so deleting an identifier never
+  // causes a label to re-attach to a following real amount or breaks a
+  // date-prefixed identifier.
+  final excludedSpans = <(int, int)>[];
+  void collect(RegExp pattern) {
+    for (final match in pattern.allMatches(normalized)) {
+      excludedSpans.add((match.start, match.end));
+    }
+  }
+
+  collect(_labeledRefIdSpanRe);
+  collect(_labeledCardSpanRe);
+  collect(_maskedCardSpanRe);
+  collect(_dateSpanRe);
+  collect(_timeSpanRe);
+
+  final cleaned = _maskSpansWithSpaces(normalized, excludedSpans);
 
   final percents = <Decimal>{};
   for (final match in _percentRe.allMatches(cleaned)) {
@@ -812,6 +842,36 @@ extractTallySourceNumbers(String sourceText) {
   }
 
   return (numbers: numbers, percents: percents, divisors: divisors);
+}
+
+String _maskSpansWithSpaces(String text, List<(int, int)> spans) {
+  if (spans.isEmpty) return text;
+  final sorted = [...spans]
+    ..sort((a, b) {
+      final byStart = a.$1.compareTo(b.$1);
+      return byStart != 0 ? byStart : a.$2.compareTo(b.$2);
+    });
+
+  final merged = <(int, int)>[sorted.first];
+  for (var i = 1; i < sorted.length; i++) {
+    final (start, end) = sorted[i];
+    final (prevStart, prevEnd) = merged.last;
+    if (start <= prevEnd) {
+      if (end > prevEnd) merged[merged.length - 1] = (prevStart, end);
+    } else {
+      merged.add((start, end));
+    }
+  }
+
+  final buf = StringBuffer();
+  var cursor = 0;
+  for (final (start, end) in merged) {
+    if (start > cursor) buf.write(text.substring(cursor, start));
+    buf.write(' ' * (end - start));
+    cursor = end;
+  }
+  if (cursor < text.length) buf.write(text.substring(cursor));
+  return buf.toString();
 }
 
 String _normalizeNumericNfkc(String input) {

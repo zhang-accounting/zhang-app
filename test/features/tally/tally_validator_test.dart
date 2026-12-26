@@ -38,8 +38,15 @@ some reasoning
       expect(extractTallyJsonObject('[1, 2, 3]'), isNull);
     });
 
-    test('rejects single-element object arrays and preserves <think> inside valid JSON strings', () {
+    test('rejects single-element object arrays (bare or with prose) and preserves <think> inside valid JSON strings', () {
       expect(extractTallyJsonObject('[{"payee": "Cafe"}]'), isNull);
+      expect(
+        extractTallyJsonObject('Here is the output: [{"payee": "Y"}]'),
+        isNull,
+      );
+      expect(extractTallyJsonObject('Here is the output: {"payee": "Y"}'), {
+        'payee': 'Y',
+      });
       expect(
         extractTallyJsonObject(
           '{"payee": "x<think>y</think>z", "narration": "kept"}',
@@ -816,6 +823,105 @@ some reasoning
         ).valid,
         isTrue,
       );
+
+      // Single-pass span masking prevents label re-attachment onto trailing
+      // real amounts and strips date-prefixed IDs & card last-4 variants.
+      final fixture04DateId =
+          ((casesById['04_zh_receipt_ocr_dirty']!['input'] as Map)['raw_text']
+                  as String)
+              .replaceFirst(
+                '微信支付流水号 420000192837',
+                '微信支付流水号 2026-12-25-420000192837',
+              );
+      final fixture20Wei =
+          ((casesById['20_email_sms_bank_notification']!['input']
+                      as Map)['raw_text']
+                  as String)
+              .replaceFirst('尾号8821', '尾号为8821');
+
+      final regressions =
+          <
+            (
+              String name,
+              String text,
+              String currency,
+              String goodAmount,
+              List<String> badAmounts,
+            )
+          >[
+            (
+              'labeled masked card before comma amount',
+              '银行卡号 **** 8821 123,456.78元',
+              'CNY',
+              '123456.78',
+              ['8821', '456.78'],
+            ),
+            (
+              'labeled masked card before decimal amount',
+              '银行卡号 **** 8821 128.00元',
+              'CNY',
+              '128.00',
+              ['8821'],
+            ),
+            (
+              'compact last-4 mask before comma integer amount',
+              '尾号****8821 123,456元',
+              'CNY',
+              '123456',
+              ['8821', '456'],
+            ),
+            (
+              'fixture 04 date-prefixed WeChat serial number',
+              fixture04DateId,
+              'CNY',
+              '62.80',
+              ['420000192837'],
+            ),
+            (
+              'English date-prefixed Transaction ID on separate line',
+              'TOTAL 14.75\nTransaction ID: 2026-12-26-937812',
+              'USD',
+              '14.75',
+              ['937812'],
+            ),
+            (
+              'fixture 20 尾号为8821 variant',
+              fixture20Wei,
+              'CNY',
+              '128.00',
+              ['8821'],
+            ),
+            (
+              'parenthesized fullwidth card last-4 variant',
+              '信用卡尾号（8821）消费128元',
+              'CNY',
+              '128.00',
+              ['8821'],
+            ),
+          ];
+
+      for (final (name, text, cur, goodAmt, badAmts) in regressions) {
+        final goodReport = validateTallyTransaction(
+          makeTwoLeg(goodAmt, cur),
+          openAccounts: _sampleAccounts,
+          sourceText: text,
+        );
+        expect(
+          goodReport.valid,
+          isTrue,
+          reason:
+              '$name should accept $goodAmt: ${goodReport.formatFeedback()}',
+        );
+        for (final badAmt in badAmts) {
+          final badReport = validateTallyTransaction(
+            makeTwoLeg(badAmt, cur),
+            openAccounts: _sampleAccounts,
+            sourceText: text,
+          );
+          expect(badReport.valid, isFalse, reason: '$name must reject $badAmt');
+          expect(badReport.gateResults['numeric_anchor'], isFalse);
+        }
+      }
     });
   });
 }
