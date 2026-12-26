@@ -50,8 +50,8 @@ void main() {
         supportedOverride: true,
       );
 
-      final camera = await bridge.scanFromCamera(maxImageDimension: 1400);
-      expect(observedMaxDim, 1400);
+      final camera = await bridge.scanFromCamera(maxImageDimension: 4096);
+      expect(observedMaxDim, 1600);
       expect(camera.isSuccess, isTrue);
       expect(camera.text, 'Corner Cafe\nLatte 32.00');
       expect(camera.lineCount, 2);

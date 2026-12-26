@@ -30,6 +30,7 @@ from pathlib import Path
 
 SCRIPTS_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPTS_DIR))
+import check_android_16kb as elf16kb_checker  # noqa: E402
 import check_ios_entitlement as ent_checker  # noqa: E402
 
 
@@ -311,7 +312,79 @@ def test_android_copy_helper_java() -> None:
             print(proc.stdout.strip())
 
 
+def test_android_16kb_elf_and_relro_checker() -> None:
+    # 1. No LOAD segments -> FAIL
+    ok, _ = elf16kb_checker.check_program_headers_16kb("empty.so", "Program Headers:\n")
+    assert not ok, "ELF with no LOAD segments must fail"
+
+    # 2. 4 KB LOAD alignment -> FAIL
+    sample_4kb = """
+Program Headers:
+  Type           Offset   VirtAddr           PhysAddr           FileSiz  MemSiz   Flg Align
+  LOAD           0x000000 0x0000000000000000 0x0000000000000000 0x001000 0x001000 R E 0x1000
+  LOAD           0x001000 0x0000000000002000 0x0000000000002000 0x000400 0x000800 RW  0x1000
+"""
+    ok, _ = elf16kb_checker.check_program_headers_16kb("bad4k.so", sample_4kb)
+    assert not ok, "4 KB LOAD alignment must fail"
+
+    # 3. 16 KB LOAD alignment BUT bad GNU_RELRO tail sharing page with writable data -> FAIL
+    sample_bad_relro = """
+Program Headers:
+  Type           Offset   VirtAddr           PhysAddr           FileSiz  MemSiz   Flg Align
+  LOAD           0x000000 0x0000000000000000 0x0000000000000000 0x003000 0x003000 R E 0x4000
+  LOAD           0x004000 0x0000000000004000 0x0000000000004000 0x002400 0x002400 RW  0x4000
+  GNU_RELRO      0x004000 0x0000000000004000 0x0000000000004000 0x001000 0x001000 R   0x1
+"""
+    ok, _ = elf16kb_checker.check_program_headers_16kb("bad_relro.so", sample_bad_relro)
+    assert not ok, "Unaligned GNU_RELRO end inside writable LOAD must fail"
+
+    # 4. 16 KB LOAD + 16 KB aligned GNU_RELRO end -> PASS
+    sample_good_relro = """
+Program Headers:
+  Type           Offset   VirtAddr           PhysAddr           FileSiz  MemSiz   Flg Align
+  LOAD           0x000000 0x0000000000000000 0x0000000000000000 0x003000 0x003000 R E 0x4000
+  LOAD           0x004000 0x0000000000004000 0x0000000000004000 0x006000 0x006000 RW  0x4000
+  GNU_RELRO      0x004000 0x0000000000004000 0x0000000000004000 0x004000 0x004000 R   0x1
+"""
+    ok, _ = elf16kb_checker.check_program_headers_16kb("good_relro.so", sample_good_relro)
+    assert ok, "16 KB aligned LOAD + 16 KB aligned GNU_RELRO end must pass"
+
+    # 5. 16 KB LOAD + full-segment GNU_RELRO (no writable data past relro_end) -> PASS
+    sample_full_relro = """
+Program Headers:
+  Type           Offset   VirtAddr           PhysAddr           FileSiz  MemSiz   Flg Align
+  LOAD           0x000000 0x0000000000000000 0x0000000000000000 0x003000 0x003000 R E 0x4000
+  LOAD           0x004000 0x0000000000004000 0x0000000000004000 0x001000 0x001000 RW  0x4000
+  GNU_RELRO      0x004000 0x0000000000004000 0x0000000000004000 0x001000 0x001000 R   0x1
+"""
+    ok, _ = elf16kb_checker.check_program_headers_16kb("full_relro.so", sample_full_relro)
+    assert ok, "Full-segment GNU_RELRO with no trailing writable data must pass"
+
+    # 6. Multi-64-bit ABI discovery inspects arm64-v8a AND x86_64 while skipping 32-bit armeabi-v7a
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        for rel in (
+            "armeabi-v7a/liblegacy.so",
+            "arm64-v8a/libtally_llm.so",
+            "arm64-v8a/libmlkit_google_ocr_pipeline.so",
+            "x86_64/libflutter.so",
+        ):
+            p = root / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_bytes(b"")
+        found = elf16kb_checker.discover_packaged_64bit_so_files(root)
+        found_rel = [(abi, path.name) for abi, path in found]
+        assert found_rel == [
+            ("arm64-v8a", "libmlkit_google_ocr_pipeline.so"),
+            ("arm64-v8a", "libtally_llm.so"),
+            ("x86_64", "libflutter.so"),
+        ], f"Unexpected 64-bit .so discovery: {found_rel}"
+
+    print("PASS: Android 16 KB ELF + GNU_RELRO + 64-bit ABI discovery tests (all 6 cases)")
+
+
 if __name__ == "__main__":
     test_strict_boolean_entitlement()
     test_fetch_archive_verification_and_zero_gap_publication()
     test_android_copy_helper_java()
+    test_android_16kb_elf_and_relro_checker()

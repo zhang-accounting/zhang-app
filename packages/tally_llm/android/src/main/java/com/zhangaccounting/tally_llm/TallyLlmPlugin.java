@@ -18,6 +18,7 @@ import android.provider.OpenableColumns;
 
 import androidx.exifinterface.media.ExifInterface;
 
+import com.google.android.gms.tasks.Task;
 import com.google.android.gms.tasks.Tasks;
 import com.google.mlkit.vision.common.InputImage;
 import com.google.mlkit.vision.text.Text;
@@ -38,7 +39,6 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
-import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -58,15 +58,15 @@ import io.flutter.plugin.common.PluginRegistry;
  *       {@code excludeFromBackup} on {@code com.zhangaccounting.tally_llm/storage}.</li>
  *   <li>100% offline receipt OCR via {@link MediaStore#ACTION_IMAGE_CAPTURE}
  *       (with cache-only {@link TallyOcrFileProvider}),
- *       {@link Intent#ACTION_OPEN_DOCUMENT} ({@code image/*}), downsampled
- *       bitmap decoding, and bundled ML Kit Chinese/Japanese recognizers on
+ *       {@link Intent#ACTION_OPEN_DOCUMENT} ({@code image/*}), bounded
+ *       bitmap downsampling, and bundled ML Kit Chinese/Japanese recognizers on
  *       {@code com.zhangaccounting.tally_llm/ocr}.</li>
  * </ul>
  *
  * <p>All background jobs are tracked through main-thread delivery against a
- * monotonic {@code engineGeneration} with atomic single-reply guards so
- * detaching or cancelling always deletes temporary files and never invokes a
- * detached or duplicate {@code Result}.
+ * monotonic {@code engineGeneration} with atomic single-reply guards, unique
+ * per-scan request codes, FileProvider URI revocation, ref-counted async ML Kit
+ * bitmap leases, and engine-scoped temporary file cleanup.
  */
 public final class TallyLlmPlugin
     implements FlutterPlugin,
@@ -78,16 +78,15 @@ public final class TallyLlmPlugin
   private static final String OCR_CHANNEL = "com.zhangaccounting.tally_llm/ocr";
   private static final String OCR_ENGINE_NAME = "mlkit";
   private static final String OCR_CACHE_SUBDIR = "tally_ocr";
-  private static final int DEFAULT_OCR_MAX_DIMENSION = 1600;
 
   private static final int REQUEST_CODE_PICK_GGUF = 0x5441;
-  private static final int REQUEST_CODE_OCR_CAMERA = 0x5442;
-  private static final int REQUEST_CODE_OCR_GALLERY = 0x5443;
 
   private final Handler mainHandler = new Handler(Looper.getMainLooper());
   private final Object jobsLock = new Object();
   private final Set<TallyFileCopyHelper.ActiveCopyJob> activeCopyJobs = new HashSet<>();
   private final Set<TallyOcrHelper.ActiveOcrJob> activeOcrJobs = new HashSet<>();
+  private final TallyOcrHelper.OcrRequestTracker ocrRequestTracker =
+      new TallyOcrHelper.OcrRequestTracker();
   private final AtomicLong engineGeneration = new AtomicLong(0L);
 
   private ExecutorService ioExecutor;
@@ -102,45 +101,20 @@ public final class TallyLlmPlugin
   private MethodChannel.Result pendingPickResult;
   private long pendingPickMaxBytes = -1L;
 
-  // Receipt OCR picker pending state (before image is returned to onActivityResult).
-  private PendingOcrPicker pendingOcrPicker;
-
-  private static final class PendingOcrPicker {
-    final int requestCode;
-    final MethodChannel.Result result;
-    final File cameraTempFile;
-    final int maxDimension;
-    final long startedAtNanos;
-    final AtomicBoolean settled = new AtomicBoolean(false);
-
-    PendingOcrPicker(
-        int requestCode,
-        MethodChannel.Result result,
-        File cameraTempFile,
-        int maxDimension,
-        long startedAtNanos) {
-      this.requestCode = requestCode;
-      this.result = result;
-      this.cameraTempFile = cameraTempFile;
-      this.maxDimension = maxDimension;
-      this.startedAtNanos = startedAtNanos;
-    }
-
-    void cancel(boolean notifyCancelled) {
-      TallyFileCopyHelper.deleteQuietly(cameraTempFile);
-      if (settled.compareAndSet(false, true) && notifyCancelled) {
-        long elapsedMs = Math.max(0L, (System.nanoTime() - startedAtNanos) / 1_000_000L);
-        result.success(ocrPayload("cancelled", "", 0, elapsedMs));
-      }
-    }
-  }
-
   @Override
   public void onAttachedToEngine(FlutterPluginBinding binding) {
     engineGeneration.incrementAndGet();
     applicationContext = binding.getApplicationContext();
     ioExecutor = Executors.newSingleThreadExecutor();
     ocrExecutor = Executors.newSingleThreadExecutor();
+
+    // Sweep stale orphaned receipt photos left by previously killed processes
+    // while strictly excluding files registered by any other live engine.
+    final Context ctx = applicationContext;
+    ocrExecutor.execute(
+        () ->
+            TallyOcrHelper.sweepOrphanFiles(
+                new File(ctx.getCacheDir(), OCR_CACHE_SUBDIR), TallyOcrHelper.ACTIVE_OCR_FILES));
 
     storageChannel = new MethodChannel(binding.getBinaryMessenger(), STORAGE_CHANNEL);
     storageChannel.setMethodCallHandler(this);
@@ -167,11 +141,9 @@ public final class TallyLlmPlugin
     pendingPickResult = null;
     pendingPickMaxBytes = -1L;
 
-    PendingOcrPicker ocrPicker = pendingOcrPicker;
-    pendingOcrPicker = null;
-    if (ocrPicker != null) {
-      ocrPicker.cancel(false);
-    }
+    // Tear down ONLY requests & files owned by this engine (never wipe the
+    // shared cache/tally_ocr directory where another live engine may be active).
+    ocrRequestTracker.detachAllOwned();
 
     List<TallyFileCopyHelper.ActiveCopyJob> copyJobsToCancel;
     List<TallyOcrHelper.ActiveOcrJob> ocrJobsToCancel;
@@ -204,7 +176,6 @@ public final class TallyLlmPlugin
       ocrExec.shutdownNow();
     }
 
-    cleanupOcrCacheDir(applicationContext);
     applicationContext = null;
   }
 
@@ -230,24 +201,20 @@ public final class TallyLlmPlugin
     detachActivity(true);
   }
 
-  private void detachActivity(boolean cancelPending) {
+  private void detachActivity(boolean cancelActive) {
     if (activityBinding != null) {
       activityBinding.removeActivityResultListener(this);
       activityBinding = null;
     }
     activity = null;
-    if (cancelPending) {
+    if (cancelActive) {
       if (pendingPickResult != null) {
         MethodChannel.Result callback = pendingPickResult;
         pendingPickResult = null;
         pendingPickMaxBytes = -1L;
         callback.success(null);
       }
-      if (pendingOcrPicker != null) {
-        PendingOcrPicker picker = pendingOcrPicker;
-        pendingOcrPicker = null;
-        picker.cancel(true);
-      }
+      cancelAllOcrWork(true);
     }
   }
 
@@ -314,7 +281,8 @@ public final class TallyLlmPlugin
         handleScanFromGallery(call, result);
         break;
       case "cancelActiveScan":
-        handleCancelActiveOcr(result);
+        cancelAllOcrWork(true);
+        result.success(null);
         break;
       default:
         result.notImplemented();
@@ -325,23 +293,46 @@ public final class TallyLlmPlugin
   private int parseMaxOcrDimension(MethodCall call) {
     Object raw = call.argument("maxImageDimension");
     if (raw instanceof Number) {
-      int value = ((Number) raw).intValue();
-      if (value >= 256 && value <= 4096) {
-        return value;
-      }
+      return TallyOcrHelper.clampMaxDimension(((Number) raw).intValue());
     }
-    return DEFAULT_OCR_MAX_DIMENSION;
+    return TallyOcrHelper.DEFAULT_OCR_MAX_DIMENSION;
   }
 
   private boolean hasActiveOcrSession() {
-    if (pendingOcrPicker != null) return true;
+    if (ocrRequestTracker.hasActivePending()) return true;
     synchronized (jobsLock) {
       return !activeOcrJobs.isEmpty();
     }
   }
 
+  private TallyOcrHelper.OcrCallback wrapResultCallback(MethodChannel.Result result) {
+    return new TallyOcrHelper.OcrCallback() {
+      @Override
+      public void onSuccess(String text, int lineCount, long elapsedMs) {
+        result.success(ocrPayload("ok", text, lineCount, elapsedMs));
+      }
+
+      @Override
+      public void onNoText(long elapsedMs) {
+        result.success(ocrPayload("no_text", "", 0, elapsedMs));
+      }
+
+      @Override
+      public void onCancelled(long elapsedMs) {
+        result.success(ocrPayload("cancelled", "", 0, elapsedMs));
+      }
+
+      @Override
+      public void onError(String code, String message) {
+        result.error(code, message, null);
+      }
+    };
+  }
+
   private void handleScanFromCamera(MethodCall call, MethodChannel.Result result) {
-    if (activity == null || applicationContext == null) {
+    final Activity hostActivity = activity;
+    final Context ctx = applicationContext;
+    if (hostActivity == null || ctx == null) {
       result.error("NO_ACTIVITY", "No active Android activity for camera capture", null);
       return;
     }
@@ -350,7 +341,7 @@ public final class TallyLlmPlugin
       return;
     }
 
-    PackageManager pm = activity.getPackageManager();
+    PackageManager pm = hostActivity.getPackageManager();
     if (pm == null || !pm.hasSystemFeature(PackageManager.FEATURE_CAMERA_ANY)) {
       result.error("CAMERA_UNAVAILABLE", "Camera hardware is not available on this device", null);
       return;
@@ -362,58 +353,67 @@ public final class TallyLlmPlugin
       return;
     }
 
-    File ocrDir = new File(applicationContext.getCacheDir(), OCR_CACHE_SUBDIR);
+    File ocrDir = new File(ctx.getCacheDir(), OCR_CACHE_SUBDIR);
     if (!ocrDir.exists() && !ocrDir.mkdirs()) {
       result.error("IMAGE_LOAD_FAILED", "Could not create temporary receipt cache directory", null);
       return;
     }
+    TallyOcrHelper.sweepOrphanFiles(ocrDir, TallyOcrHelper.ACTIVE_OCR_FILES);
 
     File tempFile = new File(ocrDir, "receipt_" + UUID.randomUUID().toString() + ".jpg");
-    Uri outputUri;
+    final Uri outputUri;
     try {
-      String authority = applicationContext.getPackageName() + ".tally_llm.ocr.fileprovider";
-      outputUri = TallyOcrFileProvider.getUriForFile(applicationContext, authority, tempFile);
+      String authority = ctx.getPackageName() + ".tally_llm.ocr.fileprovider";
+      outputUri = TallyOcrFileProvider.getUriForFile(ctx, authority, tempFile);
     } catch (Exception e) {
       TallyFileCopyHelper.deleteQuietly(tempFile);
       result.error("LAUNCH_FAILED", "Failed to create receipt file URI: " + e.getMessage(), null);
       return;
     }
 
+    final Runnable revokeUri =
+        () ->
+            ctx.revokeUriPermission(
+                outputUri,
+                Intent.FLAG_GRANT_WRITE_URI_PERMISSION | Intent.FLAG_GRANT_READ_URI_PERMISSION);
+
     intent.putExtra(MediaStore.EXTRA_OUTPUT, outputUri);
     intent.addFlags(
         Intent.FLAG_GRANT_WRITE_URI_PERMISSION | Intent.FLAG_GRANT_READ_URI_PERMISSION);
 
     int maxDim = parseMaxOcrDimension(call);
-    PendingOcrPicker picker =
-        new PendingOcrPicker(
-            REQUEST_CODE_OCR_CAMERA, result, tempFile, maxDim, System.nanoTime());
-    pendingOcrPicker = picker;
+    long generation = engineGeneration.get();
+    TallyOcrHelper.PendingPickerRequest pending =
+        ocrRequestTracker.registerPending(
+            true,
+            tempFile,
+            maxDim,
+            generation,
+            System.nanoTime(),
+            revokeUri,
+            wrapResultCallback(result));
 
     try {
-      activity.startActivityForResult(intent, REQUEST_CODE_OCR_CAMERA);
+      hostActivity.startActivityForResult(intent, pending.requestCode);
     } catch (SecurityException se) {
-      pendingOcrPicker = null;
-      TallyFileCopyHelper.deleteQuietly(tempFile);
-      if (picker.settled.compareAndSet(false, true)) {
+      if (ocrRequestTracker.abortLaunch(pending.requestCode)) {
         result.error("PERMISSION_DENIED", "Camera permission denied: " + se.getMessage(), null);
       }
     } catch (ActivityNotFoundException anf) {
-      pendingOcrPicker = null;
-      TallyFileCopyHelper.deleteQuietly(tempFile);
-      if (picker.settled.compareAndSet(false, true)) {
+      if (ocrRequestTracker.abortLaunch(pending.requestCode)) {
         result.error("CAMERA_UNAVAILABLE", "Camera app unavailable: " + anf.getMessage(), null);
       }
     } catch (Exception e) {
-      pendingOcrPicker = null;
-      TallyFileCopyHelper.deleteQuietly(tempFile);
-      if (picker.settled.compareAndSet(false, true)) {
+      if (ocrRequestTracker.abortLaunch(pending.requestCode)) {
         result.error("LAUNCH_FAILED", e.getMessage(), null);
       }
     }
   }
 
   private void handleScanFromGallery(MethodCall call, MethodChannel.Result result) {
-    if (activity == null || applicationContext == null) {
+    final Activity hostActivity = activity;
+    final Context ctx = applicationContext;
+    if (hostActivity == null || ctx == null) {
       result.error("NO_ACTIVITY", "No active Android activity for photo picker", null);
       return;
     }
@@ -427,37 +427,38 @@ public final class TallyLlmPlugin
     intent.setType("image/*");
 
     int maxDim = parseMaxOcrDimension(call);
-    PendingOcrPicker picker =
-        new PendingOcrPicker(REQUEST_CODE_OCR_GALLERY, result, null, maxDim, System.nanoTime());
-    pendingOcrPicker = picker;
+    long generation = engineGeneration.get();
+    TallyOcrHelper.PendingPickerRequest pending =
+        ocrRequestTracker.registerPending(
+            false,
+            null,
+            maxDim,
+            generation,
+            System.nanoTime(),
+            null,
+            wrapResultCallback(result));
 
     try {
-      activity.startActivityForResult(intent, REQUEST_CODE_OCR_GALLERY);
+      hostActivity.startActivityForResult(intent, pending.requestCode);
     } catch (Exception e) {
-      pendingOcrPicker = null;
-      if (picker.settled.compareAndSet(false, true)) {
+      if (ocrRequestTracker.abortLaunch(pending.requestCode)) {
         result.error("LAUNCH_FAILED", e.getMessage(), null);
       }
     }
   }
 
-  private void handleCancelActiveOcr(MethodChannel.Result result) {
-    PendingOcrPicker picker = pendingOcrPicker;
-    pendingOcrPicker = null;
-    if (picker != null) {
-      picker.cancel(true);
-    }
+  private void cancelAllOcrWork(boolean notifyCancelled) {
+    long now = System.nanoTime();
+    ocrRequestTracker.cancelAllPending(notifyCancelled, now);
 
     List<TallyOcrHelper.ActiveOcrJob> jobsToCancel;
     synchronized (jobsLock) {
       jobsToCancel = new ArrayList<>(activeOcrJobs);
       activeOcrJobs.clear();
     }
-    long now = System.nanoTime();
     for (TallyOcrHelper.ActiveOcrJob job : jobsToCancel) {
-      job.cancelAndCleanup(true, now);
+      job.cancelAndCleanup(notifyCancelled, now);
     }
-    result.success(null);
   }
 
   // MARK: - Activity Results
@@ -467,10 +468,14 @@ public final class TallyLlmPlugin
     if (requestCode == REQUEST_CODE_PICK_GGUF) {
       return handleGgufPickResult(resultCode, data);
     }
-    if (requestCode == REQUEST_CODE_OCR_CAMERA || requestCode == REQUEST_CODE_OCR_GALLERY) {
-      return handleOcrPickResult(requestCode, resultCode, data);
+    TallyOcrHelper.PickerResultMatch match = ocrRequestTracker.onActivityResult(requestCode);
+    if (match.kind == TallyOcrHelper.PickerResultMatch.Kind.NOT_OWNED) {
+      return false;
     }
-    return false;
+    if (match.kind == TallyOcrHelper.PickerResultMatch.Kind.LATE_CANCELLED_CLEANED) {
+      return true;
+    }
+    return handleOcrPickResult(match.request, resultCode, data);
   }
 
   private boolean handleGgufPickResult(int resultCode, Intent data) {
@@ -536,80 +541,51 @@ public final class TallyLlmPlugin
     return true;
   }
 
-  private boolean handleOcrPickResult(int requestCode, int resultCode, Intent data) {
-    PendingOcrPicker picker = pendingOcrPicker;
-    if (picker == null || picker.requestCode != requestCode) {
+  private boolean handleOcrPickResult(
+      TallyOcrHelper.PendingPickerRequest pending, int resultCode, Intent data) {
+    final TallyOcrHelper.OcrCallback callback = pending.callback;
+    final File cameraFile = pending.cameraTempFile;
+    final int maxDimension = pending.maxDimension;
+    final long boundGeneration = pending.engineGeneration;
+
+    // Verify engine generation bound at launch time is still live.
+    if (engineGeneration.get() != boundGeneration) {
+      TallyOcrHelper.unregisterAndDeleteFile(cameraFile, TallyOcrHelper.ACTIVE_OCR_FILES);
       return true;
     }
-    pendingOcrPicker = null;
-
-    if (!picker.settled.compareAndSet(false, true)) {
-      TallyFileCopyHelper.deleteQuietly(picker.cameraTempFile);
-      return true;
-    }
-
-    final MethodChannel.Result callback = picker.result;
-    final File cameraFile = picker.cameraTempFile;
-    final int maxDimension = picker.maxDimension;
 
     if (resultCode != Activity.RESULT_OK) {
-      TallyFileCopyHelper.deleteQuietly(cameraFile);
-      long elapsedMs = Math.max(0L, (System.nanoTime() - picker.startedAtNanos) / 1_000_000L);
-      callback.success(ocrPayload("cancelled", "", 0, elapsedMs));
+      TallyOcrHelper.unregisterAndDeleteFile(cameraFile, TallyOcrHelper.ACTIVE_OCR_FILES);
+      long elapsedMs = Math.max(0L, (System.nanoTime() - pending.startedAtNanos) / 1_000_000L);
+      callback.onCancelled(elapsedMs);
       return true;
     }
 
-    final Uri galleryUri =
-        requestCode == REQUEST_CODE_OCR_GALLERY && data != null ? data.getData() : null;
-    if (requestCode == REQUEST_CODE_OCR_GALLERY && galleryUri == null) {
-      long elapsedMs = Math.max(0L, (System.nanoTime() - picker.startedAtNanos) / 1_000_000L);
-      callback.success(ocrPayload("cancelled", "", 0, elapsedMs));
+    final Uri galleryUri = !pending.isCamera && data != null ? data.getData() : null;
+    if (!pending.isCamera && galleryUri == null) {
+      long elapsedMs = Math.max(0L, (System.nanoTime() - pending.startedAtNanos) / 1_000_000L);
+      callback.onCancelled(elapsedMs);
       return true;
     }
 
-    if (requestCode == REQUEST_CODE_OCR_CAMERA
+    if (pending.isCamera
         && (cameraFile == null || !cameraFile.exists() || cameraFile.length() == 0L)) {
-      TallyFileCopyHelper.deleteQuietly(cameraFile);
-      callback.error("IMAGE_LOAD_FAILED", "Captured receipt image was empty or missing", null);
+      TallyOcrHelper.unregisterAndDeleteFile(cameraFile, TallyOcrHelper.ACTIVE_OCR_FILES);
+      callback.onError("IMAGE_LOAD_FAILED", "Captured receipt image was empty or missing");
       return true;
     }
 
     final Context ctx = applicationContext;
     final ExecutorService executor = ocrExecutor;
-    final long generation = engineGeneration.get();
     if (ctx == null || executor == null) {
-      TallyFileCopyHelper.deleteQuietly(cameraFile);
-      callback.error("DETACHED", "Plugin detached before receipt OCR could start", null);
+      TallyOcrHelper.unregisterAndDeleteFile(cameraFile, TallyOcrHelper.ACTIVE_OCR_FILES);
+      callback.onError("DETACHED", "Plugin detached before receipt OCR could start");
       return true;
     }
 
     final long ocrStartedAt = System.nanoTime();
     final TallyOcrHelper.ActiveOcrJob job =
-        new TallyOcrHelper.ActiveOcrJob(
-            cameraFile,
-            generation,
-            ocrStartedAt,
-            new TallyOcrHelper.OcrCallback() {
-              @Override
-              public void onSuccess(String text, int lineCount, long elapsedMs) {
-                callback.success(ocrPayload("ok", text, lineCount, elapsedMs));
-              }
-
-              @Override
-              public void onNoText(long elapsedMs) {
-                callback.success(ocrPayload("no_text", "", 0, elapsedMs));
-              }
-
-              @Override
-              public void onCancelled(long elapsedMs) {
-                callback.success(ocrPayload("cancelled", "", 0, elapsedMs));
-              }
-
-              @Override
-              public void onError(String code, String message) {
-                callback.error(code, message, null);
-              }
-            });
+        new TallyOcrHelper.ActiveOcrJob(cameraFile, boundGeneration, ocrStartedAt, callback);
 
     synchronized (jobsLock) {
       activeOcrJobs.add(job);
@@ -623,7 +599,7 @@ public final class TallyLlmPlugin
       synchronized (jobsLock) {
         activeOcrJobs.remove(job);
       }
-      TallyFileCopyHelper.deleteQuietly(cameraFile);
+      job.cleanupTempFile();
       job.deliverOnceOnMain(TallyOcrHelper.OcrOutcome.error("OCR_FAILED", e.getMessage()));
     }
     return true;
@@ -638,85 +614,112 @@ public final class TallyLlmPlugin
     final Thread workerThread = Thread.currentThread();
     job.setCancelHook(workerThread::interrupt);
 
-    Bitmap bitmap = null;
+    final AtomicReference<TallyOcrHelper.DeferredResourceLease> bitmapLeaseRef =
+        new AtomicReference<>();
     try {
-      if (job.isCancelled()) {
-        dispatchOcrOutcome(
-            job, TallyOcrHelper.OcrOutcome.cancelled(job.elapsedMs(System.nanoTime())));
-        return;
-      }
+      TallyOcrHelper.OcrOutcome guardedFailure =
+          TallyOcrHelper.runWithOomGuard(
+              job,
+              () -> {
+                if (job.isCancelled()) {
+                  dispatchOcrOutcome(
+                      job, TallyOcrHelper.OcrOutcome.cancelled(job.elapsedMs(System.nanoTime())));
+                  return;
+                }
 
-      int rotationDegrees = readExifRotationDegrees(resolver, cameraFile, galleryUri, job);
-      if (job.isCancelled()) {
-        dispatchOcrOutcome(
-            job, TallyOcrHelper.OcrOutcome.cancelled(job.elapsedMs(System.nanoTime())));
-        return;
-      }
+                int rotationDegrees = readExifRotationDegrees(resolver, cameraFile, galleryUri, job);
+                if (job.isCancelled()) {
+                  dispatchOcrOutcome(
+                      job, TallyOcrHelper.OcrOutcome.cancelled(job.elapsedMs(System.nanoTime())));
+                  return;
+                }
 
-      bitmap = decodeDownsampledBitmap(resolver, cameraFile, galleryUri, maxDimension, job);
-      if (job.isCancelled()) {
-        dispatchOcrOutcome(
-            job, TallyOcrHelper.OcrOutcome.cancelled(job.elapsedMs(System.nanoTime())));
-        return;
-      }
-      if (bitmap == null) {
-        dispatchOcrOutcome(
-            job,
-            TallyOcrHelper.OcrOutcome.error(
-                "IMAGE_LOAD_FAILED", "Could not decode receipt image"));
-        return;
-      }
+                Bitmap bitmap =
+                    decodeDownsampledBitmap(resolver, cameraFile, galleryUri, maxDimension, job);
+                // Camera file is no longer needed once decoded into RAM.
+                job.cleanupTempFile();
 
-      InputImage inputImage = InputImage.fromBitmap(bitmap, rotationDegrees);
-      TallyOcrHelper.ReconstructedText chineseResult =
-          recognizeWithClient(
-              TextRecognition.getClient(new ChineseTextRecognizerOptions.Builder().build()),
-              inputImage,
-              job);
-      if (job.isCancelled()) {
-        dispatchOcrOutcome(
-            job, TallyOcrHelper.OcrOutcome.cancelled(job.elapsedMs(System.nanoTime())));
-        return;
-      }
+                if (bitmap == null) {
+                  if (job.isCancelled()) {
+                    dispatchOcrOutcome(
+                        job,
+                        TallyOcrHelper.OcrOutcome.cancelled(job.elapsedMs(System.nanoTime())));
+                  } else {
+                    dispatchOcrOutcome(
+                        job,
+                        TallyOcrHelper.OcrOutcome.error(
+                            "IMAGE_LOAD_FAILED", "Could not decode receipt image"));
+                  }
+                  return;
+                }
 
-      TallyOcrHelper.ReconstructedText japaneseResult =
-          recognizeWithClient(
-              TextRecognition.getClient(new JapaneseTextRecognizerOptions.Builder().build()),
-              inputImage,
-              job);
-      if (job.isCancelled()) {
-        dispatchOcrOutcome(
-            job, TallyOcrHelper.OcrOutcome.cancelled(job.elapsedMs(System.nanoTime())));
-        return;
-      }
+                final Bitmap decodedBitmap = bitmap;
+                final TallyOcrHelper.DeferredResourceLease bitmapLease =
+                    new TallyOcrHelper.DeferredResourceLease(
+                        () -> {
+                          if (!decodedBitmap.isRecycled()) {
+                            decodedBitmap.recycle();
+                          }
+                        });
+                bitmapLeaseRef.set(bitmapLease);
 
-      TallyOcrHelper.ReconstructedText best =
-          TallyOcrHelper.selectBestScriptResult(chineseResult, japaneseResult);
-      long elapsedMs = job.elapsedMs(System.nanoTime());
-      if (best.isEmpty()) {
-        dispatchOcrOutcome(job, TallyOcrHelper.OcrOutcome.noText(elapsedMs));
-      } else {
-        dispatchOcrOutcome(job, TallyOcrHelper.OcrOutcome.ok(best.text, best.lineCount, elapsedMs));
-      }
-    } catch (InterruptedException ie) {
-      Thread.currentThread().interrupt();
-      dispatchOcrOutcome(
-          job, TallyOcrHelper.OcrOutcome.cancelled(job.elapsedMs(System.nanoTime())));
-    } catch (Exception e) {
-      if (job.isCancelled()) {
-        dispatchOcrOutcome(
-            job, TallyOcrHelper.OcrOutcome.cancelled(job.elapsedMs(System.nanoTime())));
-      } else {
-        String msg = e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName();
-        dispatchOcrOutcome(job, TallyOcrHelper.OcrOutcome.error("OCR_FAILED", msg));
+                if (job.isCancelled()) {
+                  dispatchOcrOutcome(
+                      job, TallyOcrHelper.OcrOutcome.cancelled(job.elapsedMs(System.nanoTime())));
+                  return;
+                }
+
+                InputImage inputImage = InputImage.fromBitmap(decodedBitmap, rotationDegrees);
+                TallyOcrHelper.ReconstructedText chineseResult =
+                    recognizeWithClient(
+                        TextRecognition.getClient(
+                            new ChineseTextRecognizerOptions.Builder().build()),
+                        inputImage,
+                        bitmapLease,
+                        job);
+                if (job.isCancelled()) {
+                  dispatchOcrOutcome(
+                      job, TallyOcrHelper.OcrOutcome.cancelled(job.elapsedMs(System.nanoTime())));
+                  return;
+                }
+
+                TallyOcrHelper.ReconstructedText japaneseResult =
+                    recognizeWithClient(
+                        TextRecognition.getClient(
+                            new JapaneseTextRecognizerOptions.Builder().build()),
+                        inputImage,
+                        bitmapLease,
+                        job);
+                if (job.isCancelled()) {
+                  dispatchOcrOutcome(
+                      job, TallyOcrHelper.OcrOutcome.cancelled(job.elapsedMs(System.nanoTime())));
+                  return;
+                }
+
+                TallyOcrHelper.ReconstructedText best =
+                    TallyOcrHelper.selectBestScriptResult(chineseResult, japaneseResult);
+                long elapsedMs = job.elapsedMs(System.nanoTime());
+                if (best.isEmpty()) {
+                  dispatchOcrOutcome(job, TallyOcrHelper.OcrOutcome.noText(elapsedMs));
+                } else {
+                  dispatchOcrOutcome(
+                      job, TallyOcrHelper.OcrOutcome.ok(best.text, best.lineCount, elapsedMs));
+                }
+              });
+
+      if (guardedFailure != null) {
+        dispatchOcrOutcome(job, guardedFailure);
       }
     } finally {
       job.clearCancelHook();
       job.clearStream();
-      if (bitmap != null && !bitmap.isRecycled()) {
-        bitmap.recycle();
+      TallyOcrHelper.DeferredResourceLease lease = bitmapLeaseRef.getAndSet(null);
+      if (lease != null) {
+        // Release owner's ref; if an interrupted ML Kit Task is still reading
+        // the Bitmap, its completion listener releases the final ref safely.
+        lease.release();
       }
-      TallyFileCopyHelper.deleteQuietly(cameraFile);
+      job.cleanupTempFile();
       // Clear interrupt flag on pooled executor thread so future tasks stay healthy.
       Thread.interrupted();
     }
@@ -736,37 +739,73 @@ public final class TallyLlmPlugin
   }
 
   private TallyOcrHelper.ReconstructedText recognizeWithClient(
-      TextRecognizer recognizer, InputImage image, TallyOcrHelper.ActiveOcrJob job)
+      final TextRecognizer recognizer,
+      InputImage image,
+      final TallyOcrHelper.DeferredResourceLease bitmapLease,
+      TallyOcrHelper.ActiveOcrJob job)
       throws Exception {
-    try {
-      if (job.isCancelled()) {
-        return TallyOcrHelper.ReconstructedText.EMPTY;
-      }
-      Text result = Tasks.await(recognizer.process(image));
-      if (job.isCancelled() || result == null) {
-        return TallyOcrHelper.ReconstructedText.EMPTY;
-      }
-      List<TallyOcrHelper.TextBox> boxes = new ArrayList<>();
-      for (Text.TextBlock block : result.getTextBlocks()) {
-        for (Text.Line line : block.getLines()) {
-          String lineText = line.getText();
-          if (lineText == null || lineText.trim().isEmpty()) continue;
-          Rect box = line.getBoundingBox();
-          if (box != null) {
-            boxes.add(new TallyOcrHelper.TextBox(lineText, box.left, box.top, box.right, box.bottom));
-          } else {
-            boxes.add(new TallyOcrHelper.TextBox(lineText, 0, boxes.size() * 20, 100, boxes.size() * 20 + 18));
-          }
-        }
-      }
-      return TallyOcrHelper.reconstructReadingOrder(boxes);
-    } finally {
+    if (job.isCancelled() || !bitmapLease.acquire()) {
       try {
         recognizer.close();
       } catch (Exception ignored) {
-        // Best-effort native recognizer release.
+      }
+      return TallyOcrHelper.ReconstructedText.EMPTY;
+    }
+
+    Task<Text> task;
+    try {
+      task = recognizer.process(image);
+    } catch (Throwable t) {
+      try {
+        recognizer.close();
+      } catch (Exception ignored) {
+      } finally {
+        bitmapLease.release();
+      }
+      if (t instanceof Exception) {
+        throw (Exception) t;
+      }
+      if (t instanceof Error) {
+        throw (Error) t;
+      }
+      throw new RuntimeException(t);
+    }
+
+    // Always close the recognizer and release the shared bitmap lease ONLY when
+    // the asynchronous ML Kit Task actually completes, even if Tasks.await is
+    // interrupted early by cancelActiveScan.
+    task.addOnCompleteListener(
+        Runnable::run,
+        completed -> {
+          try {
+            recognizer.close();
+          } catch (Exception ignored) {
+            // Best-effort native recognizer release.
+          } finally {
+            bitmapLease.release();
+          }
+        });
+
+    Text result = Tasks.await(task);
+    if (job.isCancelled() || result == null) {
+      return TallyOcrHelper.ReconstructedText.EMPTY;
+    }
+    List<TallyOcrHelper.TextBox> boxes = new ArrayList<>();
+    for (Text.TextBlock block : result.getTextBlocks()) {
+      for (Text.Line line : block.getLines()) {
+        String lineText = line.getText();
+        if (lineText == null || lineText.trim().isEmpty()) continue;
+        Rect box = line.getBoundingBox();
+        if (box != null) {
+          boxes.add(new TallyOcrHelper.TextBox(lineText, box.left, box.top, box.right, box.bottom));
+        } else {
+          boxes.add(
+              new TallyOcrHelper.TextBox(
+                  lineText, 0, boxes.size() * 20, 100, boxes.size() * 20 + 18));
+        }
       }
     }
+    return TallyOcrHelper.reconstructReadingOrder(boxes);
   }
 
   private int readExifRotationDegrees(
@@ -795,6 +834,7 @@ public final class TallyLlmPlugin
       int maxDimension,
       TallyOcrHelper.ActiveOcrJob job)
       throws Exception {
+    int limit = TallyOcrHelper.clampMaxDimension(maxDimension);
     BitmapFactory.Options bounds = new BitmapFactory.Options();
     bounds.inJustDecodeBounds = true;
     try (InputStream boundsStream = openImageStream(resolver, cameraFile, galleryUri)) {
@@ -811,7 +851,7 @@ public final class TallyLlmPlugin
 
     BitmapFactory.Options decodeOpts = new BitmapFactory.Options();
     decodeOpts.inSampleSize =
-        TallyOcrHelper.computeInSampleSize(bounds.outWidth, bounds.outHeight, maxDimension);
+        TallyOcrHelper.computeInSampleSize(bounds.outWidth, bounds.outHeight, limit);
     decodeOpts.inPreferredConfig = Bitmap.Config.ARGB_8888;
 
     Bitmap decoded;
@@ -828,8 +868,8 @@ public final class TallyLlmPlugin
     int width = decoded.getWidth();
     int height = decoded.getHeight();
     int longest = Math.max(width, height);
-    if (longest > maxDimension && maxDimension > 0) {
-      float ratio = (float) maxDimension / (float) longest;
+    if (longest > limit) {
+      float ratio = (float) limit / (float) longest;
       int targetW = Math.max(1, Math.round(width * ratio));
       int targetH = Math.max(1, Math.round(height * ratio));
       Bitmap scaled = Bitmap.createScaledBitmap(decoded, targetW, targetH, true);
@@ -861,21 +901,6 @@ public final class TallyLlmPlugin
     map.put("elapsedMs", Math.max(0L, elapsedMs));
     map.put("engine", OCR_ENGINE_NAME);
     return map;
-  }
-
-  private static void cleanupOcrCacheDir(Context ctx) {
-    if (ctx == null) return;
-    try {
-      File dir = new File(ctx.getCacheDir(), OCR_CACHE_SUBDIR);
-      File[] files = dir.listFiles();
-      if (files != null) {
-        for (File f : files) {
-          TallyFileCopyHelper.deleteQuietly(f);
-        }
-      }
-    } catch (Exception ignored) {
-      // Best-effort temp cleanup.
-    }
   }
 
   // MARK: - Storage Copy Job

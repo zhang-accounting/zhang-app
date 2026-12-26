@@ -166,6 +166,16 @@ class MethodChannelTallyReceiptOcrBridge implements TallyReceiptOcrBridge {
     }
   }
 
+  static const int minImageDimension = 256;
+  static const int maxAllowedImageDimension = 1600;
+
+  static int clampImageDimension(int value) {
+    if (value <= 0) return maxAllowedImageDimension;
+    if (value < minImageDimension) return minImageDimension;
+    if (value > maxAllowedImageDimension) return maxAllowedImageDimension;
+    return value;
+  }
+
   Future<TallyOcrResult> _invokeScan(
     String method, {
     required int maxImageDimension,
@@ -179,7 +189,7 @@ class MethodChannelTallyReceiptOcrBridge implements TallyReceiptOcrBridge {
     }
     try {
       final raw = await _channel.invokeMethod<Object?>(method, {
-        'maxImageDimension': maxImageDimension,
+        'maxImageDimension': clampImageDimension(maxImageDimension),
       });
       return _parseResult(raw);
     } on MissingPluginException catch (e) {

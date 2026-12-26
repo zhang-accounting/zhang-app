@@ -95,7 +95,9 @@ class _ControllableOcrBackend extends FakeTallyBackend {
 
   final bool ignoreCancel;
   String? nextOutput;
+  Object? nextInferError;
   Completer<String>? inferGate;
+  final List<Completer<void>> warmUpGates = <Completer<void>>[];
   int cancelCalls = 0;
   final List<String> events = <String>[];
 
@@ -105,6 +107,10 @@ class _ControllableOcrBackend extends FakeTallyBackend {
     String? prefixHash,
   }) async {
     events.add('warmUp');
+    if (warmUpGates.isNotEmpty) {
+      final gate = warmUpGates.removeAt(0);
+      await gate.future;
+    }
     return super.warmUp(systemPrefix, prefixHash: prefixHash);
   }
 
@@ -114,6 +120,11 @@ class _ControllableOcrBackend extends FakeTallyBackend {
     void Function(String token)? onToken,
   }) async {
     events.add('infer:${request.channel.wire}');
+    final err = nextInferError;
+    if (err != null) {
+      recordedRequests.add(request);
+      throw err;
+    }
     final gate = inferGate;
     if (gate != null) {
       recordedRequests.add(request);
@@ -205,6 +216,8 @@ Future<FakeAdapter> _pumpScreen(
   required TallyModelState modelState,
   required _ControllableOcrBackend backend,
   required FakeTallyReceiptOcrBridge ocrBridge,
+  Future<List<Account>> Function()? accountsLoader,
+  bool includeUsdCommodity = false,
   Locale locale = const Locale('en'),
   ThemeData? theme,
 }) async {
@@ -251,7 +264,9 @@ Future<FakeAdapter> _pumpScreen(
           () => DateTime(2026, 12, 26, 10, 0),
         ),
         pickerAccountsProvider.overrideWith(
-          (ref) => Future.value(_syntheticAccounts),
+          (ref) => accountsLoader != null
+              ? accountsLoader()
+              : Future.value(_syntheticAccounts),
         ),
         ledgerOptionsProvider.overrideWith(
           (ref) async => const LedgerOptions({'operating_currency': 'CNY'}),
@@ -264,6 +279,13 @@ Future<FakeAdapter> _pumpScreen(
               prefix: '¥',
               totalAmount: Decimal.zero,
             ),
+            if (includeUsdCommodity)
+              'USD': Commodity(
+                name: 'USD',
+                precision: 2,
+                prefix: r'$',
+                totalAmount: Decimal.zero,
+              ),
           },
         ),
         transactionHistoryProvider.overrideWith(_StubHistory.new),
@@ -1043,6 +1065,252 @@ void main() {
         expect(
           find.byKey(const Key('tally.prefill.summaryBanner')),
           findsNothing,
+        );
+      },
+    );
+
+    testWidgets(
+      'M5: clears scanning indicator on modal-covered early exit and accounts-closed early exit so user can re-scan immediately',
+      (tester) async {
+        // Path 1: DatePicker dialog covers NewTransactionScreen while OCR completes.
+        final ocrGate1 = Completer<TallyOcrResult>();
+        final ocrBridge = FakeTallyReceiptOcrBridge()..pendingGate = ocrGate1;
+        final backend = _ControllableOcrBackend()
+          ..nextOutput = _simpleReceiptIrJson();
+
+        var accountsToReturn = List<Account>.of(_syntheticAccounts);
+        await _pumpScreen(
+          tester,
+          modelState: _readyModelState(),
+          backend: backend,
+          ocrBridge: ocrBridge,
+          accountsLoader: () async => accountsToReturn,
+        );
+
+        await tester.tap(find.byKey(const Key('tally.smartFill.scanReceipt')));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(const Key('tally.receiptSheet.camera')));
+        await tester.pump();
+        expect(find.text('Scanning receipt offline…'), findsOneWidget);
+
+        // Open DatePicker modal over NewTransactionScreen (route no longer current).
+        // Use bounded pump because LinearProgressIndicator is still animating underneath.
+        await tester.tap(find.byKey(const Key('add.date')));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 300));
+
+        // OCR completes while DatePicker covers the route -> early exit.
+        ocrGate1.complete(
+          const TallyOcrResult(
+            status: TallyOcrStatus.ok,
+            text: 'Covered Cafe 32.00',
+            lineCount: 1,
+            engine: 'fake',
+          ),
+        );
+        await tester.pump();
+
+        // Dismiss DatePicker without modifying form.
+        await tester.tap(find.text('Cancel'));
+        await tester.pumpAndSettle();
+
+        // Scanning indicator MUST be cleared and scan button immediately usable!
+        expect(
+          find.byKey(const Key('tally.smartFill.inferringRow')),
+          findsNothing,
+        );
+        expect(
+          find.byKey(const Key('tally.smartFill.scanReceipt')),
+          findsOneWidget,
+        );
+        expect(backend.recordedRequests, isEmpty);
+
+        // Path 2: Accounts refresh to all-closed while OCR is pending -> early exit in inference guard.
+        final ocrGate2 = Completer<TallyOcrResult>();
+        ocrBridge.pendingGate = ocrGate2;
+        await tester.tap(find.byKey(const Key('tally.smartFill.scanReceipt')));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(const Key('tally.receiptSheet.gallery')));
+        await tester.pump();
+        expect(find.text('Scanning receipt offline…'), findsOneWidget);
+
+        // Refresh pickerAccountsProvider to all-closed accounts before OCR completes.
+        accountsToReturn = [
+          for (final a in _syntheticAccounts) _acc(a.name, open: false),
+        ];
+        final container = ProviderScope.containerOf(
+          tester.element(find.byType(NewTransactionScreen)),
+        );
+        container.invalidate(pickerAccountsProvider);
+        await container.read(pickerAccountsProvider.future);
+        await tester.pump();
+
+        ocrGate2.complete(
+          const TallyOcrResult(
+            status: TallyOcrStatus.ok,
+            text: 'Closed Accounts Cafe 32.00',
+            lineCount: 1,
+            engine: 'fake',
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        // Scanning progress MUST be cleared even though inference guard exited early.
+        expect(
+          find.byKey(const Key('tally.smartFill.inferringRow')),
+          findsNothing,
+        );
+        expect(backend.recordedRequests, isEmpty);
+
+        // Reload open accounts and verify immediate re-scan succeeds.
+        accountsToReturn = List<Account>.of(_syntheticAccounts);
+        container.invalidate(pickerAccountsProvider);
+        await tester.pumpAndSettle();
+
+        ocrBridge.pendingGate = null;
+        ocrBridge.nextCameraResult = const TallyOcrResult(
+          status: TallyOcrStatus.ok,
+          text: 'Corner Cafe\nIced Latte 32.00',
+          lineCount: 2,
+          engine: 'fake',
+        );
+        await tester.tap(find.byKey(const Key('tally.smartFill.scanReceipt')));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(const Key('tally.receiptSheet.camera')));
+        await tester.pumpAndSettle();
+        expect(
+          find.byKey(const Key('tally.prefill.summaryBanner')),
+          findsOneWidget,
+        );
+      },
+    );
+
+    testWidgets(
+      'M6: deduplicates identical in-flight warmUp and cancels remaining warmUp on × after first completes',
+      (tester) async {
+        final warmUpGate1 = Completer<void>();
+        final warmUpGate2 = Completer<void>();
+        final ocrGate = Completer<TallyOcrResult>();
+
+        final backend = _ControllableOcrBackend()
+          ..warmUpGates.addAll([warmUpGate1, warmUpGate2]);
+        final ocrBridge = FakeTallyReceiptOcrBridge()..pendingGate = ocrGate;
+
+        await _pumpScreen(
+          tester,
+          modelState: _readyModelState(),
+          backend: backend,
+          ocrBridge: ocrBridge,
+          includeUsdCommodity: true,
+        );
+
+        // Initial mount started warmUp #1 (CNY prefix), still pending on warmUpGate1.
+        expect(backend.events.where((e) => e == 'warmUp'), hasLength(1));
+
+        // Switch commodity to USD -> triggers warmUp #2 (USD prefix), still pending on warmUpGate2.
+        await tester.tap(find.byKey(const Key('add.commodity')));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(const Key('add.commodity.USD')));
+        await tester.pump();
+        await tester.pump();
+        expect(backend.events.where((e) => e == 'warmUp'), hasLength(2));
+
+        // Start receipt scan with USD still active -> same USD prefix dedupes (still 2 warmUp calls).
+        await tester.tap(find.byKey(const Key('tally.smartFill.scanReceipt')));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(const Key('tally.receiptSheet.camera')));
+        await tester.pump();
+        expect(backend.events.where((e) => e == 'warmUp'), hasLength(2));
+
+        // Complete warmUp #1 FIRST while warmUp #2 is STILL in flight!
+        warmUpGate1.complete();
+        await tester.pump();
+
+        // Tap × -> activeWarmUpCount is still 1 (warmUp #2 running), so backend.cancel() MUST be called!
+        await tester.tap(find.byKey(const Key('tally.smartFill.cancel')));
+        await tester.pump();
+
+        expect(ocrBridge.cancelCalls, 1);
+        expect(backend.cancelCalls, greaterThanOrEqualTo(1));
+        warmUpGate2.complete();
+        await tester.pumpAndSettle();
+      },
+    );
+
+    testWidgets(
+      'M11: preserves typed bank SMS channel after scan cancel and retries failed receipt inference with receiptOcr channel',
+      (tester) async {
+        const smsText = '【招商银行】您尾号4821信用卡消费人民币32.00元，可用额度9000元';
+        final ocrBridge = FakeTallyReceiptOcrBridge(
+          nextCameraResult: const TallyOcrResult.cancelled(engine: 'fake'),
+        );
+        final backend = _ControllableOcrBackend()
+          ..nextOutput = _simpleReceiptIrJson();
+
+        await _pumpScreen(
+          tester,
+          modelState: _readyModelState(),
+          backend: backend,
+          ocrBridge: ocrBridge,
+        );
+
+        // Enter bank SMS -> SMS badge appears.
+        await tester.enterText(
+          find.byKey(const Key('tally.smartFill.input')),
+          smsText,
+        );
+        await tester.pump();
+        expect(find.byKey(const Key('tally.smartFill.smsBadge')), findsOneWidget);
+
+        // Open receipt scan and cancel -> SMS badge & emailSms channel MUST remain untouched!
+        await tester.tap(find.byKey(const Key('tally.smartFill.scanReceipt')));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(const Key('tally.receiptSheet.camera')));
+        await tester.pumpAndSettle();
+        expect(find.byKey(const Key('tally.smartFill.smsBadge')), findsOneWidget);
+
+        // Submitting typed text still uses emailSms (not receiptOcr).
+        await tester.tap(find.byKey(const Key('tally.smartFill.submit')));
+        await tester.pumpAndSettle();
+        expect(backend.recordedRequests, hasLength(1));
+        expect(backend.recordedRequests.single.channel, TallyChannel.emailSms);
+
+        // Now trigger receipt scan whose inference fails while SMS text is still in input bar.
+        backend.recordedRequests.clear();
+        backend.nextInferError = const TallyNativeException(
+          TallyErrorCode.decode,
+          'Simulated transient failure',
+        );
+        ocrBridge.nextGalleryResult = const TallyOcrResult(
+          status: TallyOcrStatus.ok,
+          text: 'Corner Cafe\nIced Latte 32.00',
+          lineCount: 2,
+          engine: 'fake',
+        );
+        await tester.tap(find.byKey(const Key('tally.smartFill.scanReceipt')));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(const Key('tally.receiptSheet.gallery')));
+        await tester.pumpAndSettle();
+        expect(find.byKey(const Key('tally.error.retry')), findsOneWidget);
+        expect(backend.recordedRequests, hasLength(1));
+        expect(backend.recordedRequests.single.channel, TallyChannel.receiptOcr);
+
+        // Clear error and tap Retry -> MUST retry the failed receiptOcr text, NOT the SMS in input bar!
+        backend.nextInferError = null;
+        await tester.tap(find.byKey(const Key('tally.error.retry')));
+        await tester.pumpAndSettle();
+        expect(backend.recordedRequests, hasLength(2));
+        expect(backend.recordedRequests.last.channel, TallyChannel.receiptOcr);
+        expect(
+          backend.recordedRequests.last.prompt.userSuffix,
+          contains('Corner Cafe'),
+        );
+        expect(
+          tester
+              .widget<TextField>(find.byKey(const Key('tally.smartFill.input')))
+              .controller
+              ?.text,
+          smsText,
         );
       },
     );

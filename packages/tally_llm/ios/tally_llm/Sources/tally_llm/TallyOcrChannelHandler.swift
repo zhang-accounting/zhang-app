@@ -69,12 +69,34 @@ internal final class TallyOcrChannelHandler: NSObject,
   PHPickerViewControllerDelegate,
   UIAdaptivePresentationControllerDelegate
 {
+  private enum ScanPhase {
+    case idle
+    case awaitingPermission
+    case presentingPicker
+    case runningOcr
+  }
+
+  private struct ActiveScanContext {
+    let scanId: Int
+    let maxDimension: Int
+    let cancelToken: TallyOcrCancelToken
+    let startedAt: CFAbsoluteTime
+  }
+
+  private struct PreparedVisionImage {
+    let cgImage: CGImage
+    let orientation: CGImagePropertyOrientation
+  }
+
   private static let engineName = "apple_vision"
+  private static let minAllowedDimension = 256
   private static let defaultMaxDimension = 1600
+  private static let maxAllowedDimension = 1600
   private static let lineGroupingHeightRatio: CGFloat = 0.55
 
   private var nextScanId: Int = 0
   private var activeScanId: Int = 0
+  private var scanPhase: ScanPhase = .idle
   private var pendingResult: FlutterResult?
   private var activeCancelToken: TallyOcrCancelToken?
   private var activeMaxDimension: Int = defaultMaxDimension
@@ -100,13 +122,15 @@ internal final class TallyOcrChannelHandler: NSObject,
     }
   }
 
+  /// Clamps caller-requested max dimension strictly within `256...1600` to keep
+  /// decoded image memory tightly bounded on iOS.
   private func parseMaxDimension(from arguments: Any?) -> Int {
     if let dict = arguments as? [String: Any],
       let raw = dict["maxImageDimension"] as? NSNumber
     {
       let val = raw.intValue
-      if val >= 256 && val <= 4096 {
-        return val
+      if val > 0 {
+        return min(max(val, Self.minAllowedDimension), Self.maxAllowedDimension)
       }
     }
     return Self.defaultMaxDimension
@@ -140,7 +164,11 @@ internal final class TallyOcrChannelHandler: NSObject,
       case .authorized:
         self.beginCameraPresentation(maxDimension: maxDimension, result: result)
       case .notDetermined:
-        let scanId = self.startTrackedScan(maxDimension: maxDimension, result: result)
+        let scanId = self.startTrackedScan(
+          maxDimension: maxDimension,
+          phase: .awaitingPermission,
+          result: result
+        )
         AVCaptureDevice.requestAccess(for: .video) { [weak self] granted in
           DispatchQueue.main.async {
             guard let self = self else { return }
@@ -185,12 +213,31 @@ internal final class TallyOcrChannelHandler: NSObject,
   }
 
   private func beginCameraPresentation(maxDimension: Int, result: @escaping FlutterResult) {
-    let scanId = startTrackedScan(maxDimension: maxDimension, result: result)
+    let scanId = startTrackedScan(
+      maxDimension: maxDimension,
+      phase: .presentingPicker,
+      result: result
+    )
     presentCameraPicker(for: scanId)
   }
 
   private func presentCameraPicker(for scanId: Int) {
     guard activeScanId == scanId, pendingResult != nil else { return }
+
+    // Re-check camera availability right before assigning `picker.sourceType = .camera`
+    // (covers async return from first-time AVCaptureDevice.requestAccess).
+    guard UIImagePickerController.isSourceTypeAvailable(.camera) else {
+      finishActiveScan(
+        scanId: scanId,
+        value: FlutterError(
+          code: "CAMERA_UNAVAILABLE",
+          message: "Camera is not available on this device",
+          details: nil
+        )
+      )
+      return
+    }
+
     guard let presenter = tallyActiveForegroundPresenter() else {
       finishActiveScan(
         scanId: scanId,
@@ -210,6 +257,7 @@ internal final class TallyOcrChannelHandler: NSObject,
     picker.allowsEditing = false
     picker.delegate = self
     picker.presentationController?.delegate = self
+    scanPhase = .presentingPicker
     activePicker = picker
 
     presentTrackedPicker(picker, from: presenter, scanId: scanId, kind: "Camera")
@@ -236,7 +284,11 @@ internal final class TallyOcrChannelHandler: NSObject,
         return
       }
 
-      let scanId = self.startTrackedScan(maxDimension: maxDimension, result: result)
+      let scanId = self.startTrackedScan(
+        maxDimension: maxDimension,
+        phase: .presentingPicker,
+        result: result
+      )
       var config = PHPickerConfiguration()
       config.filter = .images
       config.selectionLimit = 1
@@ -259,17 +311,17 @@ internal final class TallyOcrChannelHandler: NSObject,
       }
       let scanId = self.activeScanId
       let elapsed = self.elapsedMilliseconds()
-      self.activeCancelToken?.cancel()
+      let token = self.activeCancelToken
+      let picker = self.activePicker
 
-      if let picker = self.activePicker {
-        self.activePicker = nil
-        if picker.presentingViewController != nil && !picker.isBeingDismissed {
-          picker.dismiss(animated: true)
-        }
-      }
-
+      // Claim terminal cancelled reply first, then dismiss/cancel background work.
       if self.pendingResult != nil {
         self.finishActiveScan(scanId: scanId, value: Self.cancelledPayload(elapsedMs: elapsed))
+      }
+      token?.cancel()
+
+      if let picker = picker, picker.presentingViewController != nil && !picker.isBeingDismissed {
+        picker.dismiss(animated: true)
       }
       result(nil)
     }
@@ -280,55 +332,90 @@ internal final class TallyOcrChannelHandler: NSObject,
   private func prepareNewScanOrReject(result: @escaping FlutterResult) -> Bool {
     guard pendingResult != nil else { return true }
 
-    if let existing = activePicker {
-      if existing.presentingViewController == nil && !existing.isBeingPresented {
-        // Picker disappeared without triggering a delegate callback; clean up.
-        finishActiveScan(
-          scanId: activeScanId,
-          value: Self.cancelledPayload(elapsedMs: elapsedMilliseconds())
+    switch scanPhase {
+    case .presentingPicker:
+      // Recover cleanly if a tracked picker was deallocated or dismissed
+      // without triggering a delegate callback.
+      if let existing = activePicker,
+        existing.presentingViewController != nil || existing.isBeingPresented
+      {
+        result(
+          FlutterError(
+            code: "SCAN_ALREADY_ACTIVE",
+            message: "A receipt scan is already in progress",
+            details: nil
+          )
         )
-        return true
+        return false
       }
-      result(
-        FlutterError(
-          code: "SCAN_ALREADY_ACTIVE",
-          message: "A receipt scan is already in progress",
-          details: nil
-        )
+      finishActiveScan(
+        scanId: activeScanId,
+        value: Self.cancelledPayload(elapsedMs: elapsedMilliseconds())
       )
-      return false
-    }
+      return true
 
-    // OCR may be running in the background after picker dismissal.
-    if activeCancelToken != nil && activeCancelToken?.isCancelled != true {
-      result(
-        FlutterError(
-          code: "SCAN_ALREADY_ACTIVE",
-          message: "A receipt scan is already in progress",
-          details: nil
+    case .awaitingPermission, .runningOcr:
+      if activeCancelToken != nil && activeCancelToken?.isCancelled != true {
+        result(
+          FlutterError(
+            code: "SCAN_ALREADY_ACTIVE",
+            message: "A receipt scan is already in progress",
+            details: nil
+          )
         )
+        return false
+      }
+      finishActiveScan(
+        scanId: activeScanId,
+        value: Self.cancelledPayload(elapsedMs: elapsedMilliseconds())
       )
-      return false
-    }
+      return true
 
-    // Stale state recovery.
-    finishActiveScan(
-      scanId: activeScanId,
-      value: Self.cancelledPayload(elapsedMs: elapsedMilliseconds())
-    )
-    return true
+    case .idle:
+      finishActiveScan(
+        scanId: activeScanId,
+        value: Self.cancelledPayload(elapsedMs: elapsedMilliseconds())
+      )
+      return true
+    }
   }
 
-  private func startTrackedScan(maxDimension: Int, result: @escaping FlutterResult) -> Int {
+  private func startTrackedScan(
+    maxDimension: Int,
+    phase: ScanPhase,
+    result: @escaping FlutterResult
+  ) -> Int {
     nextScanId += 1
     let scanId = nextScanId
     activeScanId = scanId
+    scanPhase = phase
     pendingResult = result
     activeCancelToken = TallyOcrCancelToken()
     activeMaxDimension = maxDimension
     scanStartedAt = CFAbsoluteTimeGetCurrent()
     activePicker = nil
     return scanId
+  }
+
+  /// Atomically validates picker identity and consumes the active picker slot
+  /// so a stale callback from an earlier dismissed picker can never cancel or
+  /// inject images into a newer scan session.
+  private func takeActiveScan(for picker: UIViewController) -> ActiveScanContext? {
+    assert(Thread.isMainThread)
+    guard activePicker === picker,
+      let cancelToken = activeCancelToken,
+      pendingResult != nil
+    else {
+      return nil
+    }
+    activePicker = nil
+    scanPhase = .runningOcr
+    return ActiveScanContext(
+      scanId: activeScanId,
+      maxDimension: activeMaxDimension,
+      cancelToken: cancelToken,
+      startedAt: scanStartedAt
+    )
   }
 
   private func presentTrackedPicker(
@@ -371,12 +458,14 @@ internal final class TallyOcrChannelHandler: NSObject,
     pendingResult = nil
     activeCancelToken = nil
     activePicker = nil
+    scanPhase = .idle
     callback(value)
   }
 
-  private func elapsedMilliseconds() -> Int {
-    guard scanStartedAt > 0 else { return 0 }
-    return max(0, Int(((CFAbsoluteTimeGetCurrent() - scanStartedAt) * 1000.0).rounded()))
+  private func elapsedMilliseconds(since start: CFAbsoluteTime? = nil) -> Int {
+    let origin = start ?? scanStartedAt
+    guard origin > 0 else { return 0 }
+    return max(0, Int(((CFAbsoluteTimeGetCurrent() - origin) * 1000.0).rounded()))
   }
 
   private static func cancelledPayload(elapsedMs: Int) -> [String: Any] {
@@ -392,13 +481,16 @@ internal final class TallyOcrChannelHandler: NSObject,
   // MARK: - UIImagePickerControllerDelegate
 
   func imagePickerControllerDidCancel(_ picker: UIImagePickerController) {
-    let scanId = activeScanId
-    let elapsed = elapsedMilliseconds()
-    if activePicker === picker {
-      activePicker = nil
+    guard let ctx = takeActiveScan(for: picker) else {
+      picker.dismiss(animated: true)
+      return
     }
+    let elapsed = elapsedMilliseconds(since: ctx.startedAt)
     picker.dismiss(animated: true) { [weak self] in
-      self?.finishActiveScan(scanId: scanId, value: Self.cancelledPayload(elapsedMs: elapsed))
+      self?.finishActiveScan(
+        scanId: ctx.scanId,
+        value: Self.cancelledPayload(elapsedMs: elapsed)
+      )
     }
   }
 
@@ -406,37 +498,44 @@ internal final class TallyOcrChannelHandler: NSObject,
     _ picker: UIImagePickerController,
     didFinishPickingMediaWithInfo info: [UIImagePickerController.InfoKey: Any]
   ) {
-    let scanId = activeScanId
-    let maxDim = activeMaxDimension
-    guard let cancelToken = activeCancelToken, pendingResult != nil else {
+    guard let ctx = takeActiveScan(for: picker) else {
       picker.dismiss(animated: true)
       return
     }
-    if activePicker === picker {
-      activePicker = nil
-    }
 
-    let imageUrl = info[.imageURL] as? URL
-    let pickedImage = info[.originalImage] as? UIImage
+    var imageUrl = info[.imageURL] as? URL
+    var pickedImage = info[.originalImage] as? UIImage
     picker.dismiss(animated: true)
 
-    if cancelToken.isCancelled {
+    if ctx.cancelToken.isCancelled {
+      Self.deleteTempFileIfOwned(imageUrl)
+      imageUrl = nil
+      pickedImage = nil
       finishActiveScan(
-        scanId: scanId,
-        value: Self.cancelledPayload(elapsedMs: elapsedMilliseconds())
+        scanId: ctx.scanId,
+        value: Self.cancelledPayload(elapsedMs: elapsedMilliseconds(since: ctx.startedAt))
       )
       return
     }
 
+    // Move ownership of `pickedImage` and `imageUrl` into a decode-only scope
+    // on the background queue so both the full-size UIImage and any temporary
+    // file are released BEFORE Vision starts executing.
+    let capturedUrl = imageUrl
+    let capturedImage = pickedImage
+    imageUrl = nil
+    pickedImage = nil
+
     DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-      guard let self = self else { return }
+      guard let self = self else {
+        Self.deleteTempFileIfOwned(capturedUrl)
+        return
+      }
       let ocrStartedAt = CFAbsoluteTimeGetCurrent()
       self.processCameraMedia(
-        imageUrl: imageUrl,
-        image: pickedImage,
-        maxDimension: maxDim,
-        scanId: scanId,
-        cancelToken: cancelToken,
+        imageUrl: capturedUrl,
+        image: capturedImage,
+        context: ctx,
         ocrStartedAt: ocrStartedAt
       )
     }
@@ -445,28 +544,23 @@ internal final class TallyOcrChannelHandler: NSObject,
   // MARK: - PHPickerViewControllerDelegate
 
   func picker(_ picker: PHPickerViewController, didFinishPicking results: [PHPickerResult]) {
-    let scanId = activeScanId
-    let maxDim = activeMaxDimension
-    let cancelToken = activeCancelToken
-    if activePicker === picker {
-      activePicker = nil
+    guard let ctx = takeActiveScan(for: picker) else {
+      picker.dismiss(animated: true)
+      return
     }
     picker.dismiss(animated: true)
 
-    guard let cancelToken = cancelToken, pendingResult != nil else {
-      return
-    }
     guard let first = results.first else {
       finishActiveScan(
-        scanId: scanId,
-        value: Self.cancelledPayload(elapsedMs: elapsedMilliseconds())
+        scanId: ctx.scanId,
+        value: Self.cancelledPayload(elapsedMs: elapsedMilliseconds(since: ctx.startedAt))
       )
       return
     }
-    if cancelToken.isCancelled {
+    if ctx.cancelToken.isCancelled {
       finishActiveScan(
-        scanId: scanId,
-        value: Self.cancelledPayload(elapsedMs: elapsedMilliseconds())
+        scanId: ctx.scanId,
+        value: Self.cancelledPayload(elapsedMs: elapsedMilliseconds(since: ctx.startedAt))
       )
       return
     }
@@ -474,7 +568,7 @@ internal final class TallyOcrChannelHandler: NSObject,
     let provider = first.itemProvider
     guard provider.hasItemConformingToTypeIdentifier(UTType.image.identifier) else {
       finishActiveScan(
-        scanId: scanId,
+        scanId: ctx.scanId,
         value: FlutterError(
           code: "IMAGE_LOAD_FAILED",
           message: "Selected item is not a supported image",
@@ -489,13 +583,13 @@ internal final class TallyOcrChannelHandler: NSObject,
       forTypeIdentifier: UTType.image.identifier
     ) { [weak self] url, error in
       guard let self = self else { return }
-      if cancelToken.isCancelled {
+      if ctx.cancelToken.isCancelled {
         DispatchQueue.main.async {
-          let elapsed = max(
-            0,
-            Int(((CFAbsoluteTimeGetCurrent() - ocrStartedAt) * 1000.0).rounded())
+          let elapsed = self.elapsedMilliseconds(since: ocrStartedAt)
+          self.finishActiveScan(
+            scanId: ctx.scanId,
+            value: Self.cancelledPayload(elapsedMs: elapsed)
           )
-          self.finishActiveScan(scanId: scanId, value: Self.cancelledPayload(elapsedMs: elapsed))
         }
         return
       }
@@ -503,16 +597,18 @@ internal final class TallyOcrChannelHandler: NSObject,
       if let url = url {
         // Downsample immediately via ImageIO before this callback returns and
         // PhotosUI removes the temporary file representation.
-        var downsampled: CGImage?
+        var prepared: PreparedVisionImage?
         autoreleasepool {
-          downsampled = Self.downsampleImage(at: url, maxDimension: maxDim)
+          if let cgImage = Self.downsampleImage(at: url, maxDimension: ctx.maxDimension) {
+            prepared = PreparedVisionImage(cgImage: cgImage, orientation: .up)
+          }
         }
-        if let cgImage = downsampled {
+        if let prepared = prepared {
           DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             self?.runVisionAndFinish(
-              cgImage: cgImage,
-              scanId: scanId,
-              cancelToken: cancelToken,
+              prepared: prepared,
+              scanId: ctx.scanId,
+              cancelToken: ctx.cancelToken,
               ocrStartedAt: ocrStartedAt
             )
           }
@@ -525,13 +621,13 @@ internal final class TallyOcrChannelHandler: NSObject,
         forTypeIdentifier: UTType.image.identifier
       ) { [weak self] data, dataError in
         guard let self = self else { return }
-        if cancelToken.isCancelled {
+        if ctx.cancelToken.isCancelled {
           DispatchQueue.main.async {
-            let elapsed = max(
-              0,
-              Int(((CFAbsoluteTimeGetCurrent() - ocrStartedAt) * 1000.0).rounded())
+            let elapsed = self.elapsedMilliseconds(since: ocrStartedAt)
+            self.finishActiveScan(
+              scanId: ctx.scanId,
+              value: Self.cancelledPayload(elapsedMs: elapsed)
             )
-            self.finishActiveScan(scanId: scanId, value: Self.cancelledPayload(elapsedMs: elapsed))
           }
           return
         }
@@ -542,7 +638,7 @@ internal final class TallyOcrChannelHandler: NSObject,
             ?? "Failed to load selected image"
           DispatchQueue.main.async {
             self.finishActiveScan(
-              scanId: scanId,
+              scanId: ctx.scanId,
               value: FlutterError(code: "IMAGE_LOAD_FAILED", message: msg, details: nil)
             )
           }
@@ -550,14 +646,16 @@ internal final class TallyOcrChannelHandler: NSObject,
         }
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
           guard let self = self else { return }
-          var downsampled: CGImage?
+          var prepared: PreparedVisionImage?
           autoreleasepool {
-            downsampled = Self.downsampleImage(data: data, maxDimension: maxDim)
+            if let cgImage = Self.downsampleImage(data: data, maxDimension: ctx.maxDimension) {
+              prepared = PreparedVisionImage(cgImage: cgImage, orientation: .up)
+            }
           }
-          guard let cgImage = downsampled else {
+          guard let prepared = prepared else {
             DispatchQueue.main.async {
               self.finishActiveScan(
-                scanId: scanId,
+                scanId: ctx.scanId,
                 value: FlutterError(
                   code: "IMAGE_LOAD_FAILED",
                   message: "Could not decode selected image",
@@ -568,72 +666,76 @@ internal final class TallyOcrChannelHandler: NSObject,
             return
           }
           self.runVisionAndFinish(
-            cgImage: cgImage,
-            scanId: scanId,
-            cancelToken: cancelToken,
+            prepared: prepared,
+            scanId: ctx.scanId,
+            cancelToken: ctx.cancelToken,
             ocrStartedAt: ocrStartedAt
           )
         }
       }
-      _ = cancelToken.attach(progress: fallbackProgress)
+      _ = ctx.cancelToken.attach(progress: fallbackProgress)
     }
-    _ = cancelToken.attach(progress: progress)
+    _ = ctx.cancelToken.attach(progress: progress)
   }
 
   // MARK: - UIAdaptivePresentationControllerDelegate
 
   func presentationControllerDidDismiss(_ presentationController: UIPresentationController) {
     let dismissed = presentationController.presentedViewController
-    guard activePicker === dismissed else { return }
-    let scanId = activeScanId
-    let elapsed = elapsedMilliseconds()
-    activePicker = nil
-    finishActiveScan(scanId: scanId, value: Self.cancelledPayload(elapsedMs: elapsed))
+    guard let ctx = takeActiveScan(for: dismissed) else { return }
+    let elapsed = elapsedMilliseconds(since: ctx.startedAt)
+    finishActiveScan(scanId: ctx.scanId, value: Self.cancelledPayload(elapsedMs: elapsed))
   }
 
   // MARK: - ImageIO Downsampling & Apple Vision OCR
 
+  private static func deleteTempFileIfOwned(_ url: URL?) {
+    guard let url = url,
+      url.path.hasPrefix(FileManager.default.temporaryDirectory.path)
+    else {
+      return
+    }
+    try? FileManager.default.removeItem(at: url)
+  }
+
   private func processCameraMedia(
     imageUrl: URL?,
     image: UIImage?,
-    maxDimension: Int,
-    scanId: Int,
-    cancelToken: TallyOcrCancelToken,
+    context: ActiveScanContext,
     ocrStartedAt: CFAbsoluteTime
   ) {
-    defer {
-      if let url = imageUrl,
-        url.path.hasPrefix(FileManager.default.temporaryDirectory.path)
-      {
-        try? FileManager.default.removeItem(at: url)
-      }
-    }
+    // Phase 1: Decode thumbnail & release original image + own temp file BEFORE
+    // Vision starts, preventing source bitmap + Vision + LLM warm-up overlap.
+    var mutableUrl = imageUrl
+    var mutableImage = image
 
-    if cancelToken.isCancelled {
+    if context.cancelToken.isCancelled {
+      Self.deleteTempFileIfOwned(mutableUrl)
+      mutableUrl = nil
+      mutableImage = nil
       DispatchQueue.main.async {
-        let elapsed = max(0, Int(((CFAbsoluteTimeGetCurrent() - ocrStartedAt) * 1000.0).rounded()))
-        self.finishActiveScan(scanId: scanId, value: Self.cancelledPayload(elapsedMs: elapsed))
+        let elapsed = self.elapsedMilliseconds(since: ocrStartedAt)
+        self.finishActiveScan(
+          scanId: context.scanId,
+          value: Self.cancelledPayload(elapsedMs: elapsed)
+        )
       }
       return
     }
 
-    var downsampled: CGImage?
-    autoreleasepool {
-      if let url = imageUrl {
-        downsampled = Self.downsampleImage(at: url, maxDimension: maxDimension)
-      }
-      if downsampled == nil, let image = image {
-        downsampled = Self.downsampleUIImage(image, maxDimension: maxDimension)
-      }
-    }
+    let prepared: PreparedVisionImage? = Self.prepareCameraThumbnailAndReleaseSources(
+      imageUrl: &mutableUrl,
+      image: &mutableImage,
+      maxDimension: context.maxDimension
+    )
 
-    guard let cgImage = downsampled else {
+    guard let prepared = prepared else {
       DispatchQueue.main.async {
         self.finishActiveScan(
-          scanId: scanId,
+          scanId: context.scanId,
           value: FlutterError(
             code: "IMAGE_LOAD_FAILED",
-            message: "Could not decode captured photo",
+            message: "Could not downsample captured photo safely",
             details: nil
           )
         )
@@ -641,12 +743,41 @@ internal final class TallyOcrChannelHandler: NSObject,
       return
     }
 
+    // Phase 2: Original UIImage and temp file are already nil / deleted.
     runVisionAndFinish(
-      cgImage: cgImage,
-      scanId: scanId,
-      cancelToken: cancelToken,
+      prepared: prepared,
+      scanId: context.scanId,
+      cancelToken: context.cancelToken,
       ocrStartedAt: ocrStartedAt
     )
+  }
+
+  /// Extracts a downsampled `CGImage` (preferring ImageIO thumbnailing from
+  /// `imageUrl`, falling back to iOS 15+ `UIImage.preparingThumbnail(of:)` with
+  /// zero full-size `UIImage.draw` allocation), and immediately deletes any
+  /// owned temporary file and nils out `image` before returning.
+  private static func prepareCameraThumbnailAndReleaseSources(
+    imageUrl: inout URL?,
+    image: inout UIImage?,
+    maxDimension: Int
+  ) -> PreparedVisionImage? {
+    defer {
+      deleteTempFileIfOwned(imageUrl)
+      imageUrl = nil
+      image = nil
+    }
+
+    var result: PreparedVisionImage?
+    autoreleasepool {
+      if let url = imageUrl, let cgImage = downsampleImage(at: url, maxDimension: maxDimension) {
+        result = PreparedVisionImage(cgImage: cgImage, orientation: .up)
+        return
+      }
+      if let sourceImage = image {
+        result = downsampleUIImageWithoutFullDraw(sourceImage, maxDimension: maxDimension)
+      }
+    }
+    return result
   }
 
   /// Downsamples an image file using `ImageIO` thumbnail generation with EXIF
@@ -686,46 +817,96 @@ internal final class TallyOcrChannelHandler: NSObject,
     return CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
   }
 
-  /// Orientation-normalizes and downsamples an in-memory `UIImage` (camera
-  /// capture when no file URL is present) to `<= maxDimension` px on its
-  /// longest side.
-  private static func downsampleUIImage(_ image: UIImage, maxDimension: Int) -> CGImage? {
-    let pixelSize = CGSize(
-      width: image.size.width * image.scale,
-      height: image.size.height * image.scale
-    )
-    let longest = max(pixelSize.width, pixelSize.height)
-    guard longest > 0 else { return image.cgImage }
+  /// Downsamples an in-memory `UIImage` using iOS 15+ `preparingThumbnail(of:)`
+  /// without ever calling full-resolution `UIImage.draw(in:)`. Preserves EXIF
+  /// orientation via `CGImagePropertyOrientation` passed straight to Vision.
+  private static func downsampleUIImageWithoutFullDraw(
+    _ image: UIImage,
+    maxDimension: Int
+  ) -> PreparedVisionImage? {
+    let pixelWidth = image.size.width * image.scale
+    let pixelHeight = image.size.height * image.scale
+    let longest = max(pixelWidth, pixelHeight)
+    guard longest > 0 else {
+      guard let cg = image.cgImage else { return nil }
+      return PreparedVisionImage(
+        cgImage: cg,
+        orientation: cgImageOrientation(from: image.imageOrientation)
+      )
+    }
+
+    if longest <= CGFloat(maxDimension), let existing = image.cgImage {
+      return PreparedVisionImage(
+        cgImage: existing,
+        orientation: cgImageOrientation(from: image.imageOrientation)
+      )
+    }
 
     let scaleRatio = min(1.0, CGFloat(maxDimension) / longest)
     let targetSize = CGSize(
-      width: max(1.0, (pixelSize.width * scaleRatio).rounded()),
-      height: max(1.0, (pixelSize.height * scaleRatio).rounded())
+      width: max(1.0, (pixelWidth * scaleRatio).rounded()),
+      height: max(1.0, (pixelHeight * scaleRatio).rounded())
     )
 
-    if scaleRatio >= 1.0 && image.imageOrientation == .up, let existing = image.cgImage {
-      return existing
+    guard let thumbnail = image.preparingThumbnail(of: targetSize),
+      let thumbCg = thumbnail.cgImage
+    else {
+      return nil
+    }
+    return PreparedVisionImage(
+      cgImage: thumbCg,
+      orientation: cgImageOrientation(from: thumbnail.imageOrientation)
+    )
+  }
+
+  private static func cgImageOrientation(
+    from orientation: UIImage.Orientation
+  ) -> CGImagePropertyOrientation {
+    switch orientation {
+    case .up: return .up
+    case .down: return .down
+    case .left: return .left
+    case .right: return .right
+    case .upMirrored: return .upMirrored
+    case .downMirrored: return .downMirrored
+    case .leftMirrored: return .leftMirrored
+    case .rightMirrored: return .rightMirrored
+    @unknown default: return .up
+    }
+  }
+
+  private static func configureRecognitionLanguages(on request: VNRecognizeTextRequest) {
+    let preferred = ["zh-Hans", "ja", "en-US"]
+    let supported: [String]
+    if #available(iOS 16.0, *) {
+      supported = (try? request.supportedRecognitionLanguages()) ?? []
+      request.automaticallyDetectsLanguage = true
+    } else {
+      supported =
+        (try? VNRecognizeTextRequest.supportedRecognitionLanguages(
+          for: .accurate,
+          revision: request.revision
+        )) ?? []
     }
 
-    let format = UIGraphicsImageRendererFormat()
-    format.scale = 1.0
-    format.opaque = true
-    let renderer = UIGraphicsImageRenderer(size: targetSize, format: format)
-    let rendered = renderer.image { _ in
-      image.draw(in: CGRect(origin: .zero, size: targetSize))
+    if supported.isEmpty {
+      request.recognitionLanguages = ["zh-Hans", "en-US"]
+      return
     }
-    return rendered.cgImage
+    let supportedSet = Set(supported)
+    let filtered = preferred.filter { supportedSet.contains($0) }
+    request.recognitionLanguages = filtered.isEmpty ? [supported[0]] : filtered
   }
 
   private func runVisionAndFinish(
-    cgImage: CGImage,
+    prepared: PreparedVisionImage,
     scanId: Int,
     cancelToken: TallyOcrCancelToken,
     ocrStartedAt: CFAbsoluteTime
   ) {
     if cancelToken.isCancelled {
       DispatchQueue.main.async {
-        let elapsed = max(0, Int(((CFAbsoluteTimeGetCurrent() - ocrStartedAt) * 1000.0).rounded()))
+        let elapsed = self.elapsedMilliseconds(since: ocrStartedAt)
         self.finishActiveScan(scanId: scanId, value: Self.cancelledPayload(elapsedMs: elapsed))
       }
       return
@@ -737,12 +918,16 @@ internal final class TallyOcrChannelHandler: NSObject,
     autoreleasepool {
       let request = VNRecognizeTextRequest()
       request.recognitionLevel = .accurate
-      request.recognitionLanguages = ["zh-Hans", "ja", "en-US"]
       request.usesLanguageCorrection = true
+      Self.configureRecognitionLanguages(on: request)
 
       guard cancelToken.attach(request: request) else { return }
 
-      let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
+      let handler = VNImageRequestHandler(
+        cgImage: prepared.cgImage,
+        orientation: prepared.orientation,
+        options: [:]
+      )
       do {
         try handler.perform([request])
         recognizedObservations = request.results ?? []
@@ -751,7 +936,7 @@ internal final class TallyOcrChannelHandler: NSObject,
       }
     }
 
-    let elapsedMs = max(0, Int(((CFAbsoluteTimeGetCurrent() - ocrStartedAt) * 1000.0).rounded()))
+    let elapsedMs = elapsedMilliseconds(since: ocrStartedAt)
 
     if cancelToken.isCancelled {
       DispatchQueue.main.async {
