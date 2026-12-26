@@ -1677,7 +1677,8 @@ void main() {
       // Clean up before mid-stream pause & cancel checks.
       expect(await manager.deleteModel(), isTrue);
 
-      // 2. Mid-stream pause at chunk 6,000 must cancel upstream and keep .part.
+      // 2. Mid-stream pause at chunk 6,000 must actively cancel an open upstream
+      //    stream (hold open at chunk 6,500 so onCancel is false before pause()).
       var pauseUpstreamCancelled = false;
       final pauseReached = Completer<void>();
       final releasePauseWrite = Completer<void>();
@@ -1685,14 +1686,17 @@ void main() {
       pauseDio.httpClientAdapter = _StreamingFakeAdapter((options, _) async {
         late StreamController<Uint8List> controller;
         var idx = 0;
+        const holdAtChunk = 6500;
         void pump() {
-          if (controller.isClosed || controller.isPaused || idx >= chunkCount) {
+          if (controller.isClosed ||
+              controller.isPaused ||
+              idx >= holdAtChunk) {
             return;
           }
           Future<void>.microtask(() {
             if (controller.isClosed ||
                 controller.isPaused ||
-                idx >= chunkCount) {
+                idx >= holdAtChunk) {
               return;
             }
             final start = idx * chunkSize;
@@ -1700,9 +1704,7 @@ void main() {
             controller.add(
               Uint8List.sublistView(payload, start, start + chunkSize),
             );
-            if (idx >= chunkCount) {
-              controller.close();
-            } else {
+            if (idx < holdAtChunk) {
               pump();
             }
           });
@@ -1749,6 +1751,7 @@ void main() {
 
       final pauseDl = pauseManager.startDownload();
       await pauseReached.future;
+      expect(pauseUpstreamCancelled, isFalse);
       final pauseCall = pauseManager.pause();
       releasePauseWrite.complete();
       await Future.wait([pauseDl, pauseCall]);
@@ -1764,7 +1767,8 @@ void main() {
       await pauseManager.cancelAndDiscard();
       expect(await partFile.exists(), isFalse);
 
-      // 3. Mid-stream cancelAndDiscard at chunk 6,000 must cancel upstream and remove .part.
+      // 3. Mid-stream cancelAndDiscard at chunk 6,000 must actively cancel an
+      //    open upstream stream (hold open at chunk 6,500) and remove .part.
       var cancelUpstreamCancelled = false;
       final cancelReached = Completer<void>();
       final releaseCancelWrite = Completer<void>();
@@ -1772,14 +1776,17 @@ void main() {
       cancelDio.httpClientAdapter = _StreamingFakeAdapter((options, _) async {
         late StreamController<Uint8List> controller;
         var idx = 0;
+        const holdAtChunk = 6500;
         void pump() {
-          if (controller.isClosed || controller.isPaused || idx >= chunkCount) {
+          if (controller.isClosed ||
+              controller.isPaused ||
+              idx >= holdAtChunk) {
             return;
           }
           Future<void>.microtask(() {
             if (controller.isClosed ||
                 controller.isPaused ||
-                idx >= chunkCount) {
+                idx >= holdAtChunk) {
               return;
             }
             final start = idx * chunkSize;
@@ -1787,9 +1794,7 @@ void main() {
             controller.add(
               Uint8List.sublistView(payload, start, start + chunkSize),
             );
-            if (idx >= chunkCount) {
-              controller.close();
-            } else {
+            if (idx < holdAtChunk) {
               pump();
             }
           });
@@ -1834,6 +1839,7 @@ void main() {
 
       final cancelDl = cancelManager.startDownload();
       await cancelReached.future;
+      expect(cancelUpstreamCancelled, isFalse);
       final cancelCall = cancelManager.cancelAndDiscard();
       releaseCancelWrite.complete();
       await Future.wait([cancelDl, cancelCall]);
@@ -2943,7 +2949,536 @@ void main() {
       expect(await orphanB.exists(), isFalse);
       expect(await otherModelStaging.exists(), isTrue);
     });
+
+    test('r4 M6a: cancelAndDiscard during writer.close() on oversized stream exits downloading cleanly', () async {
+      final payload = _makeSyntheticGguf(8);
+      final spec = _specForPayload(
+        payload,
+        hfUrl: 'https://example.com/m6a-oversized.gguf',
+      );
+
+      final closeEntered = Completer<void>();
+      final releaseClose = Completer<void>();
+
+      Dio buildOversizedDio() {
+        final d = Dio();
+        d.httpClientAdapter = _StreamingFakeAdapter((options, _) async {
+          late StreamController<Uint8List> controller;
+          controller = StreamController<Uint8List>(
+            onListen: () {
+              // 4 B + 5 B = 9 B > 8 B limit (no Content-Length header).
+              controller.add(Uint8List.fromList(const [1, 2, 3, 4]));
+              Future<void>.microtask(() {
+                if (!controller.isClosed) {
+                  controller.add(Uint8List.fromList(const [5, 6, 7, 8, 9]));
+                }
+              });
+            },
+          );
+          return ResponseBody(controller.stream, 200);
+        });
+        return d;
+      }
+
+      // 1. Concurrent cancelAndDiscard while awaiting writer.close() on oversized stream.
+      final manager = TallyModelManager(
+        prefs: prefs,
+        spec: spec,
+        dio: buildOversizedDio(),
+        supportDirectoryProvider: () async => tempRoot,
+        backupExcluder: _RecordingBackupExcluder(),
+        partFileWriterFactory: (file, mode) async {
+          final real = await RandomAccessPartFileWriter.open(file, mode);
+          return _BarrierOnCloseWriter(
+            real,
+            onClose: () async {
+              if (!closeEntered.isCompleted) closeEntered.complete();
+              await releaseClose.future;
+            },
+          );
+        },
+      );
+      addTearDown(manager.dispose);
+
+      final dl = manager.startDownload();
+      await closeEntered.future;
+      final cancel = manager.cancelAndDiscard();
+      releaseClose.complete();
+      await Future.wait([dl, cancel]);
+
+      final partFile = File(
+        '${tempRoot.path}${Platform.pathSeparator}${TallyModelRegistry.relativeModelDir}${Platform.pathSeparator}${spec.fileName}.part',
+      );
+      expect(manager.state.stage, TallyModelStage.notDownloaded);
+      expect(await partFile.exists(), isFalse);
+
+      // 2. Control run without cancel still reports responseTooLarge.
+      final controlManager = TallyModelManager(
+        prefs: prefs,
+        spec: spec,
+        dio: buildOversizedDio(),
+        supportDirectoryProvider: () async => tempRoot,
+        backupExcluder: _RecordingBackupExcluder(),
+      );
+      addTearDown(controlManager.dispose);
+
+      await controlManager.startDownload();
+      expect(controlManager.state.stage, TallyModelStage.error);
+      expect(
+        controlManager.state.errorKind,
+        TallyModelErrorKind.responseTooLarge,
+      );
+      expect(await partFile.exists(), isFalse);
+    });
+
+    test('r4 M6a: cancelAndDiscard during HTTP 500 rejection stream cleanup exits downloading and deletes .part', () async {
+      final payload = _makeSyntheticGguf(8);
+      final spec = _specForPayload(
+        payload,
+        hfUrl: 'https://example.com/m6a-500.gguf',
+      );
+      final modelDir = Directory(
+        '${tempRoot.path}${Platform.pathSeparator}${TallyModelRegistry.relativeModelDir}',
+      );
+      await modelDir.create(recursive: true);
+      final partFile = File(
+        '${modelDir.path}${Platform.pathSeparator}${spec.fileName}.part',
+      );
+      await partFile.writeAsBytes(payload.sublist(0, 4));
+
+      final cancelCleanupEntered = Completer<void>();
+      final releaseCancelCleanup = Completer<void>();
+
+      final dio = Dio();
+      dio.httpClientAdapter = _StreamingFakeAdapter((options, _) async {
+        late StreamController<Uint8List> controller;
+        controller = StreamController<Uint8List>(
+          onCancel: () async {
+            if (!cancelCleanupEntered.isCompleted) {
+              cancelCleanupEntered.complete();
+            }
+            await releaseCancelCleanup.future;
+          },
+        );
+        return ResponseBody(controller.stream, 500);
+      });
+
+      final manager = TallyModelManager(
+        prefs: prefs,
+        spec: spec,
+        dio: dio,
+        supportDirectoryProvider: () async => tempRoot,
+        backupExcluder: _RecordingBackupExcluder(),
+      );
+      addTearDown(manager.dispose);
+
+      await manager.initialize();
+      expect(manager.state.stage, TallyModelStage.paused);
+      expect(manager.state.downloadedBytes, 4);
+
+      final dl = manager.startDownload();
+      await cancelCleanupEntered.future;
+      final cancel = manager.cancelAndDiscard();
+      releaseCancelCleanup.complete();
+      await Future.wait([dl, cancel]);
+
+      expect(manager.state.stage, TallyModelStage.notDownloaded);
+      expect(await partFile.exists(), isFalse);
+    });
+
+    test('r4 M6a: cancelAndDiscard during writer.close() on oversized local import exits verifying cleanly', () async {
+      final payload = _makeSyntheticGguf(8);
+      final spec = _specForPayload(
+        payload,
+        hfUrl: 'https://example.com/m6a-import.gguf',
+      );
+      final oversizedSource = File(
+        '${tempRoot.path}${Platform.pathSeparator}oversized_import.gguf',
+      );
+      await oversizedSource.writeAsBytes(Uint8List(16));
+
+      final closeEntered = Completer<void>();
+      final releaseClose = Completer<void>();
+
+      final manager = TallyModelManager(
+        prefs: prefs,
+        spec: spec,
+        supportDirectoryProvider: () async => tempRoot,
+        backupExcluder: _RecordingBackupExcluder(),
+        filePicker: _FakeFilePicker(
+          (_) async => TallyPickedFile(
+            path: oversizedSource.path,
+            displayName: 'oversized_import.gguf',
+            isTemporaryCopy: false,
+          ),
+        ),
+        partFileWriterFactory: (file, mode) async {
+          final real = await RandomAccessPartFileWriter.open(file, mode);
+          return _BarrierOnCloseWriter(
+            real,
+            onClose: () async {
+              if (!closeEntered.isCompleted) closeEntered.complete();
+              await releaseClose.future;
+            },
+          );
+        },
+      );
+      addTearDown(manager.dispose);
+
+      final imp = manager.importLocalFile();
+      await closeEntered.future;
+      final cancel = manager.cancelAndDiscard();
+      releaseClose.complete();
+      await Future.wait([imp, cancel]);
+
+      expect(manager.state.stage, TallyModelStage.notDownloaded);
+      final modelDir = Directory(
+        '${tempRoot.path}${Platform.pathSeparator}${TallyModelRegistry.relativeModelDir}',
+      );
+      final leftovers = modelDir
+          .listSync()
+          .where((e) => e.path.contains('.staging.'))
+          .toList();
+      expect(leftovers, isEmpty);
+    });
+
+    test('r4 M5a: cancelled import rollback preserves sibling B paused 4-byte .part so B resumes from offset 4', () async {
+      final payload = _makeSyntheticGguf(8);
+      final spec = _specForPayload(
+        payload,
+        hfUrl: 'https://example.com/m5a-handoff.gguf',
+      );
+      final importSource = File(
+        '${tempRoot.path}${Platform.pathSeparator}m5a_import.gguf',
+      );
+      await importSource.writeAsBytes(payload);
+
+      final aPickerEntered = Completer<void>();
+      final releaseAPicker = Completer<void>();
+      final aBackupEntered = Completer<void>();
+      final releaseABackup = Completer<void>();
+
+      final managerA = TallyModelManager(
+        prefs: prefs,
+        spec: spec,
+        supportDirectoryProvider: () async => tempRoot,
+        filePicker: _FakeFilePicker((_) async {
+          if (!aPickerEntered.isCompleted) aPickerEntered.complete();
+          await releaseAPicker.future;
+          return TallyPickedFile(
+            path: importSource.path,
+            displayName: 'm5a_import.gguf',
+            isTemporaryCopy: false,
+          );
+        }),
+        backupExcluder: _CallbackBackupExcluder((path) async {
+          if (path.endsWith('.gguf')) {
+            if (!aBackupEntered.isCompleted) aBackupEntered.complete();
+            await releaseABackup.future;
+          }
+          return true;
+        }),
+      );
+      addTearDown(managerA.dispose);
+
+      // B downloads first 4 bytes and pauses; on resume expects Range: bytes=4-.
+      final bWroteFirstHalf = Completer<void>();
+      final releaseBFirstStream = Completer<void>();
+      String? resumeRangeHeader;
+      var bRequestCount = 0;
+
+      final dioB = Dio();
+      dioB.httpClientAdapter = _StreamingFakeAdapter((options, _) async {
+        bRequestCount++;
+        if (bRequestCount == 1) {
+          late StreamController<Uint8List> controller;
+          controller = StreamController<Uint8List>(
+            onListen: () {
+              controller.add(Uint8List.sublistView(payload, 0, 4));
+              releaseBFirstStream.future.then((_) {
+                if (!controller.isClosed) {
+                  controller.add(Uint8List.sublistView(payload, 4, 8));
+                  controller.close();
+                }
+              });
+            },
+          );
+          return ResponseBody(
+            controller.stream,
+            200,
+            headers: {
+              Headers.contentLengthHeader: ['8'],
+            },
+          );
+        }
+        resumeRangeHeader = options.headers[HttpHeaders.rangeHeader]
+            ?.toString();
+        return ResponseBody.fromBytes(
+          Uint8List.sublistView(payload, 4, 8),
+          206,
+          headers: {
+            HttpHeaders.contentRangeHeader: ['bytes 4-7/8'],
+            Headers.contentLengthHeader: ['4'],
+          },
+        );
+      });
+
+      final managerB = TallyModelManager(
+        prefs: prefs,
+        spec: spec,
+        dio: dioB,
+        supportDirectoryProvider: () async => tempRoot,
+        backupExcluder: _RecordingBackupExcluder(),
+        partFileWriterFactory: (file, mode) async {
+          final real = await RandomAccessPartFileWriter.open(file, mode);
+          return _BarrierOnChunkWriter(
+            real,
+            onChunk: (chunkIndex) async {
+              if (bRequestCount == 1 &&
+                  chunkIndex == 1 &&
+                  !bWroteFirstHalf.isCompleted) {
+                bWroteFirstHalf.complete();
+              }
+            },
+          );
+        },
+      );
+      addTearDown(managerB.dispose);
+
+      // 1. A starts import and waits at picker.
+      final aImport = managerA.importLocalFile();
+      await aPickerEntered.future;
+
+      // 2. B downloads 4 bytes into the same directory and pauses.
+      final bFirstDl = managerB.startDownload();
+      await bWroteFirstHalf.future;
+      final bPause = managerB.pause();
+      if (!releaseBFirstStream.isCompleted) releaseBFirstStream.complete();
+      await Future.wait([bFirstDl, bPause]);
+
+      final partFile = File(
+        '${tempRoot.path}${Platform.pathSeparator}${TallyModelRegistry.relativeModelDir}${Platform.pathSeparator}${spec.fileName}.part',
+      );
+      expect(managerB.state.stage, TallyModelStage.paused);
+      expect(managerB.state.downloadedBytes, 4);
+      expect(await partFile.length(), 4);
+
+      // 3. A returns file, commits rename, enters backup exclusion wait, then
+      //    gets cancelled and rolls back its official file.
+      releaseAPicker.complete();
+      await aBackupEntered.future;
+      final aCancel = managerA.cancelAndDiscard();
+      releaseABackup.complete();
+      await Future.wait([aImport, aCancel]);
+
+      expect(managerA.state.stage, TallyModelStage.notDownloaded);
+      expect(await partFile.exists(), isTrue);
+      expect(await partFile.length(), 4);
+
+      // 4. B resumes from offset 4 and completes ready cleanly!
+      await managerB.resumeDownload();
+      expect(resumeRangeHeader, 'bytes=4-');
+      expect(managerB.state.stage, TallyModelStage.ready);
+      expect(
+        await File(managerB.state.installedFilePath!).readAsBytes(),
+        payload,
+      );
+    });
+
+    test('r4 M5b: symlink followed by .. (link/../models/tally-1 vs sub/models/tally-1) shares one physical directory lock', () async {
+      final subDir = Directory('${tempRoot.path}${Platform.pathSeparator}sub');
+      final realDir = Directory('${subDir.path}${Platform.pathSeparator}real');
+      await realDir.create(recursive: true);
+
+      final link = Link('${tempRoot.path}${Platform.pathSeparator}link');
+      await link.create(realDir.path);
+
+      final payload = _makeSyntheticGguf(8);
+      final dioA = Dio()
+        ..httpClientAdapter = _StreamingFakeAdapter(
+          (options, _) async => ResponseBody.fromBytes(payload, 200),
+        );
+      final dioB = Dio()
+        ..httpClientAdapter = _StreamingFakeAdapter(
+          (options, _) async => ResponseBody.fromBytes(payload, 200),
+        );
+      final spec = _specForPayload(
+        payload,
+        hfUrl: 'https://example.com/m5b-symlink.gguf',
+      );
+
+      final aEnteredVerify = Completer<void>();
+      final releaseA = Completer<void>();
+      var bEnteredVerify = false;
+
+      // Path via symlink + `..`: `<tempRoot>/link/..` -> resolves to `<tempRoot>/sub`!
+      final symlinkParentRoot = Directory(
+        '${link.path}${Platform.pathSeparator}..',
+      );
+
+      final managerA = TallyModelManager(
+        prefs: prefs,
+        spec: spec,
+        dio: dioA,
+        supportDirectoryProvider: () async => symlinkParentRoot,
+        backupExcluder: _RecordingBackupExcluder(),
+        verifier: (req) async {
+          if (!aEnteredVerify.isCompleted) aEnteredVerify.complete();
+          await releaseA.future;
+          return verifyGgufFileInIsolate(req);
+        },
+      );
+
+      final managerB = TallyModelManager(
+        prefs: prefs,
+        spec: spec,
+        dio: dioB,
+        supportDirectoryProvider: () async => subDir,
+        backupExcluder: _RecordingBackupExcluder(),
+        verifier: (req) async {
+          bEnteredVerify = true;
+          return verifyGgufFileInIsolate(req);
+        },
+      );
+      addTearDown(managerB.dispose);
+
+      final aDownload = managerA.startDownload();
+      await aEnteredVerify.future;
+      managerA.dispose();
+
+      final bDownload = managerB.startDownload();
+      await Future<void>.delayed(const Duration(milliseconds: 40));
+      // Must share the EXACT SAME physical lock key so B waits for A.
+      expect(bEnteredVerify, isFalse);
+
+      releaseA.complete();
+      await Future.wait([aDownload, bDownload]);
+
+      expect(bEnteredVerify, isTrue);
+      expect(managerB.state.stage, TallyModelStage.ready);
+      expect(
+        await File(managerB.state.installedFilePath!).readAsBytes(),
+        payload,
+      );
+    });
+
+    test('r4 M6b: cancelling import after sibling B deletes official file does not restore stale ready and allows plain initialize()', () async {
+      final payload = _makeSyntheticGguf(64 * 1024);
+      final spec = _specForPayload(
+        payload,
+        hfUrl: 'https://example.com/m6b-stale-ready.gguf',
+      );
+      final modelDir = Directory(
+        '${tempRoot.path}${Platform.pathSeparator}${TallyModelRegistry.relativeModelDir}',
+      );
+      await modelDir.create(recursive: true);
+      final official = File(
+        '${modelDir.path}${Platform.pathSeparator}${spec.fileName}',
+      );
+      await official.writeAsBytes(payload);
+
+      final sourceFile = File(
+        '${tempRoot.path}${Platform.pathSeparator}m6b_import.gguf',
+      );
+      await sourceFile.writeAsBytes(payload);
+
+      final aPickerEntered = Completer<void>();
+      final releaseAPicker = Completer<void>();
+      var blockAVerify = false;
+      final aVerifyEntered = Completer<void>();
+      final releaseAVerify = Completer<void>();
+      var aVerifyCount = 0;
+
+      final managerA = TallyModelManager(
+        prefs: prefs,
+        spec: spec,
+        supportDirectoryProvider: () async => tempRoot,
+        backupExcluder: _RecordingBackupExcluder(),
+        filePicker: _FakeFilePicker((_) async {
+          if (!aPickerEntered.isCompleted) aPickerEntered.complete();
+          await releaseAPicker.future;
+          return TallyPickedFile(
+            path: sourceFile.path,
+            displayName: 'm6b_import.gguf',
+            isTemporaryCopy: false,
+          );
+        }),
+        verifier: (req) async {
+          aVerifyCount++;
+          if (blockAVerify) {
+            if (!aVerifyEntered.isCompleted) aVerifyEntered.complete();
+            await releaseAVerify.future;
+          }
+          return verifyGgufFileInIsolate(req);
+        },
+      );
+      addTearDown(managerA.dispose);
+
+      final managerB = TallyModelManager(
+        prefs: prefs,
+        spec: spec,
+        supportDirectoryProvider: () async => tempRoot,
+        backupExcluder: _RecordingBackupExcluder(),
+      );
+      addTearDown(managerB.dispose);
+
+      // 1. A initializes and enters ready.
+      await managerA.initialize();
+      expect(managerA.state.stage, TallyModelStage.ready);
+      expect(aVerifyCount, 1);
+
+      // 2. A starts import and blocks at picker.
+      blockAVerify = true;
+      final aImport = managerA.importLocalFile();
+      await aPickerEntered.future;
+
+      // 3. Sibling B deletes the official file while A is in the picker.
+      expect(await managerB.deleteModel(), isTrue);
+      expect(await official.exists(), isFalse);
+
+      // 4. A finishes picker, enters staging verify barrier, then cancels.
+      releaseAPicker.complete();
+      await aVerifyEntered.future;
+      final aCancel = managerA.cancelAndDiscard();
+      releaseAVerify.complete();
+      await Future.wait([aImport, aCancel]);
+
+      // A must NOT restore stale ready!
+      expect(managerA.state.stage, TallyModelStage.notDownloaded);
+      expect(managerA.state.installedFilePath, isNull);
+
+      // 5. Plain initialize() (without force: true) must NOT be skipped — prove
+      //    it runs by restoring a valid file on disk and observing re-verification.
+      blockAVerify = false;
+      await official.writeAsBytes(payload);
+      await managerA.initialize();
+      expect(aVerifyCount, 3);
+      expect(managerA.state.stage, TallyModelStage.ready);
+    });
   });
+}
+
+class _BarrierOnCloseWriter implements TallyPartFileWriter {
+  _BarrierOnCloseWriter(this._inner, {required this.onClose});
+
+  final TallyPartFileWriter _inner;
+  final Future<void> Function() onClose;
+  var _closeNotified = false;
+
+  @override
+  Future<void> writeChunk(Uint8List chunk) => _inner.writeChunk(chunk);
+
+  @override
+  Future<void> flush() => _inner.flush();
+
+  @override
+  Future<void> close() async {
+    if (!_closeNotified) {
+      _closeNotified = true;
+      await onClose();
+    }
+    await _inner.close();
+  }
 }
 
 class _BarrierOnChunkWriter implements TallyPartFileWriter {
