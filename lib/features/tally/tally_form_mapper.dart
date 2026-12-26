@@ -6,6 +6,7 @@ import '../../data/api/idempotency.dart';
 import '../../data/models/account.dart';
 import '../../data/models/amount.dart';
 import '../../data/models/transaction_request.dart';
+import '../../data/profiles/ledger_session_token.dart';
 import '../account_picker/account_picker_data.dart';
 import '../transaction_new/advanced_draft.dart';
 import '../transaction_new/amount_expression.dart';
@@ -99,15 +100,17 @@ class TallyAdvancedDraftMapping extends TallyFormMappingResult {
 
   final AdvancedDraft draft;
 
-  /// Builds navigation arguments carrying the exact same [CreateIntent] and
-  /// any non-blocking review notice.
-  AdvancedEntryArgs toAdvancedEntryArgs() => AdvancedEntryArgs(
-    draft: draft,
-    intent: intent,
-    tallyNotice: sentinelNotice,
-    hasNumericAnchorWarning: warnings.isNotEmpty,
-    fromTallySmartFill: true,
-  );
+  /// Builds navigation arguments carrying the exact same [CreateIntent],
+  /// originating [sessionToken], and any non-blocking review notice.
+  AdvancedEntryArgs toAdvancedEntryArgs({LedgerSessionToken? sessionToken}) =>
+      AdvancedEntryArgs(
+        draft: draft,
+        intent: intent,
+        sessionToken: sessionToken,
+        tallyNotice: sentinelNotice,
+        hasNumericAnchorWarning: warnings.isNotEmpty,
+        fromTallySmartFill: true,
+      );
 }
 
 /// Losslessly maps a [TallyTransactionIr] onto either a simple [EntryForm] or

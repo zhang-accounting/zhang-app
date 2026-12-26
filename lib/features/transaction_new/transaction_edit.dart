@@ -10,6 +10,7 @@ import '../../data/models/amount.dart';
 import '../../data/models/journal.dart';
 import '../../data/models/transaction_preview.dart';
 import '../../data/models/transaction_request.dart';
+import '../../data/profiles/ledger_session_token.dart';
 import '../../data/repositories/journal_repository.dart';
 import '../tally/tally_models.dart';
 import 'advanced_draft.dart';
@@ -499,20 +500,24 @@ class AdvancedEntryArgs {
     required this.draft,
     this.target,
     this.intent,
+    this.sessionToken,
     this.tallyNotice,
     this.hasNumericAnchorWarning = false,
     this.fromTallySmartFill = false,
   });
 
   /// Edit of [target] (`PUT` to its id).
-  factory AdvancedEntryArgs.edit(EditTarget target) => AdvancedEntryArgs(
+  factory AdvancedEntryArgs.edit(EditTarget target, {LedgerSessionToken? sessionToken}) => AdvancedEntryArgs(
     draft: AdvancedDraft.fromRequest(CreateTransactionRequest.fromJournal(target.tx)),
     target: target,
+    sessionToken: sessionToken,
   );
 
   /// Copy of [tx] as a new transaction dated "now".
-  factory AdvancedEntryArgs.copy(JournalTransaction tx) =>
-      AdvancedEntryArgs(draft: AdvancedDraft.fromRequest(copyBaseOf(tx), keepDate: false));
+  factory AdvancedEntryArgs.copy(JournalTransaction tx, {LedgerSessionToken? sessionToken}) => AdvancedEntryArgs(
+    draft: AdvancedDraft.fromRequest(copyBaseOf(tx), keepDate: false),
+    sessionToken: sessionToken,
+  );
 
   final AdvancedDraft draft;
 
@@ -522,6 +527,9 @@ class AdvancedEntryArgs {
   /// The save of the simple form that opened the editor: a create keeps
   /// its `Idempotency-Key` (an attempt made there may have been written).
   final CreateIntent? intent;
+
+  /// Originating ledger session token captured when this draft was created/pushed.
+  final LedgerSessionToken? sessionToken;
 
   /// Optional non-blocking sentinel/review notice from on-device smart fill.
   final TallySentinelNotice? tallyNotice;
@@ -542,24 +550,43 @@ class AdvancedEntryArgs {
 /// from ([verifyUnchanged]), then previewed and replaced on its id (with
 /// `If-Match` when it has a `version`); anything else is previewed and
 /// created with the `Idempotency-Key` of [intent] (a new one when `null`).
+///
+/// When [sessionToken] is provided, checks [LedgerSessionToken.isActive]
+/// before `preview` AND again before `create`/`update`, throwing
+/// [LedgerSessionRevokedException] if the session was revoked mid-flight so no
+/// write ever fires after a ledger switch.
+///
 /// Answers what a create wrote, `null` for an edit. Throws
-/// [TransactionRejected] / [TransactionNeedsConfirmation] (nothing
-/// written), [TransactionChanged] or the API error.
+/// [LedgerSessionRevokedException], [TransactionRejected] /
+/// [TransactionNeedsConfirmation] (nothing written), [TransactionChanged] or
+/// the API error.
 Future<CreateResult?> saveEntry(
   JournalRepository repository,
   CreateTransactionRequest request, {
   EditTarget? target,
   CreateIntent? intent,
+  LedgerSessionToken? sessionToken,
   bool acceptWarnings = false,
   bool again = false,
 }) async {
+  void ensureSessionActive() {
+    if (sessionToken != null && !sessionToken.isActive) {
+      throw const LedgerSessionRevokedException();
+    }
+  }
+
+  ensureSessionActive();
   final TransactionPreview preview;
   if (target == null) {
     preview = await repository.preview(request);
   } else {
-    if (target.version == null) await verifyUnchanged(repository, target.tx);
+    if (target.version == null) {
+      await verifyUnchanged(repository, target.tx);
+      ensureSessionActive();
+    }
     preview = await repository.previewUpdate(target.id, request, version: target.version);
   }
+  ensureSessionActive();
   if (preview.isBlocked) throw TransactionRejected(preview);
   if (!acceptWarnings && preview.warnings.isNotEmpty) throw TransactionNeedsConfirmation(preview, again: again);
   if (target == null) return (intent ?? CreateIntent()).create(repository, request);

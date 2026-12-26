@@ -51,7 +51,10 @@ class TallyRuntime {
     this.ownsBackend = false,
     bool attachLifecycle = true,
   }) : lifecycle = lifecycle ?? TallyLifecycleController(backend: backend) {
-    modelManager.addBeforeDeleteHook(_beforeDeleteHook);
+    modelManager.addDeleteLifecycleHooks(
+      onBeginDelete: _onBeginDelete,
+      onEndDelete: _onEndDelete,
+    );
     if (attachLifecycle) {
       this.lifecycle.attach();
     }
@@ -62,14 +65,34 @@ class TallyRuntime {
   final TallyModelManager modelManager;
   final bool ownsBackend;
 
-  late final TallyBeforeDeleteHook _beforeDeleteHook = _unloadBeforeDelete;
+  late final TallyBeforeDeleteHook _onBeginDelete =
+      _suspendAndUnloadBeforeDelete;
+  late final TallyAfterDeleteHook _onEndDelete = _resumeAfterDelete;
+  int _heldDeleteGates = 0;
   bool _disposed = false;
 
   bool get isDisposed => _disposed;
 
-  Future<void> _unloadBeforeDelete() async {
+  Future<void> _suspendAndUnloadBeforeDelete() async {
     if (_disposed) return;
+    if (backend is TallyDeletionGate) {
+      (backend as TallyDeletionGate).setDeletionSuspended(true);
+      _heldDeleteGates++;
+    }
+    try {
+      await backend.cancel();
+    } catch (_) {
+      // Best-effort cancellation before unload.
+    }
     await backend.unload();
+  }
+
+  void _resumeAfterDelete() {
+    if (_heldDeleteGates <= 0) return;
+    _heldDeleteGates--;
+    if (backend is TallyDeletionGate) {
+      (backend as TallyDeletionGate).setDeletionSuspended(false);
+    }
   }
 
   /// Evicts the pinned ledger system-prompt KV prefix without unloading the
@@ -105,7 +128,16 @@ class TallyRuntime {
   void dispose() {
     if (_disposed) return;
     _disposed = true;
-    modelManager.removeBeforeDeleteHook(_beforeDeleteHook);
+    modelManager.removeDeleteLifecycleHooks(
+      onBeginDelete: _onBeginDelete,
+      onEndDelete: _onEndDelete,
+    );
+    while (_heldDeleteGates > 0) {
+      _heldDeleteGates--;
+      if (backend is TallyDeletionGate) {
+        (backend as TallyDeletionGate).setDeletionSuspended(false);
+      }
+    }
     lifecycle.dispose();
     if (ownsBackend && backend is NativeTallyBackend) {
       unawaited((backend as NativeTallyBackend).dispose());

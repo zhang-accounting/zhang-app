@@ -19,6 +19,7 @@ import '../../data/models/commodity.dart';
 import '../../data/models/json_utils.dart';
 import '../../data/models/transaction_preview.dart';
 import '../../data/models/transaction_request.dart';
+import '../../data/profiles/ledger_session_token.dart';
 import '../../data/profiles/profile_providers.dart';
 import '../../data/profiles/server_profile.dart';
 import '../../data/repositories/journal_repository.dart';
@@ -28,7 +29,6 @@ import '../../l10n/l10n.dart';
 import '../../router.dart';
 import '../account_picker/account_picker_data.dart';
 import '../account_picker/account_picker_sheet.dart';
-import '../settings/settings_screen.dart';
 import '../tally/tally_backend.dart';
 import '../tally/tally_form_mapper.dart';
 import '../tally/tally_model_manager.dart';
@@ -38,7 +38,9 @@ import '../tally/tally_pipeline.dart';
 import '../tally/tally_prompt.dart';
 import '../tally/tally_retrieval.dart';
 import '../tally/tally_runtime_providers.dart';
+import '../tally/tally_settings_section.dart';
 import '../tally/tally_smart_fill_bar.dart';
+import '../tally/tally_validator.dart';
 import 'advanced_draft.dart';
 import 'advanced_entry_screen.dart';
 import 'amount_expression.dart';
@@ -134,13 +136,27 @@ class _NewTransactionScreenState extends ConsumerState<NewTransactionScreen> {
   /// (a new one after "save and add another").
   CreateIntent _intent = CreateIntent();
 
-  /// The ledger profile this screen was opened against. If the user switches
-  /// ledgers (e.g. via Settings pushed from this screen), this route is
-  /// invalidated so drafts can never be previewed or submitted to another
-  /// ledger.
-  late final ServerProfile? _boundProfile = ref.read(activeProfileProvider);
+  /// The ledger session this screen was opened against. Revoked synchronously
+  /// by `LedgerSessionHost` on profile switch so drafts can never be parsed,
+  /// previewed, or submitted to another ledger.
+  late final LedgerSessionToken _boundSessionToken = ref.read(
+    ledgerSessionTokenProvider,
+  );
+  late final ServerProfile? _boundProfile =
+      _boundSessionToken.profile ?? ref.read(activeProfileProvider);
   bool _sessionInvalidated = false;
   bool _closingForSessionChange = false;
+
+  /// Synchronous mutual exclusion between manual/auto navigation to
+  /// `AdvancedEntryScreen` and saving so `CreateIntent` is never consumed
+  /// twice and two editors can never stack.
+  bool _openingAdvanced = false;
+
+  /// Monotonic draft revision incremented on every manual edit, smart-fill
+  /// prefill, undo, or reset. Save / Save & add another buttons bind to the
+  /// exact revision rendered on screen so a late prefill between press and
+  /// release can never submit a mixed draft.
+  int _draftRevision = 0;
 
   final _payeeFocus = FocusNode();
   final _narrationFocus = FocusNode();
@@ -197,6 +213,8 @@ class _NewTransactionScreenState extends ConsumerState<NewTransactionScreen> {
 
   bool get _isBoundSession =>
       !_sessionInvalidated &&
+      _boundSessionToken.isActive &&
+      ref.read(ledgerSessionTokenProvider) == _boundSessionToken &&
       ref.read(activeProfileProvider) == _boundProfile;
 
   void _invalidateInFlightSmartFill({bool resetUiState = true}) {
@@ -214,10 +232,21 @@ class _NewTransactionScreenState extends ConsumerState<NewTransactionScreen> {
     }
   }
 
+  /// Advances [_draftRevision] on manual user edits / undo / suggestions and
+  /// cancels any in-flight smart-fill parse so a late completion can never
+  /// silently overwrite manual input.
+  void _markDraftMutated() {
+    _draftRevision++;
+    if (_inferring) {
+      _invalidateInFlightSmartFill(resetUiState: true);
+    }
+  }
+
   void _handleLedgerSessionChanged() {
     if (_sessionInvalidated) return;
     _sessionInvalidated = true;
     _allowPop = true;
+    _draftRevision++;
     _invalidateInFlightSmartFill(resetUiState: true);
     _form = EntryForm(mode: widget.initialMode);
     _base = null;
@@ -353,6 +382,7 @@ class _NewTransactionScreenState extends ConsumerState<NewTransactionScreen> {
       _form = next;
       _error = null;
       _touched = true;
+      _markDraftMutated();
       for (final field in clearedHighlights) {
         _highlightedFields.remove(field);
       }
@@ -466,6 +496,7 @@ class _NewTransactionScreenState extends ConsumerState<NewTransactionScreen> {
     if (rawText.isEmpty ||
         _inferring ||
         _submitting ||
+        _openingAdvanced ||
         r == null ||
         accounts == null ||
         r.openAccounts.isEmpty) {
@@ -477,6 +508,7 @@ class _NewTransactionScreenState extends ConsumerState<NewTransactionScreen> {
     final expectedIntent = _intent;
     final expectedIntentKey = expectedIntent.key;
     final expectedProfile = _boundProfile;
+    final expectedDraftRevision = _draftRevision;
     final backend = ref.read(tallyInferenceBackendProvider);
     _activeBackend = backend;
     final history =
@@ -495,8 +527,14 @@ class _NewTransactionScreenState extends ConsumerState<NewTransactionScreen> {
     });
 
     bool isParseStillCurrent() {
-      if (!mounted || _parseRunId != runId || _submitting) return false;
-      if (_sessionInvalidated ||
+      if (!mounted ||
+          _parseRunId != runId ||
+          _submitting ||
+          _openingAdvanced ||
+          _draftRevision != expectedDraftRevision) {
+        return false;
+      }
+      if (!_isBoundSession ||
           ref.read(activeProfileProvider) != expectedProfile) {
         return false;
       }
@@ -532,24 +570,44 @@ class _NewTransactionScreenState extends ConsumerState<NewTransactionScreen> {
 
       if (!mounted) return;
       if (!isParseStillCurrent()) {
-        if (_inferring && _parseRunId == runId) {
-          setState(() {
-            _inferring = false;
-            _receivedTokens = false;
-          });
-        }
         return;
       }
 
       if (outcome.isCancelled) {
-        setState(() {
-          _inferring = false;
-          _receivedTokens = false;
-        });
         return;
       }
 
-      final mapping = outcome.mapping;
+      // Re-validate and re-map against the LATEST open accounts so any account
+      // closed while inference was in flight (e.g. via SSE reload) is never
+      // written to the simple form or silently substituted with a default.
+      final ir = outcome.validation.ir;
+      final latestAccounts = _fresh(ref.read(pickerAccountsProvider));
+      final TallyFormMappingResult? mapping;
+      if (ir == null || latestAccounts == null) {
+        mapping = null;
+      } else {
+        final latestOpenNames = [
+          for (final a in latestAccounts)
+            if (a.isOpen) a.name,
+        ];
+        final freshValidation = parseAndValidateTallyOutput(
+          outcome.response.rawOutput,
+          openAccounts: latestOpenNames,
+          sourceText: rawText,
+          allowSentinels: true,
+        );
+        mapping = mapTallyIrToDraft(
+          ir,
+          accounts: latestAccounts,
+          today: _now(),
+          intent: expectedIntent,
+          previousForm: _form,
+          previousPayee: _payee.text,
+          previousNarration: _narration.text,
+          validationReport: freshValidation,
+        );
+      }
+
       if (mapping == null) {
         setState(() {
           _inferring = false;
@@ -559,7 +617,7 @@ class _NewTransactionScreenState extends ConsumerState<NewTransactionScreen> {
         return;
       }
 
-      if (mapping is TallySimpleFormMapping) {
+      if (mapping case final TallySimpleFormMapping simple) {
         final snapshot = _TallyUndoSnapshot(
           form: _form,
           payee: _payee.text,
@@ -572,58 +630,61 @@ class _NewTransactionScreenState extends ConsumerState<NewTransactionScreen> {
           hasNumericAnchorWarning: _hasNumericAnchorWarning,
         );
         _payee.value = TextEditingValue(
-          text: mapping.payee,
-          selection: TextSelection.collapsed(offset: mapping.payee.length),
+          text: simple.payee,
+          selection: TextSelection.collapsed(offset: simple.payee.length),
         );
         _narration.value = TextEditingValue(
-          text: mapping.narration,
-          selection: TextSelection.collapsed(offset: mapping.narration.length),
+          text: simple.narration,
+          selection: TextSelection.collapsed(offset: simple.narration.length),
         );
         setState(() {
+          _draftRevision++;
           _inferring = false;
           _receivedTokens = false;
           _smartFillError = null;
-          _form = mapping.form;
+          _form = simple.form;
           _hint = null;
           _error = null;
           _touched = true;
           _undoSnapshot = snapshot;
-          _highlightedFields = Set<TallyFilledField>.of(mapping.changedFields);
-          _prefillChangedCount = mapping.changedFields.length;
-          _sentinelNotice = mapping.sentinelNotice;
-          _hasNumericAnchorWarning = mapping.warnings.isNotEmpty;
+          _highlightedFields = Set<TallyFilledField>.of(simple.changedFields);
+          _prefillChangedCount = simple.changedFields.length;
+          _sentinelNotice = simple.sentinelNotice;
+          _hasNumericAnchorWarning = simple.warnings.isNotEmpty;
         });
         return;
       }
 
-      if (mapping is TallyAdvancedDraftMapping) {
+      if (mapping case final TallyAdvancedDraftMapping advanced) {
+        if (_submitting || _asking || _openingAdvanced) return;
+        _openingAdvanced = true;
         setState(() {
           _inferring = false;
           _receivedTokens = false;
           _smartFillError = null;
         });
-        final saved = await pushAdvancedEntry(
-          context,
-          mapping.toAdvancedEntryArgs(),
-        );
-        if (!mounted) return;
-        if (_sessionInvalidated) {
-          _close();
-          return;
+        try {
+          final saved = await pushAdvancedEntry(
+            context,
+            advanced.toAdvancedEntryArgs(sessionToken: _boundSessionToken),
+          );
+          if (!mounted) return;
+          if (!_isBoundSession) {
+            _close();
+            return;
+          }
+          if (saved == null) return;
+          setState(() => _allowPop = true);
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            if (mounted) _close(saved);
+          });
+        } finally {
+          _openingAdvanced = false;
         }
-        if (saved == null) return;
-        setState(() => _allowPop = true);
-        WidgetsBinding.instance.addPostFrameCallback((_) {
-          if (mounted) _close(saved);
-        });
       }
     } on TallyNativeException catch (e) {
       if (!mounted || _parseRunId != runId) return;
       if (e.code == TallyErrorCode.cancelled) {
-        setState(() {
-          _inferring = false;
-          _receivedTokens = false;
-        });
         return;
       }
       final circuitTripped = _isCircuitBreakerError(backend, code: e.code);
@@ -655,6 +716,13 @@ class _NewTransactionScreenState extends ConsumerState<NewTransactionScreen> {
             ? TallySmartFillErrorKind.unavailable
             : TallySmartFillErrorKind.generic;
       });
+    } finally {
+      if (mounted && _parseRunId == runId && _inferring) {
+        setState(() {
+          _inferring = false;
+          _receivedTokens = false;
+        });
+      }
     }
   }
 
@@ -674,6 +742,7 @@ class _NewTransactionScreenState extends ConsumerState<NewTransactionScreen> {
       selection: TextSelection.collapsed(offset: snapshot.narration.length),
     );
     setState(() {
+      _markDraftMutated();
       _form = snapshot.form;
       _hint = snapshot.hint;
       _touched = snapshot.touched;
@@ -700,6 +769,7 @@ class _NewTransactionScreenState extends ConsumerState<NewTransactionScreen> {
     final tree = r.tree;
     if (tree == null) return;
     setState(() {
+      _markDraftMutated();
       _form = _form.withCategoryAccount(picked, tree);
       _sentinelNotice = null;
       _highlightedFields.removeAll(const {
@@ -720,13 +790,15 @@ class _NewTransactionScreenState extends ConsumerState<NewTransactionScreen> {
       case TallyOnboardingSheetAction.openSettings:
         final router = GoRouter.maybeOf(context);
         if (router != null) {
-          await router.push(AppRoutes.settings);
+          await router.push(AppRoutes.tallyModelSettings);
         } else {
           await Navigator.of(context).push(
-            MaterialPageRoute<void>(builder: (_) => const SettingsScreen()),
+            MaterialPageRoute<void>(
+              builder: (_) => const TallyModelSettingsScreen(),
+            ),
           );
         }
-        if (mounted && _sessionInvalidated) {
+        if (mounted && !_isBoundSession) {
           _close();
         }
       case TallyOnboardingSheetAction.dismissForever:
@@ -736,25 +808,51 @@ class _NewTransactionScreenState extends ConsumerState<NewTransactionScreen> {
     }
   }
 
-  void _onSave() {
+  void _onSave(int boundRevision, _Resolved boundResolved) {
+    if (boundRevision != _draftRevision || !identical(boundResolved, _resolved)) {
+      return;
+    }
     if (_form.amount.hasOperator) {
       _update(_form.withAmount(_form.amount.evaluate()));
       return;
     }
-    _submit(again: false);
+    _submit(
+      again: false,
+      boundRevision: boundRevision,
+      boundResolved: boundResolved,
+    );
   }
 
-  void _onSaveAndAnother() {
-    if (_form.amount.hasOperator) _update(_form.withAmount(_form.amount.evaluate()));
-    _submit(again: true);
+  void _onSaveAndAnother(int boundRevision, _Resolved boundResolved) {
+    if (boundRevision != _draftRevision || !identical(boundResolved, _resolved)) {
+      return;
+    }
+    var submitRevision = boundRevision;
+    _Resolved? submitResolved = boundResolved;
+    if (_form.amount.hasOperator) {
+      _update(_form.withAmount(_form.amount.evaluate()));
+      submitRevision = _draftRevision;
+      submitResolved = _resolved = _resolve();
+    }
+    _submit(
+      again: true,
+      boundRevision: submitRevision,
+      boundResolved: submitResolved,
+    );
   }
 
   /// [acceptWarnings]: the user chose "Save anyway" for preview warnings
   /// (blocking problems still stop the save).
-  Future<void> _submit({required bool again, bool acceptWarnings = false}) async {
-    if (!_isBoundSession) return;
-    final r = _resolved;
-    if (r == null || _submitting || _asking) return;
+  Future<void> _submit({
+    required bool again,
+    bool acceptWarnings = false,
+    int? boundRevision,
+    _Resolved? boundResolved,
+  }) async {
+    if (!_isBoundSession || _submitting || _asking || _openingAdvanced) return;
+    if (boundRevision != null && boundRevision != _draftRevision) return;
+    final r = boundResolved ?? _resolved;
+    if (r == null) return;
     // Synchronously invalidate and cancel any in-flight smart-fill parse so a
     // late completion can never reuse a consumed idempotency key or overwrite
     // the next entry after "Save & add another".
@@ -765,20 +863,21 @@ class _NewTransactionScreenState extends ConsumerState<NewTransactionScreen> {
     }
     final draft = EntryDraft(
       mode: r.draft.mode,
-      amount: _form.amount.value,
+      amount: r.draft.amount,
       commodity: r.draft.commodity,
       // A retry of an entry dated "now" keeps the time of the attempt the
       // server may have written (CreateIntent.sentAt).
       datetime: _form.date ?? _intent.sentAt ?? _now(),
       precision: r.precision,
+      maxDecimals: r.draft.maxDecimals,
       categoryChosen: r.draft.categoryChosen,
       categoryAccount: r.draft.categoryAccount,
       funding: r.draft.funding,
       from: r.draft.from,
       to: r.draft.to,
-      payee: _payee.text,
-      narration: _narration.text,
-      tags: _form.tags,
+      payee: r.draft.payee,
+      narration: r.draft.narration,
+      tags: r.draft.tags,
     );
     if (validateEntry(draft).isNotEmpty) return;
     final built = buildTransactionRequest(draft);
@@ -795,6 +894,7 @@ class _NewTransactionScreenState extends ConsumerState<NewTransactionScreen> {
     final pickerPrefs = ref.read(accountPickerPrefsProvider);
     final category = _form.category;
     final intent = _intent;
+    final sessionToken = _boundSessionToken;
     FocusScope.of(context).unfocus();
     if (target != null && !acceptWarnings) {
       // The form keeps the edited postings in their order.
@@ -821,11 +921,16 @@ class _NewTransactionScreenState extends ConsumerState<NewTransactionScreen> {
         request,
         target: target,
         intent: intent,
+        sessionToken: sessionToken,
         acceptWarnings: acceptWarnings,
         again: again,
       );
-    } catch (e) {
+    } on LedgerSessionRevokedException {
       if (!mounted) return;
+      setState(() => _submitting = false);
+      return;
+    } catch (e) {
+      if (!mounted || !_isBoundSession) return;
       HapticFeedback.heavyImpact();
       setState(() {
         _submitting = false;
@@ -833,12 +938,13 @@ class _NewTransactionScreenState extends ConsumerState<NewTransactionScreen> {
       });
       return;
     }
+    if (!mounted || !_isBoundSession) return;
     HapticFeedback.mediumImpact();
     if (editId == null) {
       history.addLocal(HistoryEntry.fromRequest(request));
       await _rememberAfterSave(draft, category, recordPrefs, pickerPrefs);
     }
-    if (!mounted) return;
+    if (!mounted || !_isBoundSession) return;
     final l10n = context.l10n;
     final saved = EntrySaved(revision: revision, request: request, hint: EntrySaved.hintFor(request));
     final sign = switch (draft.mode) {
@@ -864,6 +970,7 @@ class _NewTransactionScreenState extends ConsumerState<NewTransactionScreen> {
       );
     if (again && editId == null) {
       setState(() {
+        _draftRevision++;
         _form = _form.afterSaveAndAnother();
         _payee.clear();
         _narration.clear();
@@ -937,7 +1044,8 @@ class _NewTransactionScreenState extends ConsumerState<NewTransactionScreen> {
   /// The multi-posting editor with what was entered so far (S06: no input
   /// is lost). Closes this screen too once it saved.
   Future<void> _openAdvanced(_Resolved r) async {
-    if (!_isBoundSession) return;
+    if (!_isBoundSession || _submitting || _asking || _openingAdvanced) return;
+    _openingAdvanced = true;
     // Synchronously cancel any in-flight smart-fill parse so a late multi-leg
     // result cannot stack a second AdvancedEntryScreen on top of this one.
     if (_inferring) {
@@ -946,18 +1054,29 @@ class _NewTransactionScreenState extends ConsumerState<NewTransactionScreen> {
       _invalidateInFlightSmartFill(resetUiState: false);
     }
     FocusScope.of(context).unfocus();
-    final args = AdvancedEntryArgs(draft: _carryOver(r), target: widget.prefill?.target, intent: _intent);
-    final saved = await pushAdvancedEntry(context, args);
-    if (!mounted) return;
-    if (_sessionInvalidated) {
-      _close();
-      return;
+    try {
+      final args = AdvancedEntryArgs(
+        draft: _carryOver(r),
+        target: widget.prefill?.target,
+        intent: _intent,
+        sessionToken: _boundSessionToken,
+        tallyNotice: _sentinelNotice,
+        hasNumericAnchorWarning: _hasNumericAnchorWarning,
+      );
+      final saved = await pushAdvancedEntry(context, args);
+      if (!mounted) return;
+      if (!_isBoundSession) {
+        _close();
+        return;
+      }
+      if (saved == null) return;
+      setState(() => _allowPop = true);
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _close(saved);
+      });
+    } finally {
+      _openingAdvanced = false;
     }
-    if (saved == null) return;
-    setState(() => _allowPop = true);
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted) _close(saved);
-    });
   }
 
   AdvancedDraft _carryOver(_Resolved r) {
@@ -1046,6 +1165,7 @@ class _NewTransactionScreenState extends ConsumerState<NewTransactionScreen> {
     final entry = r.index.lastForPayee(payee);
     if (entry == null) {
       setState(() {
+        _markDraftMutated();
         _hint = null;
         _touched = true;
         _highlightedFields.remove(TallyFilledField.payee);
@@ -1058,6 +1178,7 @@ class _NewTransactionScreenState extends ConsumerState<NewTransactionScreen> {
     final prevForm = _form;
     final nextForm = _form.withAutofill(fill, tree: r.tree, isOpen: r.isOpen);
     setState(() {
+      _markDraftMutated();
       _form = nextForm;
       _hint = fill.amount == null ? null : fill;
       _error = null;
@@ -1158,8 +1279,11 @@ class _NewTransactionScreenState extends ConsumerState<NewTransactionScreen> {
   @override
   Widget build(BuildContext context) {
     final l10n = context.l10n;
+    final currentToken = ref.watch(ledgerSessionTokenProvider);
     final currentProfile = ref.watch(activeProfileProvider);
-    if (currentProfile != _boundProfile) {
+    if (!_boundSessionToken.isActive ||
+        currentToken != _boundSessionToken ||
+        currentProfile != _boundProfile) {
       _handleLedgerSessionChanged();
       _scheduleSessionCloseIfCurrent();
       return const PopScope(canPop: true, child: Scaffold());
@@ -1255,6 +1379,7 @@ class _NewTransactionScreenState extends ConsumerState<NewTransactionScreen> {
                             return;
                           }
                           setState(() {
+                            _markDraftMutated();
                             _form = _form.withMode(mode);
                             _hint = null;
                             _error = null;
@@ -1479,6 +1604,7 @@ class _NewTransactionScreenState extends ConsumerState<NewTransactionScreen> {
           focusNode: _payeeFocus,
           textInputAction: TextInputAction.next,
           onChanged: (_) => setState(() {
+            _markDraftMutated();
             _error = null;
             _touched = true;
             _highlightedFields.remove(TallyFilledField.payee);
@@ -1510,6 +1636,7 @@ class _NewTransactionScreenState extends ConsumerState<NewTransactionScreen> {
           focusNode: _narrationFocus,
           textInputAction: TextInputAction.done,
           onChanged: (_) => setState(() {
+            _markDraftMutated();
             _touched = true;
             _highlightedFields.remove(TallyFilledField.narration);
           }),
@@ -1530,6 +1657,7 @@ class _NewTransactionScreenState extends ConsumerState<NewTransactionScreen> {
               _narration.value = TextEditingValue(text: n, selection: TextSelection.collapsed(offset: n.length));
               FocusScope.of(context).unfocus();
               setState(() {
+                _markDraftMutated();
                 _touched = true;
                 _highlightedFields.remove(TallyFilledField.narration);
               });
@@ -1574,6 +1702,7 @@ class _NewTransactionScreenState extends ConsumerState<NewTransactionScreen> {
     final notToday = _form.date != null && !ZhangDates.isSameDay(_form.date!, _now());
     final funding = r.draft.funding;
     final valid = r.issues.isEmpty;
+    final boundRevision = _draftRevision;
     return Material(
       color: scheme.surfaceContainerLow,
       child: SafeArea(
@@ -1587,7 +1716,12 @@ class _NewTransactionScreenState extends ConsumerState<NewTransactionScreen> {
                 editing: _editing,
                 onClose: () => setState(() => _error = null),
                 onSaveAnyway: error is TransactionNeedsConfirmation
-                    ? () => _submit(again: error.again, acceptWarnings: true)
+                    ? () => _submit(
+                        again: error.again,
+                        acceptWarnings: true,
+                        boundRevision: boundRevision,
+                        boundResolved: r,
+                      )
                     : null,
               ),
             SizedBox(
@@ -1667,8 +1801,12 @@ class _NewTransactionScreenState extends ConsumerState<NewTransactionScreen> {
                 _form.withAmount(AmountExpression.empty),
                 clearedHighlights: const [TallyFilledField.amount],
               ),
-              onSave: _form.amount.hasOperator || valid ? _onSave : null,
-              onSaveAndAnother: valid && !_editing ? _onSaveAndAnother : null,
+              onSave: _form.amount.hasOperator || valid
+                  ? () => _onSave(boundRevision, r)
+                  : null,
+              onSaveAndAnother: valid && !_editing
+                  ? () => _onSaveAndAnother(boundRevision, r)
+                  : null,
             ),
           ],
         ),

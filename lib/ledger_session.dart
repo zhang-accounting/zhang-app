@@ -5,12 +5,15 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_riverpod/misc.dart' show Override;
 import 'package:go_router/go_router.dart';
 
+import 'data/profiles/ledger_session_token.dart';
 import 'data/profiles/profile_providers.dart';
 import 'data/profiles/profile_repository.dart';
 import 'data/profiles/server_profile.dart';
 import 'features/tally/tally_model_manager.dart';
 import 'features/tally/tally_runtime_providers.dart';
 import 'router.dart';
+
+export 'data/profiles/ledger_session_token.dart';
 
 /// Runs the app in **ledger sessions**: one [ProviderContainer] per active
 /// server profile.
@@ -83,18 +86,20 @@ class _LedgerSessionHostState extends State<LedgerSessionHost> {
   late _Session _session = _open(_profiles.value.active);
 
   _Session _open(ServerProfile? profile) {
+    final token = LedgerSessionToken(profile: profile);
     final container = ProviderContainer(
       overrides: [
         ...widget.overrides,
         profilesStoreProvider.overrideWithValue(_profiles),
         activeProfileProvider.overrideWithValue(profile),
+        ledgerSessionTokenProvider.overrideWithValue(token),
         routerProvider.overrideWithValue(_router),
         tallyModelManagerSlotProvider.overrideWithValue(_tallyModelSlot),
         tallyRuntimeSlotProvider.overrideWithValue(_tallyRuntimeSlot),
       ],
       retry: widget.retry,
     );
-    return _Session(container, profile);
+    return _Session(container, profile, token);
   }
 
   /// Ended sessions not disposed yet.
@@ -103,6 +108,10 @@ class _LedgerSessionHostState extends State<LedgerSessionHost> {
   void _onProfiles() {
     final active = _profiles.value.active;
     if (active == _session.profile) return;
+    // Synchronously revoke the outgoing session token BEFORE opening the new
+    // session or awaiting post-frame container disposal so no in-flight
+    // preview/create/inference callback can cross ledger boundaries.
+    _session.token.revoke();
     final old = _session.container;
     // Immediately evict the previous ledger's pinned KV system-prompt prefix
     // without unloading the 272 MB model weights so accounts never leak across
@@ -142,6 +151,7 @@ class _LedgerSessionHostState extends State<LedgerSessionHost> {
 
   @override
   void dispose() {
+    _session.token.revoke();
     for (final container in [..._ended, _session.container]) {
       container.dispose();
     }
@@ -171,10 +181,13 @@ class _LedgerSessionHostState extends State<LedgerSessionHost> {
 }
 
 class _Session {
-  _Session(this.container, this.profile);
+  _Session(this.container, this.profile, this.token);
 
   final ProviderContainer container;
 
   /// The active profile of this session (`null`: onboarding).
   final ServerProfile? profile;
+
+  /// Non-reusable token synchronously revoked when this session ends.
+  final LedgerSessionToken token;
 }

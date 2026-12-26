@@ -14,6 +14,7 @@ import '../../data/models/amount.dart';
 import '../../data/models/commodity.dart';
 import '../../data/models/transaction_preview.dart';
 import '../../data/models/transaction_request.dart';
+import '../../data/profiles/ledger_session_token.dart';
 import '../../data/profiles/profile_providers.dart';
 import '../../data/profiles/server_profile.dart';
 import '../../data/repositories/journal_repository.dart';
@@ -179,10 +180,14 @@ class _AdvancedEntryScreenState extends ConsumerState<AdvancedEntryScreen> {
   /// the simple form's when it opened this editor.
   late final CreateIntent _intent = widget.args?.intent ?? CreateIntent();
 
-  /// The ledger profile this editor was opened against. Switching ledgers
-  /// invalidates and closes the stale editor so drafts never leak across
-  /// profiles.
-  late final ServerProfile? _boundProfile = ref.read(activeProfileProvider);
+  /// The ledger session this editor was opened against (captured when pushed
+  /// in [AdvancedEntryArgs.sessionToken] so a profile switch before the very
+  /// first build immediately invalidates the route instead of binding it to
+  /// the new ledger).
+  late final LedgerSessionToken _boundSessionToken =
+      widget.args?.sessionToken ?? ref.read(ledgerSessionTokenProvider);
+  late final ServerProfile? _boundProfile =
+      _boundSessionToken.profile ?? ref.read(activeProfileProvider);
   bool _sessionInvalidated = false;
   bool _closingForSessionChange = false;
 
@@ -204,6 +209,8 @@ class _AdvancedEntryScreenState extends ConsumerState<AdvancedEntryScreen> {
 
   bool get _isBoundSession =>
       !_sessionInvalidated &&
+      _boundSessionToken.isActive &&
+      ref.read(ledgerSessionTokenProvider) == _boundSessionToken &&
       ref.read(activeProfileProvider) == _boundProfile;
 
   void _handleLedgerSessionChanged() {
@@ -214,6 +221,18 @@ class _AdvancedEntryScreenState extends ConsumerState<AdvancedEntryScreen> {
     _narration.clear();
     _links.clear();
     _tags = const [];
+    for (final p in _postings) {
+      p.account = null;
+      p.commodity = null;
+      p.amount.clear();
+      p.cost.clear();
+      p.price.clear();
+      p.comment.clear();
+    }
+    for (final m in _metas) {
+      m.key.clear();
+      m.value.clear();
+    }
     _tallyNotice = null;
     _hasNumericAnchorWarning = false;
     _showSmartFillBanner = false;
@@ -384,6 +403,7 @@ class _AdvancedEntryScreenState extends ConsumerState<AdvancedEntryScreen> {
     final repository = ref.read(journalRepositoryProvider);
     final history = ref.read(transactionHistoryProvider.notifier);
     final revision = ref.read(ledgerRevisionProvider);
+    final sessionToken = _boundSessionToken;
     FocusScope.of(context).unfocus();
     if (target != null && !acceptWarnings) {
       final requoted = requotedMetas(target, request, requestOrigins(draft));
@@ -401,9 +421,20 @@ class _AdvancedEntryScreenState extends ConsumerState<AdvancedEntryScreen> {
     });
     final CreateResult? created;
     try {
-      created = await saveEntry(repository, request, target: target, intent: _intent, acceptWarnings: acceptWarnings);
-    } catch (e) {
+      created = await saveEntry(
+        repository,
+        request,
+        target: target,
+        intent: _intent,
+        sessionToken: sessionToken,
+        acceptWarnings: acceptWarnings,
+      );
+    } on LedgerSessionRevokedException {
       if (!mounted) return;
+      setState(() => _submitting = false);
+      return;
+    } catch (e) {
+      if (!mounted || !_isBoundSession) return;
       HapticFeedback.heavyImpact();
       setState(() {
         _submitting = false;
@@ -411,9 +442,10 @@ class _AdvancedEntryScreenState extends ConsumerState<AdvancedEntryScreen> {
       });
       return;
     }
+    if (!mounted || !_isBoundSession) return;
     HapticFeedback.mediumImpact();
     if (editId == null) history.addLocal(HistoryEntry.fromRequest(request));
-    if (!mounted) return;
+    if (!mounted || !_isBoundSession) return;
     final l10n = context.l10n;
     final saved = EntrySaved(revision: revision, request: request, hint: EntrySaved.hintFor(request));
     ScaffoldMessenger.of(context)
@@ -468,8 +500,11 @@ class _AdvancedEntryScreenState extends ConsumerState<AdvancedEntryScreen> {
   @override
   Widget build(BuildContext context) {
     final l10n = context.l10n;
+    final currentToken = ref.watch(ledgerSessionTokenProvider);
     final currentProfile = ref.watch(activeProfileProvider);
-    if (currentProfile != _boundProfile) {
+    if (!_boundSessionToken.isActive ||
+        currentToken != _boundSessionToken ||
+        currentProfile != _boundProfile) {
       _handleLedgerSessionChanged();
       _scheduleSessionCloseIfCurrent();
       return const PopScope(canPop: true, child: Scaffold());

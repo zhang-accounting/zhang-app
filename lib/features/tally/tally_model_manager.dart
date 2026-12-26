@@ -505,8 +505,14 @@ class TallyModelState {
 const Object _stateSentinel = Object();
 
 /// Hook invoked before deleting or replacing an installed model file so any
-/// live native runtime can `unload()` its `mmap` handle first.
+/// live native runtime can close load entry points and `unload()` its `mmap`
+/// handle first.
 typedef TallyBeforeDeleteHook = Future<void> Function();
+
+/// Hook invoked in a `finally` block once a model deletion or replacement
+/// window completes (whether it succeeded, failed, or was cancelled), allowing
+/// runtimes to re-open load entry points.
+typedef TallyAfterDeleteHook = void Function();
 
 /// Injectable file verifier (defaults to [verifyGgufFileInIsolate]).
 typedef TallyGgufVerifier = Future<TallyGgufVerificationResult> Function(
@@ -724,6 +730,7 @@ class TallyModelManager extends ValueNotifier<TallyModelState> {
   final Duration progressThrottle;
   final DateTime Function() _clock;
   final List<TallyBeforeDeleteHook> _beforeDeleteHooks = [];
+  final List<TallyAfterDeleteHook> _afterDeleteHooks = [];
   final Map<String, int> _ownedPartGenByDir = {};
 
   /// Strict single-writer mutex state. [_activeOp] and [_activeOpFuture] are
@@ -901,6 +908,27 @@ class TallyModelManager extends ValueNotifier<TallyModelState> {
 
   void removeBeforeDeleteHook(TallyBeforeDeleteHook hook) {
     _beforeDeleteHooks.remove(hook);
+  }
+
+  /// Registers paired lifecycle hooks that bracket the entire model file
+  /// deletion/replacement window (`onBeginDelete` before unlinking/renaming,
+  /// `onEndDelete` guaranteed in a `finally` block once finished).
+  void addDeleteLifecycleHooks({
+    required TallyBeforeDeleteHook onBeginDelete,
+    required TallyAfterDeleteHook onEndDelete,
+  }) {
+    addBeforeDeleteHook(onBeginDelete);
+    if (!_afterDeleteHooks.contains(onEndDelete)) {
+      _afterDeleteHooks.add(onEndDelete);
+    }
+  }
+
+  void removeDeleteLifecycleHooks({
+    required TallyBeforeDeleteHook onBeginDelete,
+    required TallyAfterDeleteHook onEndDelete,
+  }) {
+    removeBeforeDeleteHook(onBeginDelete);
+    _afterDeleteHooks.remove(onEndDelete);
   }
 
   void _emit(TallyModelState next) {
@@ -2649,16 +2677,26 @@ class TallyModelManager extends ValueNotifier<TallyModelState> {
           return;
         }
 
-        // Pre-commit check & atomic install (M6).
-        if (await finalFile.exists()) {
-          await _runBeforeDeleteHooks();
+        // Pre-commit check & atomic install (M6/M5).
+        final replacingExisting = await finalFile.exists();
+        if (replacingExisting) {
+          try {
+            await _runBeforeDeleteHooks();
+            if (_isOpStale(token) || _cancelling) {
+              await finishCancelledBeforeCommit();
+              return;
+            }
+            await partFile.rename(finalFile.path);
+          } finally {
+            _runAfterDeleteHooks();
+          }
+        } else {
+          if (_isOpStale(token) || _cancelling) {
+            await finishCancelledBeforeCommit();
+            return;
+          }
+          await partFile.rename(finalFile.path);
         }
-        if (_isOpStale(token) || _cancelling) {
-          await finishCancelledBeforeCommit();
-          return;
-        }
-
-        await partFile.rename(finalFile.path);
         _releasePartOwnership(dirKey, expectedGen: claimedPartOwnerGen);
         _installEpochByDir[dirKey] = ++_nextInstallEpoch;
 
@@ -3127,20 +3165,27 @@ class TallyModelManager extends ValueNotifier<TallyModelState> {
           }
 
           // Pre-commit check: run before-delete hooks if replacing an existing
-          // official file, then re-verify token before atomic same-volume rename.
-          if (await finalFile.exists()) {
-            await _runBeforeDeleteHooks();
+          // official file, keeping load entry points suspended until rename
+          // completes or unwinds.
+          final replacingExisting = await finalFile.exists();
+          if (replacingExisting) {
+            try {
+              await _runBeforeDeleteHooks();
+              if (_isOpStale(token) || _cancelling) {
+                await finishCancelledImport();
+                return;
+              }
+              await stagingFile.rename(finalFile.path);
+            } finally {
+              _runAfterDeleteHooks();
+            }
+          } else {
+            if (_isOpStale(token) || _cancelling) {
+              await finishCancelledImport();
+              return;
+            }
+            await stagingFile.rename(finalFile.path);
           }
-          if (_isOpStale(token) || _cancelling) {
-            await finishCancelledImport();
-            return;
-          }
-
-          // Commit point: atomic rename inside modelDir.
-          // M5a: Do NOT delete `.part` or clear `_partOwnersByDir` here — defer
-          // until backup exclusion succeeds and installation is irreversible so
-          // a post-rename rollback never destroys another instance's `.part`.
-          await stagingFile.rename(finalFile.path);
           committed = true;
           stagingFile = null;
           _installEpochByDir[dirKey] = ++_nextInstallEpoch;
@@ -3536,39 +3581,44 @@ class TallyModelManager extends ValueNotifier<TallyModelState> {
     });
   }
 
-  /// Unified safe deletion entry point for the official `.gguf` file (M2/M6).
+  /// Unified safe deletion entry point for the official `.gguf` file (M2/M5/M6).
   ///
-  /// Always invokes all before-delete hooks BEFORE unlinking and never swallows
-  /// hook or unlink failures.
+  /// Always invokes all before-delete hooks BEFORE unlinking, keeps load gates
+  /// suspended until the unlink attempt finishes, and always runs after-delete
+  /// hooks in `finally`.
   Future<bool> _deleteOfficialModelFileSafely(
     File finalFile, {
     int? token,
     bool ignoreStale = false,
   }) async {
     try {
-      await _runBeforeDeleteHooks();
-    } catch (_) {
-      return false;
-    }
-    if (!ignoreStale && token != null && _isOpStale(token)) return false;
-
-    if (!await finalFile.exists()) {
-      return true;
-    }
-    try {
-      await _fileUnlinker(finalFile);
-      final removed = !await finalFile.exists();
-      if (removed) {
-        final parentKey = _canonicalDirectoryKey(finalFile.parent.path);
-        _installEpochByDir[parentKey] = ++_nextInstallEpoch;
-        if (_verifiedInstallDirKey == parentKey) {
-          _verifiedInstallEpoch = null;
-          _verifiedInstallDirKey = null;
-        }
+      try {
+        await _runBeforeDeleteHooks();
+      } catch (_) {
+        return false;
       }
-      return removed;
-    } catch (_) {
-      return false;
+      if (!ignoreStale && token != null && _isOpStale(token)) return false;
+
+      if (!await finalFile.exists()) {
+        return true;
+      }
+      try {
+        await _fileUnlinker(finalFile);
+        final removed = !await finalFile.exists();
+        if (removed) {
+          final parentKey = _canonicalDirectoryKey(finalFile.parent.path);
+          _installEpochByDir[parentKey] = ++_nextInstallEpoch;
+          if (_verifiedInstallDirKey == parentKey) {
+            _verifiedInstallEpoch = null;
+            _verifiedInstallDirKey = null;
+          }
+        }
+        return removed;
+      } catch (_) {
+        return false;
+      }
+    } finally {
+      _runAfterDeleteHooks();
     }
   }
 
@@ -3576,6 +3626,17 @@ class TallyModelManager extends ValueNotifier<TallyModelState> {
     final hooks = List<TallyBeforeDeleteHook>.of(_beforeDeleteHooks);
     for (final hook in hooks) {
       await hook();
+    }
+  }
+
+  void _runAfterDeleteHooks() {
+    final hooks = List<TallyAfterDeleteHook>.of(_afterDeleteHooks);
+    for (final hook in hooks) {
+      try {
+        hook();
+      } catch (_) {
+        // After-delete cleanup must never mask the deletion outcome.
+      }
     }
   }
 
