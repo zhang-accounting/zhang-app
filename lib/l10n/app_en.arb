@@ -1145,5 +1145,19 @@
   "tallyParseErrorGeneric": "Could not parse this input. Edit it and retry, or continue manually.",
   "tallyParseErrorMemory": "Not enough available memory for local parsing right now. Retry later or enter manually.",
   "tallyParseErrorUnavailable": "On-device parsing is unavailable on this device. You can continue entering manually.",
-  "tallyParseErrorRetry": "Retry"
+  "tallyParseErrorRetry": "Retry",
+  "tallyReceiptScanTooltip": "Scan receipt offline",
+  "tallyReceiptSheetTitle": "Scan receipt",
+  "tallyReceiptSheetSubtitle": "Recognized completely on this device. Photos are never uploaded.",
+  "tallyReceiptSheetCamera": "Take photo of receipt",
+  "tallyReceiptSheetCameraSubtitle": "Use the camera to scan a paper receipt",
+  "tallyReceiptSheetGallery": "Choose from photos",
+  "tallyReceiptSheetGallerySubtitle": "Pick an existing receipt photo or screenshot",
+  "tallyReceiptScanning": "Scanning receipt offline…",
+  "tallyReceiptParsing": "Parsing transaction locally…",
+  "tallyReceiptErrorCameraUnavailable": "Camera is unavailable on this device. Choose a photo from your library or enter manually.",
+  "tallyReceiptErrorPermissionDenied": "Camera permission was denied. Choose a photo from your library or enter manually.",
+  "tallyReceiptErrorNoText": "No readable text was found on this image. Try a clearer photo or enter manually.",
+  "tallyReceiptErrorFailed": "Could not scan this receipt offline. Retry or enter manually.",
+  "tallyReceiptChoosePhotoAction": "Choose photo"
 }

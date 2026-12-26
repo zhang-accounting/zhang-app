@@ -1930,4 +1930,53 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get tallyParseErrorRetry => 'Retry';
+
+  @override
+  String get tallyReceiptScanTooltip => 'Scan receipt offline';
+
+  @override
+  String get tallyReceiptSheetTitle => 'Scan receipt';
+
+  @override
+  String get tallyReceiptSheetSubtitle =>
+      'Recognized completely on this device. Photos are never uploaded.';
+
+  @override
+  String get tallyReceiptSheetCamera => 'Take photo of receipt';
+
+  @override
+  String get tallyReceiptSheetCameraSubtitle =>
+      'Use the camera to scan a paper receipt';
+
+  @override
+  String get tallyReceiptSheetGallery => 'Choose from photos';
+
+  @override
+  String get tallyReceiptSheetGallerySubtitle =>
+      'Pick an existing receipt photo or screenshot';
+
+  @override
+  String get tallyReceiptScanning => 'Scanning receipt offline…';
+
+  @override
+  String get tallyReceiptParsing => 'Parsing transaction locally…';
+
+  @override
+  String get tallyReceiptErrorCameraUnavailable =>
+      'Camera is unavailable on this device. Choose a photo from your library or enter manually.';
+
+  @override
+  String get tallyReceiptErrorPermissionDenied =>
+      'Camera permission was denied. Choose a photo from your library or enter manually.';
+
+  @override
+  String get tallyReceiptErrorNoText =>
+      'No readable text was found on this image. Try a clearer photo or enter manually.';
+
+  @override
+  String get tallyReceiptErrorFailed =>
+      'Could not scan this receipt offline. Retry or enter manually.';
+
+  @override
+  String get tallyReceiptChoosePhotoAction => 'Choose photo';
 }

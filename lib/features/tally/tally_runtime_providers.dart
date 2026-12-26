@@ -243,3 +243,11 @@ final tallyRuntimeProvider = Provider<TallyRuntime>((ref) {
 final tallyInferenceBackendProvider = Provider<TallyInferenceBackend>(
   (ref) => ref.watch(tallyRuntimeProvider).backend,
 );
+
+/// Active [TallyReceiptOcrBridge] used by `NewTransactionScreen` for 100%
+/// offline receipt scanning (Apple Vision on iOS, ML Kit on Android).
+///
+/// Easily overridable with [FakeTallyReceiptOcrBridge] in widget tests.
+final tallyReceiptOcrBridgeProvider = Provider<TallyReceiptOcrBridge>(
+  (ref) => MethodChannelTallyReceiptOcrBridge(),
+);

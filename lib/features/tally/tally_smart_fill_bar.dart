@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import '../../l10n/l10n.dart';
 import 'tally_model_registry.dart';
 import 'tally_models.dart';
+import 'tally_receipt_ocr.dart';
 
 /// Error classification surfaced beneath [TallySmartFillBar] without blocking
 /// manual entry.
@@ -15,6 +16,18 @@ enum TallySmartFillErrorKind {
 
   /// Device/runtime is unsupported or circuit-broken.
   unavailable,
+
+  /// Device lacks camera hardware or no camera app is available.
+  ocrCameraUnavailable,
+
+  /// Camera permission was denied/restricted; guide user to gallery or manual entry.
+  ocrPermissionDenied,
+
+  /// Receipt image was blank/blurry and yielded no recognizable text.
+  ocrNoText,
+
+  /// General offline OCR failure; user can retry or enter manually.
+  ocrFailed,
 }
 
 final List<RegExp> _bankSmsPatterns = <RegExp>[
@@ -62,6 +75,8 @@ class TallySmartFillBar extends StatelessWidget {
     required this.controller,
     required this.focusNode,
     required this.isInferring,
+    this.isScanningReceipt = false,
+    this.isReceiptChannel = false,
     required this.receivedStreamingTokens,
     required this.accountsReady,
     required this.smsChannelDetected,
@@ -72,11 +87,15 @@ class TallySmartFillBar extends StatelessWidget {
     required this.onRetry,
     required this.onDismissError,
     required this.onChanged,
+    this.onScanReceipt,
+    this.onPickFromGallery,
   });
 
   final TextEditingController controller;
   final FocusNode focusNode;
   final bool isInferring;
+  final bool isScanningReceipt;
+  final bool isReceiptChannel;
   final bool receivedStreamingTokens;
   final bool accountsReady;
   final bool smsChannelDetected;
@@ -87,6 +106,8 @@ class TallySmartFillBar extends StatelessWidget {
   final VoidCallback onRetry;
   final VoidCallback onDismissError;
   final ValueChanged<String> onChanged;
+  final VoidCallback? onScanReceipt;
+  final VoidCallback? onPickFromGallery;
 
   @override
   Widget build(BuildContext context) {
@@ -94,7 +115,52 @@ class TallySmartFillBar extends StatelessWidget {
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
     final hasText = controller.text.trim().isNotEmpty;
-    final canSubmit = hasText && accountsReady && !isInferring;
+    final isBusy = isInferring || isScanningReceipt;
+    final canSubmit = hasText && accountsReady && !isBusy;
+
+    Widget? buildSuffixIcon() {
+      if (isBusy) return null;
+      final scanButton = onScanReceipt == null
+          ? null
+          : IconButton(
+              key: const Key('tally.smartFill.scanReceipt'),
+              tooltip: l10n.tallyReceiptScanTooltip,
+              visualDensity: VisualDensity.compact,
+              icon: const Icon(Icons.document_scanner_outlined, size: 20),
+              onPressed: accountsReady ? onScanReceipt : null,
+            );
+      final primaryAction = hasText
+          ? Padding(
+              padding: const EdgeInsets.only(right: 4),
+              child: IconButton.filledTonal(
+                key: const Key('tally.smartFill.submit'),
+                tooltip: l10n.tallySmartFillParseTooltip,
+                visualDensity: VisualDensity.compact,
+                icon: const Icon(Icons.auto_awesome, size: 18),
+                onPressed: accountsReady ? onSubmit : null,
+              ),
+            )
+          : IconButton(
+              key: const Key('tally.smartFill.paste'),
+              tooltip: l10n.tallySmartFillPasteTooltip,
+              visualDensity: VisualDensity.compact,
+              icon: const Icon(Icons.content_paste_rounded, size: 20),
+              onPressed: onPaste,
+            );
+      if (scanButton == null) return primaryAction;
+      return Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [scanButton, primaryAction],
+      );
+    }
+
+    final statusLabel = isScanningReceipt
+        ? l10n.tallyReceiptScanning
+        : receivedStreamingTokens
+        ? l10n.tallySmartFillExtracting
+        : isReceiptChannel
+        ? l10n.tallyReceiptParsing
+        : l10n.tallySmartFillParsing;
 
     return Padding(
       key: const Key('tally.smartFill.bar'),
@@ -107,7 +173,7 @@ class TallySmartFillBar extends StatelessWidget {
             key: const Key('tally.smartFill.input'),
             controller: controller,
             focusNode: focusNode,
-            enabled: !isInferring,
+            enabled: !isBusy,
             maxLines: 1,
             textInputAction: TextInputAction.send,
             onChanged: onChanged,
@@ -133,28 +199,10 @@ class TallySmartFillBar extends StatelessWidget {
                 horizontal: 12,
                 vertical: 12,
               ),
-              suffixIcon: isInferring
-                  ? null
-                  : hasText
-                  ? Padding(
-                      padding: const EdgeInsets.only(right: 4),
-                      child: IconButton.filledTonal(
-                        key: const Key('tally.smartFill.submit'),
-                        tooltip: l10n.tallySmartFillParseTooltip,
-                        visualDensity: VisualDensity.compact,
-                        icon: const Icon(Icons.auto_awesome, size: 18),
-                        onPressed: accountsReady ? onSubmit : null,
-                      ),
-                    )
-                  : IconButton(
-                      key: const Key('tally.smartFill.paste'),
-                      tooltip: l10n.tallySmartFillPasteTooltip,
-                      icon: const Icon(Icons.content_paste_rounded, size: 20),
-                      onPressed: onPaste,
-                    ),
+              suffixIcon: buildSuffixIcon(),
             ),
           ),
-          if (!accountsReady && !isInferring)
+          if (!accountsReady && !isBusy)
             Padding(
               key: const Key('tally.smartFill.waitingAccounts'),
               padding: const EdgeInsets.only(top: 6, left: 4),
@@ -177,7 +225,7 @@ class TallySmartFillBar extends StatelessWidget {
                 ],
               ),
             ),
-          if (smsChannelDetected && hasText && !isInferring)
+          if (smsChannelDetected && hasText && !isBusy)
             Padding(
               key: const Key('tally.smartFill.smsBadge'),
               padding: const EdgeInsets.only(top: 6, left: 4),
@@ -212,7 +260,7 @@ class TallySmartFillBar extends StatelessWidget {
                 ),
               ),
             ),
-          if (isInferring)
+          if (isBusy)
             Padding(
               key: const Key('tally.smartFill.inferringRow'),
               padding: const EdgeInsets.only(top: 6),
@@ -231,9 +279,7 @@ class TallySmartFillBar extends StatelessWidget {
                     children: [
                       Expanded(
                         child: Text(
-                          receivedStreamingTokens
-                              ? l10n.tallySmartFillExtracting
-                              : l10n.tallySmartFillParsing,
+                          statusLabel,
                           key: const Key('tally.smartFill.statusText'),
                           style: theme.textTheme.bodySmall?.copyWith(
                             color: scheme.onSurfaceVariant,
@@ -258,12 +304,13 @@ class TallySmartFillBar extends StatelessWidget {
                 ],
               ),
             ),
-          if (errorKind != null && !isInferring)
+          if (errorKind != null && !isBusy)
             Padding(
               padding: const EdgeInsets.only(top: 8),
               child: _TallyErrorBanner(
                 kind: errorKind!,
                 onRetry: onRetry,
+                onPickFromGallery: onPickFromGallery,
                 onDismiss: onDismissError,
               ),
             ),
@@ -278,10 +325,12 @@ class _TallyErrorBanner extends StatelessWidget {
     required this.kind,
     required this.onRetry,
     required this.onDismiss,
+    this.onPickFromGallery,
   });
 
   final TallySmartFillErrorKind kind;
   final VoidCallback onRetry;
+  final VoidCallback? onPickFromGallery;
   final VoidCallback onDismiss;
 
   @override
@@ -299,12 +348,26 @@ class _TallyErrorBanner extends StatelessWidget {
       TallySmartFillErrorKind.generic => Icons.error_outline,
       TallySmartFillErrorKind.insufficientMemory => Icons.memory_outlined,
       TallySmartFillErrorKind.unavailable => Icons.info_outline,
+      TallySmartFillErrorKind.ocrCameraUnavailable ||
+      TallySmartFillErrorKind.ocrPermissionDenied =>
+        Icons.no_photography_outlined,
+      TallySmartFillErrorKind.ocrNoText => Icons.document_scanner_outlined,
+      TallySmartFillErrorKind.ocrFailed => Icons.info_outline,
     };
     final message = switch (kind) {
       TallySmartFillErrorKind.generic => l10n.tallyParseErrorGeneric,
       TallySmartFillErrorKind.insufficientMemory => l10n.tallyParseErrorMemory,
       TallySmartFillErrorKind.unavailable => l10n.tallyParseErrorUnavailable,
+      TallySmartFillErrorKind.ocrCameraUnavailable =>
+        l10n.tallyReceiptErrorCameraUnavailable,
+      TallySmartFillErrorKind.ocrPermissionDenied =>
+        l10n.tallyReceiptErrorPermissionDenied,
+      TallySmartFillErrorKind.ocrNoText => l10n.tallyReceiptErrorNoText,
+      TallySmartFillErrorKind.ocrFailed => l10n.tallyReceiptErrorFailed,
     };
+    final guideToGallery =
+        kind == TallySmartFillErrorKind.ocrCameraUnavailable ||
+        kind == TallySmartFillErrorKind.ocrPermissionDenied;
 
     return Material(
       key: const Key('tally.error.banner'),
@@ -322,7 +385,18 @@ class _TallyErrorBanner extends StatelessWidget {
                 style: theme.textTheme.bodySmall?.copyWith(color: fg),
               ),
             ),
-            if (kind != TallySmartFillErrorKind.unavailable)
+            if (guideToGallery && onPickFromGallery != null)
+              TextButton(
+                key: const Key('tally.error.choosePhoto'),
+                style: TextButton.styleFrom(
+                  foregroundColor: fg,
+                  visualDensity: VisualDensity.compact,
+                ),
+                onPressed: onPickFromGallery,
+                child: Text(l10n.tallyReceiptChoosePhotoAction),
+              )
+            else if (kind != TallySmartFillErrorKind.unavailable &&
+                !guideToGallery)
               TextButton(
                 key: const Key('tally.error.retry'),
                 style: TextButton.styleFrom(
@@ -693,4 +767,156 @@ Future<TallyOnboardingSheetAction?> showTallyOnboardingSheet(
       );
     },
   );
+}
+
+/// Material 3 modal bottom sheet offering camera capture or photo library
+/// selection for 100% offline on-device receipt OCR.
+Future<TallyReceiptScanSource?> showTallyReceiptScanSheet(
+  BuildContext context,
+) {
+  return showModalBottomSheet<TallyReceiptScanSource>(
+    context: context,
+    showDragHandle: true,
+    useSafeArea: true,
+    isScrollControlled: true,
+    builder: (context) {
+      final l10n = context.l10n;
+      final theme = Theme.of(context);
+      final scheme = theme.colorScheme;
+      return Padding(
+        key: const Key('tally.receiptSheet'),
+        padding: const EdgeInsets.fromLTRB(20, 0, 20, 24),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Row(
+              children: [
+                Container(
+                  width: 40,
+                  height: 40,
+                  decoration: BoxDecoration(
+                    color: scheme.primaryContainer,
+                    borderRadius: BorderRadius.circular(12),
+                  ),
+                  alignment: Alignment.center,
+                  child: Icon(
+                    Icons.document_scanner_outlined,
+                    size: 20,
+                    color: scheme.onPrimaryContainer,
+                  ),
+                ),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        l10n.tallyReceiptSheetTitle,
+                        style: theme.textTheme.titleMedium,
+                      ),
+                      const SizedBox(height: 2),
+                      Text(
+                        l10n.tallyReceiptSheetSubtitle,
+                        style: theme.textTheme.bodySmall?.copyWith(
+                          color: scheme.onSurfaceVariant,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 16),
+            _ReceiptScanOptionCard(
+              key: const Key('tally.receiptSheet.camera'),
+              icon: Icons.photo_camera_outlined,
+              title: l10n.tallyReceiptSheetCamera,
+              subtitle: l10n.tallyReceiptSheetCameraSubtitle,
+              onTap: () =>
+                  Navigator.of(context).pop(TallyReceiptScanSource.camera),
+            ),
+            const SizedBox(height: 10),
+            _ReceiptScanOptionCard(
+              key: const Key('tally.receiptSheet.gallery'),
+              icon: Icons.photo_library_outlined,
+              title: l10n.tallyReceiptSheetGallery,
+              subtitle: l10n.tallyReceiptSheetGallerySubtitle,
+              onTap: () =>
+                  Navigator.of(context).pop(TallyReceiptScanSource.gallery),
+            ),
+          ],
+        ),
+      );
+    },
+  );
+}
+
+class _ReceiptScanOptionCard extends StatelessWidget {
+  const _ReceiptScanOptionCard({
+    super.key,
+    required this.icon,
+    required this.title,
+    required this.subtitle,
+    required this.onTap,
+  });
+
+  final IconData icon;
+  final String title;
+  final String subtitle;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    return Material(
+      color: scheme.surfaceContainerHigh,
+      borderRadius: BorderRadius.circular(14),
+      clipBehavior: Clip.antiAlias,
+      child: InkWell(
+        onTap: onTap,
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+          child: Row(
+            children: [
+              Container(
+                width: 40,
+                height: 40,
+                decoration: BoxDecoration(
+                  color: scheme.secondaryContainer,
+                  borderRadius: BorderRadius.circular(10),
+                ),
+                alignment: Alignment.center,
+                child: Icon(icon, size: 20, color: scheme.onSecondaryContainer),
+              ),
+              const SizedBox(width: 14),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      title,
+                      style: theme.textTheme.titleSmall,
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      subtitle,
+                      style: theme.textTheme.bodySmall?.copyWith(
+                        color: scheme.onSurfaceVariant,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              Icon(
+                Icons.chevron_right_rounded,
+                color: scheme.onSurfaceVariant,
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
 }

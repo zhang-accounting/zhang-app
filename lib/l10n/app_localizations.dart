@@ -3355,6 +3355,90 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'Retry'**
   String get tallyParseErrorRetry;
+
+  /// No description provided for @tallyReceiptScanTooltip.
+  ///
+  /// In en, this message translates to:
+  /// **'Scan receipt offline'**
+  String get tallyReceiptScanTooltip;
+
+  /// No description provided for @tallyReceiptSheetTitle.
+  ///
+  /// In en, this message translates to:
+  /// **'Scan receipt'**
+  String get tallyReceiptSheetTitle;
+
+  /// No description provided for @tallyReceiptSheetSubtitle.
+  ///
+  /// In en, this message translates to:
+  /// **'Recognized completely on this device. Photos are never uploaded.'**
+  String get tallyReceiptSheetSubtitle;
+
+  /// No description provided for @tallyReceiptSheetCamera.
+  ///
+  /// In en, this message translates to:
+  /// **'Take photo of receipt'**
+  String get tallyReceiptSheetCamera;
+
+  /// No description provided for @tallyReceiptSheetCameraSubtitle.
+  ///
+  /// In en, this message translates to:
+  /// **'Use the camera to scan a paper receipt'**
+  String get tallyReceiptSheetCameraSubtitle;
+
+  /// No description provided for @tallyReceiptSheetGallery.
+  ///
+  /// In en, this message translates to:
+  /// **'Choose from photos'**
+  String get tallyReceiptSheetGallery;
+
+  /// No description provided for @tallyReceiptSheetGallerySubtitle.
+  ///
+  /// In en, this message translates to:
+  /// **'Pick an existing receipt photo or screenshot'**
+  String get tallyReceiptSheetGallerySubtitle;
+
+  /// No description provided for @tallyReceiptScanning.
+  ///
+  /// In en, this message translates to:
+  /// **'Scanning receipt offline…'**
+  String get tallyReceiptScanning;
+
+  /// No description provided for @tallyReceiptParsing.
+  ///
+  /// In en, this message translates to:
+  /// **'Parsing transaction locally…'**
+  String get tallyReceiptParsing;
+
+  /// No description provided for @tallyReceiptErrorCameraUnavailable.
+  ///
+  /// In en, this message translates to:
+  /// **'Camera is unavailable on this device. Choose a photo from your library or enter manually.'**
+  String get tallyReceiptErrorCameraUnavailable;
+
+  /// No description provided for @tallyReceiptErrorPermissionDenied.
+  ///
+  /// In en, this message translates to:
+  /// **'Camera permission was denied. Choose a photo from your library or enter manually.'**
+  String get tallyReceiptErrorPermissionDenied;
+
+  /// No description provided for @tallyReceiptErrorNoText.
+  ///
+  /// In en, this message translates to:
+  /// **'No readable text was found on this image. Try a clearer photo or enter manually.'**
+  String get tallyReceiptErrorNoText;
+
+  /// No description provided for @tallyReceiptErrorFailed.
+  ///
+  /// In en, this message translates to:
+  /// **'Could not scan this receipt offline. Retry or enter manually.'**
+  String get tallyReceiptErrorFailed;
+
+  /// No description provided for @tallyReceiptChoosePhotoAction.
+  ///
+  /// In en, this message translates to:
+  /// **'Choose photo'**
+  String get tallyReceiptChoosePhotoAction;
 }
 
 class _AppLocalizationsDelegate

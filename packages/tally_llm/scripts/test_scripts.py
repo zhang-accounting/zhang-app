@@ -268,7 +268,7 @@ def test_android_copy_helper_java() -> None:
         return
 
     pkg_root = SCRIPTS_DIR.parent
-    helper_src = (
+    java_main_dir = (
         pkg_root
         / "android"
         / "src"
@@ -277,24 +277,38 @@ def test_android_copy_helper_java() -> None:
         / "com"
         / "zhangaccounting"
         / "tally_llm"
-        / "TallyFileCopyHelper.java"
     )
-    test_src = pkg_root / "android" / "test_java" / "TallyFileCopyHelperTest.java"
-    assert helper_src.is_file(), f"Missing {helper_src}"
-    assert test_src.is_file(), f"Missing {test_src}"
+    copy_helper_src = java_main_dir / "TallyFileCopyHelper.java"
+    ocr_helper_src = java_main_dir / "TallyOcrHelper.java"
+    copy_test_src = pkg_root / "android" / "test_java" / "TallyFileCopyHelperTest.java"
+    ocr_test_src = pkg_root / "android" / "test_java" / "TallyOcrHelperTest.java"
+    for path in (copy_helper_src, ocr_helper_src, copy_test_src, ocr_test_src):
+        assert path.is_file(), f"Missing {path}"
 
     with tempfile.TemporaryDirectory() as td:
         subprocess.run(
-            [javac, "-d", td, str(helper_src), str(test_src)],
+            [
+                javac,
+                "-d",
+                td,
+                str(copy_helper_src),
+                str(ocr_helper_src),
+                str(copy_test_src),
+                str(ocr_test_src),
+            ],
             check=True,
         )
-        proc = subprocess.run(
-            [java, "-cp", td, "com.zhangaccounting.tally_llm.TallyFileCopyHelperTest"],
-            check=True,
-            capture_output=True,
-            text=True,
-        )
-        print(proc.stdout.strip())
+        for main_cls in (
+            "com.zhangaccounting.tally_llm.TallyFileCopyHelperTest",
+            "com.zhangaccounting.tally_llm.TallyOcrHelperTest",
+        ):
+            proc = subprocess.run(
+                [java, "-cp", td, main_cls],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            print(proc.stdout.strip())
 
 
 if __name__ == "__main__":

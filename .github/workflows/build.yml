@@ -188,34 +188,39 @@ jobs:
           APK_SO="$WORK/apk/lib/arm64-v8a/libtally_llm.so"
           AAB_SO="$WORK/aab/base/lib/arm64-v8a/libtally_llm.so"
 
-          for SO in "$APK_SO" "$AAB_SO"; do
-            echo "Checking ELF LOAD alignment for $SO"
-            readelf -lW "$SO" | tee "$WORK/phdr.txt"
-            python3 - "$WORK/phdr.txt" <<'PY'
-          import sys
+          # Verify 16 KB ELF LOAD alignment for EVERY 64-bit arm64-v8a .so in
+          # both APK and AAB (including libtally_llm.so and ML Kit native libs).
+          for DIR in "$WORK/apk/lib/arm64-v8a" "$WORK/aab/base/lib/arm64-v8a"; do
+            for SO in "$DIR"/*.so; do
+              echo "Checking ELF LOAD alignment for $SO"
+              readelf -lW "$SO" > "$WORK/phdr.txt"
+              python3 - "$SO" "$WORK/phdr.txt" <<'PY'
+          import os, sys
 
-          lines = open(sys.argv[1]).read().splitlines()
+          so_name = os.path.basename(sys.argv[1])
+          lines = open(sys.argv[2]).read().splitlines()
           loads = [l for l in lines if l.strip().startswith("LOAD")]
           if not loads:
-              print("::error::No ELF LOAD segments found")
+              print(f"::error::No ELF LOAD segments found in {so_name}")
               sys.exit(1)
           for line in loads:
               align = int(line.split()[-1], 16)
-              print(f"  LOAD align = {hex(align)}")
+              print(f"  {so_name}: LOAD align = {hex(align)}")
               if align < 0x4000:
-                  print(f"::error::ELF LOAD alignment {hex(align)} < 0x4000 (16 KB)")
+                  print(f"::error::{so_name} ELF LOAD alignment {hex(align)} < 0x4000 (16 KB)")
                   sys.exit(1)
           PY
+            done
           done
 
           # Verify 16 KB APK ZIP file-offset alignment for uncompressed native libs.
           BT="$ANDROID_HOME/build-tools/$(ls "$ANDROID_HOME/build-tools" | sort -V | tail -1)"
           echo "Running zipalign -c -P 16 -v 4 from $BT"
-          "$BT/zipalign" -c -P 16 -v 4 zhang-app-android.apk | grep -E "libtally_llm\.so|Verification"
+          "$BT/zipalign" -c -P 16 -v 4 zhang-app-android.apk | grep -E "libtally_llm\.so|mlkit|Verification"
 
           echo "=== Android package sizes ==="
           ls -lh zhang-app-android.apk zhang-app-android.aab "$APK_SO"
-          unzip -v zhang-app-android.apk | grep libtally_llm.so || true
+          unzip -v zhang-app-android.apk | grep -E "libtally_llm\.so|mlkit" || true
       - name: verify signer
         env:
           KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}

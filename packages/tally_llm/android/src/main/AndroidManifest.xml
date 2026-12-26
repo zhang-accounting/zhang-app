@@ -1,0 +1,21 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- Allows resolveActivity() for MediaStore.ACTION_IMAGE_CAPTURE on Android 11+ (API 30+). -->
+    <queries>
+        <intent>
+            <action android:name="android.media.action.IMAGE_CAPTURE" />
+        </intent>
+    </queries>
+
+    <application>
+        <!-- Isolated FileProvider subclass storing temporary receipt photos solely in app cache. -->
+        <provider
+            android:name="com.zhangaccounting.tally_llm.TallyOcrFileProvider"
+            android:authorities="${applicationId}.tally_llm.ocr.fileprovider"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/tally_ocr_file_paths" />
+        </provider>
+    </application>
+</manifest>

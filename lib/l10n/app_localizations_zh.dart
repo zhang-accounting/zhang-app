@@ -1838,4 +1838,46 @@ class AppLocalizationsZh extends AppLocalizations {
 
   @override
   String get tallyParseErrorRetry => '重试';
+
+  @override
+  String get tallyReceiptScanTooltip => '离线扫描小票';
+
+  @override
+  String get tallyReceiptSheetTitle => '扫描小票';
+
+  @override
+  String get tallyReceiptSheetSubtitle => '100% 在本机离线识别，照片不会上传到任何服务器。';
+
+  @override
+  String get tallyReceiptSheetCamera => '拍摄小票';
+
+  @override
+  String get tallyReceiptSheetCameraSubtitle => '使用相机拍摄纸质小票';
+
+  @override
+  String get tallyReceiptSheetGallery => '从相册选择';
+
+  @override
+  String get tallyReceiptSheetGallerySubtitle => '选取已有小票照片或账单截图';
+
+  @override
+  String get tallyReceiptScanning => '正在离线识别小票…';
+
+  @override
+  String get tallyReceiptParsing => '正在本地解析交易…';
+
+  @override
+  String get tallyReceiptErrorCameraUnavailable => '当前设备无法使用相机，可改从相册选择小票或手动记账。';
+
+  @override
+  String get tallyReceiptErrorPermissionDenied => '未获得相机权限，可改从相册选择小票或手动记账。';
+
+  @override
+  String get tallyReceiptErrorNoText => '未能从图片中识别到有效文字，请换一张清晰小票重试或手动记账。';
+
+  @override
+  String get tallyReceiptErrorFailed => '离线识别小票失败，请重试或手动记账。';
+
+  @override
+  String get tallyReceiptChoosePhotoAction => '从相册选择';
 }

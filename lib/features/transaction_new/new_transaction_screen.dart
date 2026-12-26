@@ -36,6 +36,7 @@ import '../tally/tally_models.dart';
 import '../tally/tally_native_backend.dart';
 import '../tally/tally_pipeline.dart';
 import '../tally/tally_prompt.dart';
+import '../tally/tally_receipt_ocr.dart';
 import '../tally/tally_retrieval.dart';
 import '../tally/tally_runtime_providers.dart';
 import '../tally/tally_settings_section.dart';
@@ -181,22 +182,27 @@ class _NewTransactionScreenState extends ConsumerState<NewTransactionScreen> {
   (List<Account>, AccountType)? _treeKey;
   CategoryTree? _treeCache;
 
-  // On-device Tally smart fill state.
+  // On-device Tally smart fill & offline receipt OCR state.
   final _smartFillController = TextEditingController();
   final _smartFillFocus = FocusNode();
   TallyChannel _smartFillChannel = TallyChannel.freeform;
+  bool _scanningReceipt = false;
   bool _inferring = false;
   bool _receivedTokens = false;
   bool _warmingUp = false;
   int _parseRunId = 0;
   String? _lastWarmedPrefixHash;
+  String? _lastReceiptOcrText;
   TallyInferenceBackend? _activeBackend;
+  TallyReceiptOcrBridge? _activeOcrBridge;
   TallySmartFillErrorKind? _smartFillError;
   _TallyUndoSnapshot? _undoSnapshot;
   Set<TallyFilledField> _highlightedFields = <TallyFilledField>{};
   int _prefillChangedCount = 0;
   TallySentinelNotice? _sentinelNotice;
   bool _hasNumericAnchorWarning = false;
+
+  bool get _smartFillBusy => _scanningReceipt || _inferring;
 
   @override
   void initState() {
@@ -227,10 +233,18 @@ class _NewTransactionScreenState extends ConsumerState<NewTransactionScreen> {
 
   void _invalidateInFlightSmartFill({bool resetUiState = true}) {
     _parseRunId++;
+    final hadOcr = _scanningReceipt;
     final hadActive = _warmingUp || _inferring;
     if (resetUiState) {
+      _scanningReceipt = false;
       _inferring = false;
       _receivedTokens = false;
+    }
+    if (hadOcr) {
+      final ocrBridge = _activeOcrBridge;
+      if (ocrBridge != null) {
+        unawaited(ocrBridge.cancelActiveScan().catchError((Object _) {}));
+      }
     }
     if (hadActive) {
       final backend = _activeBackend;
@@ -241,11 +255,11 @@ class _NewTransactionScreenState extends ConsumerState<NewTransactionScreen> {
   }
 
   /// Advances [_draftRevision] on manual user edits / undo / suggestions and
-  /// cancels any in-flight smart-fill parse so a late completion can never
-  /// silently overwrite manual input.
+  /// cancels any in-flight smart-fill OCR or parse so a late completion can
+  /// never silently overwrite manual input.
   void _markDraftMutated() {
     _draftRevision++;
-    if (_inferring) {
+    if (_smartFillBusy) {
       _invalidateInFlightSmartFill(resetUiState: true);
     }
   }
@@ -263,6 +277,7 @@ class _NewTransactionScreenState extends ConsumerState<NewTransactionScreen> {
     _narration.clear();
     _smartFillController.clear();
     _smartFillChannel = TallyChannel.freeform;
+    _lastReceiptOcrText = null;
     _smartFillError = null;
     _hint = null;
     _error = null;
@@ -422,7 +437,7 @@ class _NewTransactionScreenState extends ConsumerState<NewTransactionScreen> {
     if (_editing ||
         !_isBoundSession ||
         !modelState.isActiveForInference ||
-        _inferring) {
+        _smartFillBusy) {
       return;
     }
     if (r.openAccounts.isEmpty || r.openAccounts.length > tallyMaxInlineAccounts) {
@@ -467,6 +482,28 @@ class _NewTransactionScreenState extends ConsumerState<NewTransactionScreen> {
     }
   }
 
+  void _triggerParallelWarmUpForReceipt(_Resolved r) {
+    if (_editing || !_isBoundSession || _inferring) {
+      return;
+    }
+    if (r.openAccounts.isEmpty ||
+        r.openAccounts.length > tallyMaxInlineAccounts) {
+      return;
+    }
+    final contexts = [
+      for (final acc in r.openAccounts.values)
+        TallyAccountContext.fromAccount(acc),
+    ];
+    final systemPrompt = buildTallySystemPromptFromContexts(
+      contexts,
+      defaultCurrency: r.commodity,
+    );
+    final systemPrefix = formatTallyChatMlSystemPrefix(systemPrompt);
+    final prefixHash = tallySha256Hex(systemPrefix);
+    _lastWarmedPrefixHash = prefixHash;
+    unawaited(_runSilentWarmUp(systemPrefix, prefixHash));
+  }
+
   Future<void> _onPasteSmartFill() async {
     final data = await Clipboard.getData(Clipboard.kTextPlain);
     if (!mounted) return;
@@ -484,6 +521,7 @@ class _NewTransactionScreenState extends ConsumerState<NewTransactionScreen> {
       selection: TextSelection.collapsed(offset: text.length),
     );
     setState(() {
+      _lastReceiptOcrText = null;
       _smartFillChannel = detectTallyChannel(text);
       _smartFillError = null;
     });
@@ -491,23 +529,32 @@ class _NewTransactionScreenState extends ConsumerState<NewTransactionScreen> {
 
   void _onSmartFillChanged(String text) {
     setState(() {
+      _lastReceiptOcrText = null;
       _smartFillChannel = detectTallyChannel(text);
       _smartFillError = null;
     });
   }
 
-  Future<void> _onParseSmartFill() async {
-    if (!_isBoundSession) return;
+  Future<void> _onOpenReceiptScanSheet() async {
+    if (!_isBoundSession || _smartFillBusy || _submitting || _openingAdvanced) {
+      return;
+    }
+    final r = _resolved;
+    if (r == null || r.openAccounts.isEmpty) return;
+
+    FocusScope.of(context).unfocus();
+    final source = await showTallyReceiptScanSheet(context);
+    if (!mounted || source == null || !_isBoundSession) return;
+    await _startReceiptScan(source);
+  }
+
+  Future<void> _startReceiptScan(TallyReceiptScanSource source) async {
+    if (!_isBoundSession || _smartFillBusy || _submitting || _openingAdvanced) {
+      return;
+    }
     final r = _resolved;
     final accounts = _fresh(ref.read(pickerAccountsProvider));
-    final rawText = _smartFillController.text.trim();
-    if (rawText.isEmpty ||
-        _inferring ||
-        _submitting ||
-        _openingAdvanced ||
-        r == null ||
-        accounts == null ||
-        r.openAccounts.isEmpty) {
+    if (r == null || accounts == null || r.openAccounts.isEmpty) {
       return;
     }
 
@@ -517,6 +564,156 @@ class _NewTransactionScreenState extends ConsumerState<NewTransactionScreen> {
     final expectedIntentKey = expectedIntent.key;
     final expectedProfile = _boundProfile;
     final expectedDraftRevision = _draftRevision;
+    final ocrBridge = ref.read(tallyReceiptOcrBridgeProvider);
+    _activeOcrBridge = ocrBridge;
+
+    bool isScanStillCurrent() {
+      if (!mounted ||
+          _parseRunId != runId ||
+          _submitting ||
+          _openingAdvanced ||
+          _draftRevision != expectedDraftRevision) {
+        return false;
+      }
+      if (!_isBoundSession ||
+          ref.read(activeProfileProvider) != expectedProfile) {
+        return false;
+      }
+      if (!identical(_intent, expectedIntent) ||
+          _intent.key != expectedIntentKey) {
+        return false;
+      }
+      return ModalRoute.of(context)?.isCurrent ?? true;
+    }
+
+    setState(() {
+      _scanningReceipt = true;
+      _inferring = false;
+      _receivedTokens = false;
+      _smartFillError = null;
+      _smartFillChannel = TallyChannel.receiptOcr;
+    });
+
+    // Overlap ledger KV-prefix warm-up on Metal/CPU with photo capture & OCR.
+    _triggerParallelWarmUpForReceipt(r);
+
+    final TallyOcrResult ocrResult;
+    try {
+      ocrResult = switch (source) {
+        TallyReceiptScanSource.camera => await ocrBridge.scanFromCamera(),
+        TallyReceiptScanSource.gallery => await ocrBridge.scanFromGallery(),
+      };
+    } on TallyOcrException catch (e) {
+      if (!isScanStillCurrent()) return;
+      final kind = switch (e.code) {
+        TallyOcrErrorCode.cameraUnavailable =>
+          TallySmartFillErrorKind.ocrCameraUnavailable,
+        TallyOcrErrorCode.permissionDenied =>
+          TallySmartFillErrorKind.ocrPermissionDenied,
+        _ => TallySmartFillErrorKind.ocrFailed,
+      };
+      setState(() {
+        _scanningReceipt = false;
+        _smartFillError = kind;
+      });
+      return;
+    } catch (_) {
+      if (!isScanStillCurrent()) return;
+      setState(() {
+        _scanningReceipt = false;
+        _smartFillError = TallySmartFillErrorKind.ocrFailed;
+      });
+      return;
+    }
+
+    if (!isScanStillCurrent()) return;
+
+    if (ocrResult.isCancelled) {
+      setState(() {
+        _scanningReceipt = false;
+      });
+      return;
+    }
+
+    if (ocrResult.isNoText) {
+      setState(() {
+        _scanningReceipt = false;
+        _smartFillError = TallySmartFillErrorKind.ocrNoText;
+      });
+      return;
+    }
+
+    final normalized = normalizeReceiptOcrText(ocrResult.text);
+    if (normalized.isEmpty) {
+      setState(() {
+        _scanningReceipt = false;
+        _smartFillError = TallySmartFillErrorKind.ocrNoText;
+      });
+      return;
+    }
+
+    _lastReceiptOcrText = normalized;
+    await _runSmartFillInference(
+      rawText: normalized,
+      channel: TallyChannel.receiptOcr,
+      existingRunId: runId,
+      existingIntent: expectedIntent,
+      existingDraftRevision: expectedDraftRevision,
+    );
+  }
+
+  Future<void> _onRetrySmartFill() async {
+    final err = _smartFillError;
+    if (err == TallySmartFillErrorKind.ocrNoText ||
+        err == TallySmartFillErrorKind.ocrFailed) {
+      await _onOpenReceiptScanSheet();
+      return;
+    }
+    if (_smartFillChannel == TallyChannel.receiptOcr &&
+        _lastReceiptOcrText != null &&
+        _smartFillController.text.trim().isEmpty) {
+      await _runSmartFillInference(
+        rawText: _lastReceiptOcrText!,
+        channel: TallyChannel.receiptOcr,
+      );
+      return;
+    }
+    await _onParseSmartFill();
+  }
+
+  Future<void> _onParseSmartFill() async {
+    final rawText = _smartFillController.text.trim();
+    if (rawText.isEmpty) return;
+    await _runSmartFillInference(rawText: rawText, channel: _smartFillChannel);
+  }
+
+  Future<void> _runSmartFillInference({
+    required String rawText,
+    required TallyChannel channel,
+    int? existingRunId,
+    CreateIntent? existingIntent,
+    int? existingDraftRevision,
+  }) async {
+    if (!_isBoundSession) return;
+    final r = _resolved;
+    final accounts = _fresh(ref.read(pickerAccountsProvider));
+    if (rawText.isEmpty ||
+        _inferring ||
+        (existingRunId == null && _scanningReceipt) ||
+        _submitting ||
+        _openingAdvanced ||
+        r == null ||
+        accounts == null ||
+        r.openAccounts.isEmpty) {
+      return;
+    }
+
+    FocusScope.of(context).unfocus();
+    final runId = existingRunId ?? ++_parseRunId;
+    final expectedIntent = existingIntent ?? _intent;
+    final expectedIntentKey = expectedIntent.key;
+    final expectedProfile = _boundProfile;
+    final expectedDraftRevision = existingDraftRevision ?? _draftRevision;
     final backend = ref.read(tallyInferenceBackendProvider);
     _activeBackend = backend;
     final history =
@@ -529,9 +726,11 @@ class _NewTransactionScreenState extends ConsumerState<NewTransactionScreen> {
     );
 
     setState(() {
+      _scanningReceipt = false;
       _inferring = true;
       _receivedTokens = false;
       _smartFillError = null;
+      _smartFillChannel = channel;
     });
 
     bool isParseStillCurrent() {
@@ -560,7 +759,7 @@ class _NewTransactionScreenState extends ConsumerState<NewTransactionScreen> {
         accounts: accounts,
         today: _now(),
         intent: expectedIntent,
-        channel: _smartFillChannel,
+        channel: channel,
         defaultCurrency: r.commodity,
         defaultFundingAccount: r.draft.funding,
         fallbackFundingAccounts: fallbackFunding,
@@ -883,10 +1082,10 @@ class _NewTransactionScreenState extends ConsumerState<NewTransactionScreen> {
     if (boundRevision != null && boundRevision != _draftRevision) return;
     final r = boundResolved ?? _resolved;
     if (r == null) return;
-    // Synchronously invalidate and cancel any in-flight smart-fill parse so a
-    // late completion can never reuse a consumed idempotency key or overwrite
+    // Synchronously invalidate and cancel any in-flight smart-fill OCR/parse so
+    // a late completion can never reuse a consumed idempotency key or overwrite
     // the next entry after "Save & add another".
-    if (_inferring) {
+    if (_smartFillBusy) {
       setState(() => _invalidateInFlightSmartFill(resetUiState: true));
     } else {
       _invalidateInFlightSmartFill(resetUiState: false);
@@ -1012,6 +1211,7 @@ class _NewTransactionScreenState extends ConsumerState<NewTransactionScreen> {
         _touched = false;
         _smartFillController.clear();
         _smartFillChannel = TallyChannel.freeform;
+        _lastReceiptOcrText = null;
         _smartFillError = null;
         _undoSnapshot = null;
         _highlightedFields.clear();
@@ -1077,9 +1277,9 @@ class _NewTransactionScreenState extends ConsumerState<NewTransactionScreen> {
     if (expectedRevision != _draftRevision) return;
     if (!_isBoundSession || _submitting || _asking || _openingAdvanced) return;
     _openingAdvanced = true;
-    // Synchronously cancel any in-flight smart-fill parse so a late multi-leg
-    // result cannot stack a second AdvancedEntryScreen on top of this one.
-    if (_inferring) {
+    // Synchronously cancel any in-flight smart-fill OCR/parse so a late
+    // multi-leg result cannot stack a second AdvancedEntryScreen on top of this one.
+    if (_smartFillBusy) {
       setState(() => _invalidateInFlightSmartFill(resetUiState: true));
     } else {
       _invalidateInFlightSmartFill(resetUiState: false);
@@ -1325,10 +1525,12 @@ class _NewTransactionScreenState extends ConsumerState<NewTransactionScreen> {
     }
     ref.watch(ledgerClockProvider); // "today" follows the ledger's clock
     final tallyModel = ref.watch(tallyModelManagerProvider);
+    final ocrBridge = ref.watch(tallyReceiptOcrBridgeProvider);
     final r = _resolved = _resolve();
     final boundRevision = _draftRevision;
     _scheduleSilentWarmUp(r, tallyModel);
     final showSmartFillBar = !_editing && tallyModel.isActiveForInference;
+    final showReceiptScan = showSmartFillBar && ocrBridge.isSupported;
     final showOnboardingAction =
         !_editing &&
         tallyModel.stage == TallyModelStage.notDownloaded &&
@@ -1441,6 +1643,9 @@ class _NewTransactionScreenState extends ConsumerState<NewTransactionScreen> {
                       controller: _smartFillController,
                       focusNode: _smartFillFocus,
                       isInferring: _inferring,
+                      isScanningReceipt: _scanningReceipt,
+                      isReceiptChannel:
+                          _smartFillChannel == TallyChannel.receiptOcr,
                       receivedStreamingTokens: _receivedTokens,
                       accountsReady: r.openAccounts.isNotEmpty,
                       smsChannelDetected: _smartFillChannel == TallyChannel.emailSms,
@@ -1448,9 +1653,17 @@ class _NewTransactionScreenState extends ConsumerState<NewTransactionScreen> {
                       onPaste: _onPasteSmartFill,
                       onSubmit: _onParseSmartFill,
                       onCancel: _onCancelSmartFill,
-                      onRetry: _onParseSmartFill,
+                      onRetry: _onRetrySmartFill,
                       onDismissError: () => setState(() => _smartFillError = null),
                       onChanged: _onSmartFillChanged,
+                      onScanReceipt: showReceiptScan
+                          ? _onOpenReceiptScanSheet
+                          : null,
+                      onPickFromGallery: showReceiptScan
+                          ? () => _startReceiptScan(
+                              TallyReceiptScanSource.gallery,
+                            )
+                          : null,
                     ),
                   if (_undoSnapshot != null && _prefillChangedCount > 0)
                     TallyPrefillSummaryBanner(

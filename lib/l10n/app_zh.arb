@@ -542,5 +542,19 @@
   "tallyParseErrorGeneric": "未能解析该输入，可修改后重试或继续手动记账。",
   "tallyParseErrorMemory": "当前可用内存不足，暂无法本地解析，可稍后重试或继续手动记账。",
   "tallyParseErrorUnavailable": "当前设备暂不支持本地解析，您可以继续手动记账。",
-  "tallyParseErrorRetry": "重试"
+  "tallyParseErrorRetry": "重试",
+  "tallyReceiptScanTooltip": "离线扫描小票",
+  "tallyReceiptSheetTitle": "扫描小票",
+  "tallyReceiptSheetSubtitle": "100% 在本机离线识别，照片不会上传到任何服务器。",
+  "tallyReceiptSheetCamera": "拍摄小票",
+  "tallyReceiptSheetCameraSubtitle": "使用相机拍摄纸质小票",
+  "tallyReceiptSheetGallery": "从相册选择",
+  "tallyReceiptSheetGallerySubtitle": "选取已有小票照片或账单截图",
+  "tallyReceiptScanning": "正在离线识别小票…",
+  "tallyReceiptParsing": "正在本地解析交易…",
+  "tallyReceiptErrorCameraUnavailable": "当前设备无法使用相机，可改从相册选择小票或手动记账。",
+  "tallyReceiptErrorPermissionDenied": "未获得相机权限，可改从相册选择小票或手动记账。",
+  "tallyReceiptErrorNoText": "未能从图片中识别到有效文字，请换一张清晰小票重试或手动记账。",
+  "tallyReceiptErrorFailed": "离线识别小票失败，请重试或手动记账。",
+  "tallyReceiptChoosePhotoAction": "从相册选择"
 }
