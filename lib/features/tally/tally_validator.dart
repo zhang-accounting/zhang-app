@@ -1045,9 +1045,9 @@ bool _hasThousandsContinuation(String text, int pos) =>
 
 bool _hasTrailingCurrencyUnit(
   String text,
-  int pos,
-  List<(int, int)> dateTimeSpans,
-) {
+  int pos, {
+  List<(int, int)> dateTimeSpans = const [],
+}) {
   if (_trailingCjkCurrencyUnitRe.matchAsPrefix(text, pos) != null) {
     return true;
   }
@@ -1056,13 +1056,17 @@ bool _hasTrailingCurrencyUnit(
   // If the ISO code is immediately followed by horizontal space + a number
   // (e.g. `CNY 62.80`, `USD 14.75`), it prefixes the next amount rather than
   // acting as a suffix currency unit on the preceding identifier or card tail.
-  // Keep suffix classification when the next digit starts a recognized date or
-  // time span (e.g. `Card: 1280 JPY 10:15`, `Card: 1280 JPY 2026-12-25`).
+  // For ambiguous payment-method labels (e.g. `Card: 1280 JPY 10:15` or
+  // `Card: 1280 JPY 2026-12-25`), callers pass `dateTimeSpans` so a following
+  // recognized date/time token does not mask the real amount; explicit serial
+  // numbers, last-4 labels, card-number labels, and masked cards omit
+  // `dateTimeSpans` so those identifiers stay masked.
   final nextAmountMatch = _followingPrefixedAmountRe.matchAsPrefix(
     text,
     isoMatch.end,
   );
   if (nextAmountMatch == null) return true;
+  if (dateTimeSpans.isEmpty) return false;
   final nextDigitStart = nextAmountMatch.end - 1;
   if (_skipHorizontalSpaces(text, isoMatch.end) == nextDigitStart) {
     for (final (start, end) in dateTimeSpans) {
@@ -1086,10 +1090,10 @@ List<(int, int)> _collectNonAmountSpansStageB(String text) {
   final dateTimeSpans = <(int, int)>[];
   _collectDateTimeSpans(text, dateTimeSpans);
   final spans = <(int, int)>[...dateTimeSpans];
-  _collectRefIdSpans(text, spans, dateTimeSpans);
-  _collectLast4LabelSpans(text, spans, dateTimeSpans);
-  _collectMaskedCardSpans(text, spans, dateTimeSpans);
-  _collectCardNumberSpans(text, spans, dateTimeSpans);
+  _collectRefIdSpans(text, spans);
+  _collectLast4LabelSpans(text, spans);
+  _collectMaskedCardSpans(text, spans);
+  _collectCardNumberSpans(text, spans);
   _collectTaggedCardTailSpans(text, spans, dateTimeSpans);
   return spans;
 }
@@ -1103,11 +1107,7 @@ void _collectDateTimeSpans(String text, List<(int, int)> spans) {
   }
 }
 
-void _collectRefIdSpans(
-  String text,
-  List<(int, int)> spans,
-  List<(int, int)> dateTimeSpans,
-) {
+void _collectRefIdSpans(String text, List<(int, int)> spans) {
   for (final match in _refIdLabelRe.allMatches(text)) {
     final pos = _skipOptionalConnector(text, match.end);
     if (pos < text.length && !_isLineBreak(text.codeUnitAt(pos))) {
@@ -1124,7 +1124,7 @@ void _collectRefIdSpans(
       if (_fusedIsoCurrencyAmountRe.hasMatch(token)) continue;
       if (_hasDecimalContinuation(text, end) ||
           _hasThousandsContinuation(text, end) ||
-          _hasTrailingCurrencyUnit(text, end, dateTimeSpans)) {
+          _hasTrailingCurrencyUnit(text, end)) {
         continue;
       }
       spans.add((match.start, end));
@@ -1158,11 +1158,7 @@ bool _isStandaloneIdentifierLine(String token) {
   return hasNonDigitIdChar || token.length >= 4;
 }
 
-void _collectLast4LabelSpans(
-  String text,
-  List<(int, int)> spans,
-  List<(int, int)> dateTimeSpans,
-) {
+void _collectLast4LabelSpans(String text, List<(int, int)> spans) {
   for (final match in _last4LabelRe.allMatches(text)) {
     var pos = _skipOptionalConnector(text, match.end);
     if (pos < text.length && !_isLineBreak(text.codeUnitAt(pos))) {
@@ -1193,8 +1189,7 @@ void _collectLast4LabelSpans(
           spans.add((match.start, closePos + 1));
         }
       } else {
-        if (!hadMask &&
-            _hasTrailingCurrencyUnit(text, digitEnd, dateTimeSpans)) {
+        if (!hadMask && _hasTrailingCurrencyUnit(text, digitEnd)) {
           continue;
         }
         spans.add((match.start, digitEnd));
@@ -1210,11 +1205,7 @@ void _collectLast4LabelSpans(
   }
 }
 
-void _collectMaskedCardSpans(
-  String text,
-  List<(int, int)> spans,
-  List<(int, int)> dateTimeSpans,
-) {
+void _collectMaskedCardSpans(String text, List<(int, int)> spans) {
   for (final match in _maskRunRe.allMatches(text)) {
     var spanStart = match.start;
     var spanEnd = match.end;
@@ -1243,7 +1234,7 @@ void _collectMaskedCardSpans(
             spanEnd = closePos + 1;
             matchedRight = true;
           }
-        } else if (!_hasTrailingCurrencyUnit(text, digitEnd, dateTimeSpans)) {
+        } else if (!_hasTrailingCurrencyUnit(text, digitEnd)) {
           spanEnd = digitEnd;
           matchedRight = true;
         }
@@ -1308,11 +1299,7 @@ void _collectMaskedCardSpans(
   }
 }
 
-void _collectCardNumberSpans(
-  String text,
-  List<(int, int)> spans,
-  List<(int, int)> dateTimeSpans,
-) {
+void _collectCardNumberSpans(String text, List<(int, int)> spans) {
   for (final match in _cardNumberLabelRe.allMatches(text)) {
     var pos = _skipOptionalConnector(text, match.end);
     if (pos < text.length && !_isLineBreak(text.codeUnitAt(pos))) {
@@ -1331,8 +1318,7 @@ void _collectCardNumberSpans(
           spans.add((match.start, closePos + 1));
         }
       } else {
-        if (digitCount < 4 ||
-            _hasTrailingCurrencyUnit(text, digitEnd, dateTimeSpans)) {
+        if (digitCount < 4 || _hasTrailingCurrencyUnit(text, digitEnd)) {
           continue;
         }
         spans.add((match.start, digitEnd));
@@ -1387,7 +1373,11 @@ void _collectTaggedCardTailSpans(
       final digitEnd = _scanAsciiDigits(text, p);
       if (digitEnd - p != 4) continue;
       if (_hasDecimalContinuation(text, digitEnd) ||
-          _hasTrailingCurrencyUnit(text, digitEnd, dateTimeSpans)) {
+          _hasTrailingCurrencyUnit(
+            text,
+            digitEnd,
+            dateTimeSpans: dateTimeSpans,
+          )) {
         continue;
       }
       spans.add((match.start, digitEnd));

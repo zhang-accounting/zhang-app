@@ -11,22 +11,38 @@ import 'tally_native_types.dart';
 /// create a [TallyNativeApi] inside the background Worker Isolate.
 typedef TallyNativeApiFactory = TallyNativeApi Function(String? libraryPath);
 
+/// Atomic cancel-flag writer used by the UI isolate.
+///
+/// In production this binds directly to `tally_cancel_flag_set` (C11 atomic
+/// release store). Tests using a pure-Dart fake worker without a native `.so`
+/// may inject a custom writer.
+typedef TallyCancelFlagWriter = void Function(Pointer<Int32> flag, int value);
+
 TallyNativeApi _defaultNativeApiFactory(String? libraryPath) =>
     DynamicLibraryTallyNativeApi.open(libraryPath: libraryPath);
 
 /// Abstraction over the execution host (real background Worker Isolate or
-/// deterministic in-process fake executor for unit tests).
+/// deterministic fake executor for unit tests).
 abstract interface class TallyRuntimeExecutor {
+  Future<TallyMemoryQueryResult> queryAvailableMemory();
   Future<TallyRuntimeInfo> runtimeInfo();
   Future<int> availableMemoryBytes();
   Future<void> load(TallyEngineConfig config);
   Future<TallyPrefixStats> setPrefix(String systemPrefix, String prefixHash);
-  Future<TallyGenerationResult> generate({
+
+  /// Atomically reconciles the system-prompt KV prefix (pinning/re-filling if
+  /// needed, or clearing KV when [systemPrefix] is empty) and runs constrained
+  /// generation inside a single serialized worker command so Dart and native
+  /// KV state can never diverge.
+  Future<TallyGenerationResult> infer({
+    required String systemPrefix,
+    required String prefixHash,
     required String userSuffix,
     String? gbnfGrammar,
     required int maxTokens,
     void Function(String token)? onToken,
   });
+
   Future<void> cancel();
   Future<void> clearKv();
   Future<void> unload();
@@ -36,46 +52,106 @@ abstract interface class TallyRuntimeExecutor {
 /// Persistent background Worker Isolate client that executes all native FFI
 /// operations off the Flutter UI thread.
 ///
-/// Cooperative cancellation uses a per-request native `Int32` flag allocated
-/// via `calloc<Int32>()` whose integer address is passed to the Worker Isolate.
-/// Calling [cancel] sets the atomic flag immediately from the UI isolate so the
-/// native decode/prefill loop aborts within milliseconds without waiting on
-/// Isolate message delivery.
+/// Safety guarantees:
+/// - **No premature free / no UAF**: Per-request native `Int32` cancel flags
+///   are freed ONLY after the Worker confirms the synchronous C FFI call has
+///   returned OR after the Worker Isolate's `onExit` listener fires. If
+///   [dispose] times out waiting for a blocked native call, [dispose] returns
+///   to the caller without calling `Isolate.kill` and keeps the cleanup
+///   listeners + flag ownership alive until the worker actually exits.
+/// - **Atomic cross-isolate cancel writes**: Cancel flag updates invoke the C
+///   `tally_cancel_flag_set` release store (paired with acquire loads in C++).
+/// - **Serialized startup/shutdown & crash recovery**: Registers `onExit` and
+///   `onError` ports on `Isolate.spawn`, re-checks `_disposed` across every
+///   `await`, and completes all pending requests if the worker exits
+///   unexpectedly.
 class IsolateTallyWorkerClient implements TallyRuntimeExecutor {
   IsolateTallyWorkerClient({
     this.libraryPath,
     this.apiFactory = _defaultNativeApiFactory,
+    this.cancelFlagWriter,
+    this.disposeTimeout = const Duration(seconds: 5),
   });
 
   final String? libraryPath;
   final TallyNativeApiFactory apiFactory;
+  final TallyCancelFlagWriter? cancelFlagWriter;
+  final Duration disposeTimeout;
 
   Isolate? _isolate;
   ReceivePort? _receivePort;
+  ReceivePort? _exitPort;
+  ReceivePort? _errorPort;
   SendPort? _workerSendPort;
+  Completer<void>? _exitCompleter;
   Future<void>? _starting;
+  Future<void>? _disposing;
   bool _disposed = false;
+
+  TallyCancelFlagWriter? _resolvedCancelWriter;
 
   int _nextRequestId = 1;
   final Map<int, _PendingWorkerRequest> _pending = {};
 
-  Future<void> _ensureStarted() {
+  /// Tracks ALL native cancel flags currently owned by in-flight or orphaned
+  /// requests. Flags are ONLY removed and freed once the worker confirms FFI
+  /// completion or the isolate exits.
+  final Map<int, Pointer<Int32>> _ownedCancelFlags = {};
+
+  /// Exposed for tests to assert clean isolate termination & zero leaked flags.
+  bool get hasExited => _exitCompleter == null || _exitCompleter!.isCompleted;
+  int get ownedCancelFlagCount => _ownedCancelFlags.length;
+
+  void _writeCancelFlag(Pointer<Int32> ptr, int value) {
+    if (ptr == nullptr) return;
+    final writer = _resolvedCancelWriter ??= _resolveCancelWriter();
+    writer(ptr, value);
+  }
+
+  TallyCancelFlagWriter _resolveCancelWriter() {
+    if (cancelFlagWriter != null) return cancelFlagWriter!;
+    if (identical(apiFactory, _defaultNativeApiFactory)) {
+      try {
+        return lookupNativeCancelFlagSetter(libraryPath: libraryPath);
+      } catch (_) {
+        // Library load failure will be reported by the worker on first op.
+      }
+    }
+    return (Pointer<Int32> flag, int value) {
+      flag.value = value;
+    };
+  }
+
+  Future<void> _ensureStarted() async {
     if (_disposed) {
       throw const TallyNativeException(
-        TallyErrorCode.internal,
+        TallyErrorCode.cancelled,
         'IsolateTallyWorkerClient has been disposed',
       );
     }
-    if (_workerSendPort != null) return Future<void>.value();
-    return _starting ??= _startIsolate();
+    if (_workerSendPort != null) return;
+    await (_starting ??= _startIsolate());
+    if (_disposed || _workerSendPort == null) {
+      throw const TallyNativeException(
+        TallyErrorCode.cancelled,
+        'IsolateTallyWorkerClient was disposed during startup',
+      );
+    }
   }
 
   Future<void> _startIsolate() async {
     final readyCompleter = Completer<SendPort>();
-    final port = ReceivePort();
-    _receivePort = port;
+    final exitCompleter = Completer<void>();
+    final receivePort = ReceivePort();
+    final exitPort = ReceivePort();
+    final errorPort = ReceivePort();
 
-    port.listen((Object? message) {
+    _receivePort = receivePort;
+    _exitPort = exitPort;
+    _errorPort = errorPort;
+    _exitCompleter = exitCompleter;
+
+    receivePort.listen((Object? message) {
       if (message is SendPort && !readyCompleter.isCompleted) {
         readyCompleter.complete(message);
         return;
@@ -85,22 +161,118 @@ class IsolateTallyWorkerClient implements TallyRuntimeExecutor {
       }
     });
 
+    errorPort.listen((Object? rawError) {
+      final msg = rawError is List && rawError.isNotEmpty
+          ? rawError.first.toString()
+          : 'Worker isolate uncaught error: $rawError';
+      _failAllPending(TallyNativeException(TallyErrorCode.internal, msg));
+      if (!readyCompleter.isCompleted) {
+        readyCompleter.completeError(
+          TallyNativeException(TallyErrorCode.internal, msg),
+        );
+      }
+    });
+
+    exitPort.listen((Object? _) {
+      _handleWorkerExited(readyCompleter, exitCompleter);
+    });
+
     try {
-      _isolate = await Isolate.spawn<_WorkerInitMessage>(
+      final spawned = await Isolate.spawn<_WorkerInitMessage>(
         _workerEntryPoint,
         _WorkerInitMessage(
-          replyPort: port.sendPort,
+          replyPort: receivePort.sendPort,
           libraryPath: libraryPath,
           apiFactory: apiFactory,
         ),
+        onExit: exitPort.sendPort,
+        onError: errorPort.sendPort,
         debugName: 'tally_llm_worker',
       );
-      _workerSendPort = await readyCompleter.future;
+      _isolate = spawned;
+
+      final sendPort = await readyCompleter.future;
+      if (_disposed) {
+        // Disposed while spawn/handshake was in flight: immediately shut down
+        // the newly created isolate cleanly so no orphan isolate leaks.
+        _workerSendPort = sendPort;
+        sendPort.send(<String, Object?>{'op': 'shutdown', 'id': 0});
+        return;
+      }
+      _workerSendPort = sendPort;
     } catch (e) {
-      port.close();
-      _receivePort = null;
       _starting = null;
+      if (_isolate == null) {
+        receivePort.close();
+        exitPort.close();
+        errorPort.close();
+        _receivePort = null;
+        _exitPort = null;
+        _errorPort = null;
+        if (!exitCompleter.isCompleted) exitCompleter.complete();
+        _exitCompleter = null;
+      }
       rethrow;
+    }
+  }
+
+  void _handleWorkerExited(
+    Completer<SendPort> readyCompleter,
+    Completer<void> exitCompleter,
+  ) {
+    if (!readyCompleter.isCompleted) {
+      readyCompleter.completeError(
+        const TallyNativeException(
+          TallyErrorCode.internal,
+          'Worker isolate exited before handshake completed',
+        ),
+      );
+    }
+    _failAllPending(
+      const TallyNativeException(
+        TallyErrorCode.cancelled,
+        'Worker isolate exited',
+      ),
+    );
+
+    // Safe to free ALL owned native cancel flags now because the worker
+    // isolate thread has definitively terminated.
+    for (final flag in _ownedCancelFlags.values) {
+      if (flag != nullptr) {
+        calloc.free(flag);
+      }
+    }
+    _ownedCancelFlags.clear();
+
+    _receivePort?.close();
+    _exitPort?.close();
+    _errorPort?.close();
+    _receivePort = null;
+    _exitPort = null;
+    _errorPort = null;
+    _isolate = null;
+    _workerSendPort = null;
+    _starting = null;
+
+    if (!exitCompleter.isCompleted) {
+      exitCompleter.complete();
+    }
+  }
+
+  void _failAllPending(TallyNativeException error) {
+    final entries = _pending.entries.toList(growable: false);
+    _pending.clear();
+    for (final entry in entries) {
+      if (!entry.value.completer.isCompleted) {
+        entry.value.completer.completeError(error);
+      }
+    }
+  }
+
+  void _releaseOwnedCancelFlag(int id) {
+    final flag = _ownedCancelFlags.remove(id);
+    if (flag != null && flag != nullptr) {
+      calloc.free(flag);
     }
   }
 
@@ -109,10 +281,9 @@ class IsolateTallyWorkerClient implements TallyRuntimeExecutor {
     final id = msg['id'] as int?;
     if (id == null) return;
     final pending = _pending[id];
-    if (pending == null) return;
 
     if (type == 'token') {
-      if (!pending.cancelled && pending.onToken != null) {
+      if (pending != null && !pending.cancelled && pending.onToken != null) {
         final chunk = msg['chunk'] as String?;
         if (chunk != null && chunk.isNotEmpty) {
           pending.onToken!(chunk);
@@ -123,8 +294,9 @@ class IsolateTallyWorkerClient implements TallyRuntimeExecutor {
 
     if (type == 'ok') {
       _pending.remove(id);
-      pending.releaseCancelFlag();
-      if (!pending.completer.isCompleted) {
+      // C FFI call has returned cleanly; safe to free its cancel flag now.
+      _releaseOwnedCancelFlag(id);
+      if (pending != null && !pending.completer.isCompleted) {
         pending.completer.complete(msg['data']);
       }
       return;
@@ -132,12 +304,13 @@ class IsolateTallyWorkerClient implements TallyRuntimeExecutor {
 
     if (type == 'error') {
       _pending.remove(id);
-      pending.releaseCancelFlag();
+      // C FFI call has returned cleanly; safe to free its cancel flag now.
+      _releaseOwnedCancelFlag(id);
       final code = TallyErrorCode.fromCode(
         msg['code'] as int? ?? TallyErrorCode.internal.code,
       );
       final errorMessage = msg['message'] as String? ?? 'Worker error';
-      if (!pending.completer.isCompleted) {
+      if (pending != null && !pending.completer.isCompleted) {
         pending.completer.completeError(
           TallyNativeException(code, errorMessage),
         );
@@ -152,11 +325,20 @@ class IsolateTallyWorkerClient implements TallyRuntimeExecutor {
     bool withCancelFlag = false,
   }) async {
     await _ensureStarted();
+    final sendPort = _workerSendPort;
+    if (_disposed || sendPort == null) {
+      throw const TallyNativeException(
+        TallyErrorCode.cancelled,
+        'IsolateTallyWorkerClient is shutting down',
+      );
+    }
+
     final id = _nextRequestId++;
     Pointer<Int32>? cancelFlag;
     if (withCancelFlag) {
       cancelFlag = calloc<Int32>();
-      cancelFlag.value = 0;
+      _writeCancelFlag(cancelFlag, 0);
+      _ownedCancelFlags[id] = cancelFlag;
     }
     final pending = _PendingWorkerRequest(
       completer: Completer<Object?>(),
@@ -171,8 +353,14 @@ class IsolateTallyWorkerClient implements TallyRuntimeExecutor {
       if (cancelFlag != null) 'cancelAddr': cancelFlag.address,
       ...payload,
     };
-    _workerSendPort!.send(message);
+    sendPort.send(message);
     return pending.completer.future;
+  }
+
+  @override
+  Future<TallyMemoryQueryResult> queryAvailableMemory() async {
+    final data = await _sendCommand('queryAvailableMemory');
+    return TallyMemoryQueryResult.fromMap(data! as Map<Object?, Object?>);
   }
 
   @override
@@ -200,20 +388,25 @@ class IsolateTallyWorkerClient implements TallyRuntimeExecutor {
     final data = await _sendCommand(
       'setPrefix',
       payload: {'systemPrefix': systemPrefix, 'prefixHash': prefixHash},
+      withCancelFlag: true,
     );
     return TallyPrefixStats.fromMap(data! as Map<Object?, Object?>);
   }
 
   @override
-  Future<TallyGenerationResult> generate({
+  Future<TallyGenerationResult> infer({
+    required String systemPrefix,
+    required String prefixHash,
     required String userSuffix,
     String? gbnfGrammar,
     required int maxTokens,
     void Function(String token)? onToken,
   }) async {
     final data = await _sendCommand(
-      'generate',
+      'infer',
       payload: {
+        'systemPrefix': systemPrefix,
+        'prefixHash': prefixHash,
         'userSuffix': userSuffix,
         'gbnfGrammar': gbnfGrammar,
         'maxTokens': maxTokens,
@@ -227,58 +420,94 @@ class IsolateTallyWorkerClient implements TallyRuntimeExecutor {
   @override
   Future<void> cancel() async {
     for (final req in _pending.values) {
-      req.markCancelled();
+      req.cancelled = true;
+      final ptr = req.cancelFlag;
+      if (ptr != null && ptr != nullptr) {
+        _writeCancelFlag(ptr, 1);
+      }
+    }
+    for (final ptr in _ownedCancelFlags.values) {
+      if (ptr != nullptr) {
+        _writeCancelFlag(ptr, 1);
+      }
     }
   }
 
   @override
   Future<void> clearKv() async {
-    if (_workerSendPort == null) return;
+    if (_disposed || _workerSendPort == null) return;
     await cancel();
     await _sendCommand('clearKv');
   }
 
   @override
   Future<void> unload() async {
-    if (_workerSendPort == null) return;
+    if (_disposed) return;
+    if (_workerSendPort == null) {
+      if (_starting != null) {
+        try {
+          await _starting;
+        } catch (_) {
+          return;
+        }
+      }
+      if (_disposed || _workerSendPort == null) return;
+    }
     await cancel();
     await _sendCommand('unload');
   }
 
   @override
-  Future<void> dispose() async {
-    if (_disposed) return;
+  Future<void> dispose() => _disposing ??= _doDispose();
+
+  Future<void> _doDispose() async {
     _disposed = true;
     await cancel();
-    if (_workerSendPort != null) {
+
+    // If startup is still in progress, wait briefly for handshake so we can
+    // send an orderly shutdown command rather than leaking an isolate.
+    final starting = _starting;
+    if (starting != null) {
       try {
-        final id = _nextRequestId++;
-        final pending = _PendingWorkerRequest(completer: Completer<Object?>());
-        _pending[id] = pending;
-        _workerSendPort!.send(<String, Object?>{'op': 'shutdown', 'id': id});
-        await pending.completer.future.timeout(const Duration(seconds: 5));
+        await starting.timeout(disposeTimeout);
       } catch (_) {
-        // Best-effort graceful shutdown; kill isolate below if timed out.
+        // Startup failed or timed out; _startIsolate checks _disposed when it
+        // finishes and will immediately send 'shutdown'.
       }
     }
-    for (final pending in _pending.values) {
-      pending.releaseCancelFlag();
-      if (!pending.completer.isCompleted) {
-        pending.completer.completeError(
+
+    final sendPort = _workerSendPort;
+    if (sendPort != null) {
+      sendPort.send(<String, Object?>{'op': 'shutdown', 'id': 0});
+    }
+
+    final exitFuture = _exitCompleter?.future;
+    if (exitFuture != null) {
+      try {
+        await exitFuture.timeout(disposeTimeout);
+      } on TimeoutException {
+        // Do NOT free _ownedCancelFlags and do NOT call Isolate.kill() while
+        // C++ FFI may still be reading a cancel flag or holding native
+        // handles. Unblock pending Dart callers cleanly and leave the
+        // receive/exit ports armed so _handleWorkerExited() frees all flags
+        // and closes ports the instant the native call exits.
+        _failAllPending(
           const TallyNativeException(
             TallyErrorCode.cancelled,
-            'Worker disposed',
+            'Worker disposal timed out waiting for native call; cleanup '
+            'deferred until worker exits',
           ),
         );
       }
+    } else {
+      _failAllPending(
+        const TallyNativeException(TallyErrorCode.cancelled, 'Worker disposed'),
+      );
+      for (final flag in _ownedCancelFlags.values) {
+        if (flag != nullptr) calloc.free(flag);
+      }
+      _ownedCancelFlags.clear();
     }
-    _pending.clear();
-    _receivePort?.close();
-    _receivePort = null;
-    _isolate?.kill(priority: Isolate.immediate);
-    _isolate = null;
-    _workerSendPort = null;
-    _starting = null;
   }
 }
 
@@ -291,24 +520,8 @@ class _PendingWorkerRequest {
 
   final Completer<Object?> completer;
   final void Function(String token)? onToken;
-  Pointer<Int32>? cancelFlag;
+  final Pointer<Int32>? cancelFlag;
   bool cancelled = false;
-
-  void markCancelled() {
-    cancelled = true;
-    final ptr = cancelFlag;
-    if (ptr != null && ptr != nullptr) {
-      ptr.value = 1;
-    }
-  }
-
-  void releaseCancelFlag() {
-    final ptr = cancelFlag;
-    if (ptr != null && ptr != nullptr) {
-      cancelFlag = null;
-      calloc.free(ptr);
-    }
-  }
 }
 
 class _WorkerInitMessage {
@@ -365,6 +578,11 @@ void _workerEntryPoint(_WorkerInitMessage init) {
 
     try {
       switch (op) {
+        case 'queryAvailableMemory':
+          final result = ensureApi().queryAvailableMemory();
+          sendOk(id, result.toMap());
+          break;
+
         case 'runtimeInfo':
           final info = ensureApi().runtimeInfo();
           sendOk(id, info.toMap());
@@ -395,23 +613,62 @@ void _workerEntryPoint(_WorkerInitMessage init) {
               'Engine is not loaded',
             );
           }
+          final cancelAddr = raw['cancelAddr'] as int? ?? 0;
           final stats = ensureApi().setPrefix(
             engineHandle,
             raw['systemPrefix'] as String? ?? '',
             raw['prefixHash'] as String? ?? '',
+            cancelFlagAddress: cancelAddr,
           );
           sendOk(id, stats.toMap());
           break;
 
-        case 'generate':
+        case 'infer':
           if (engineHandle == 0) {
             throw const TallyNativeException(
               TallyErrorCode.invalidArg,
               'Engine is not loaded',
             );
           }
+          final native = ensureApi();
           final cancelAddr = raw['cancelAddr'] as int? ?? 0;
-          final result = ensureApi().generate(
+          final systemPrefix = raw['systemPrefix'] as String? ?? '';
+          final prefixHash = raw['prefixHash'] as String? ?? '';
+
+          // Atomic prefix reconciliation inside the same FIFO worker command:
+          // C++ prefix_hash is the single source of truth; empty prefix
+          // explicitly clears KV so no prior ledger's accounts can remain.
+          if (systemPrefix.isNotEmpty) {
+            final pStats = native.setPrefix(
+              engineHandle,
+              systemPrefix,
+              prefixHash,
+              cancelFlagAddress: cancelAddr,
+            );
+            if (pStats.cancelled) {
+              sendOk(
+                id,
+                const TallyGenerationResult(
+                  text: '',
+                  backendName: 'cpu',
+                  ttftMs: 0.0,
+                  prefillMs: 0.0,
+                  decodeMs: 0.0,
+                  promptTokens: 0,
+                  cachedPrefixTokens: 0,
+                  generatedTokens: 0,
+                  cancelled: true,
+                  peakRssBytes: 0,
+                  stopReason: TallyStopReason.cancelled,
+                ).toMap(),
+              );
+              break;
+            }
+          } else {
+            native.clearKv(engineHandle);
+          }
+
+          final result = native.generate(
             handle: engineHandle,
             userSuffix: raw['userSuffix'] as String? ?? '',
             gbnfGrammar: raw['gbnfGrammar'] as String?,
@@ -448,7 +705,9 @@ void _workerEntryPoint(_WorkerInitMessage init) {
             api!.destroyEngine(engineHandle);
             engineHandle = 0;
           }
-          sendOk(id, null);
+          if (id != 0) {
+            sendOk(id, null);
+          }
           commands.close();
           break;
 

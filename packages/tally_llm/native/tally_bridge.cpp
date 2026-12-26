@@ -1,4 +1,5 @@
 #include "tally_bridge.h"
+#include "tally_utf8.h"
 
 #include "ggml.h"
 #include "llama.h"
@@ -10,10 +11,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <fstream>
+#include <memory>
 #include <mutex>
 #include <new>
-#include <sstream>
 #include <string>
 #include <thread>
 #include <vector>
@@ -46,9 +46,38 @@ constexpr uint32_t kDefaultUbatchSize = 256;
 thread_local int32_t g_last_error_code = TALLY_OK;
 std::once_flag g_backend_init_once;
 
+struct LlamaModelDeleter {
+  void operator()(llama_model* m) const noexcept {
+    if (m != nullptr) llama_model_free(m);
+  }
+};
+
+struct LlamaContextDeleter {
+  void operator()(llama_context* c) const noexcept {
+    if (c != nullptr) llama_free(c);
+  }
+};
+
+struct LlamaBatchDeleter {
+  void operator()(llama_batch_ext* b) const noexcept {
+    if (b != nullptr) llama_batch_ext_free(b);
+  }
+};
+
+struct LlamaSamplerDeleter {
+  void operator()(llama_sampler* s) const noexcept {
+    if (s != nullptr) llama_sampler_free(s);
+  }
+};
+
+using UniqueLlamaModel = std::unique_ptr<llama_model, LlamaModelDeleter>;
+using UniqueLlamaContext = std::unique_ptr<llama_context, LlamaContextDeleter>;
+using UniqueLlamaBatch = std::unique_ptr<llama_batch_ext, LlamaBatchDeleter>;
+using UniqueLlamaSampler = std::unique_ptr<llama_sampler, LlamaSamplerDeleter>;
+
 void quiet_llama_log_callback(ggml_log_level level,
                               const char* text,
-                              void* /*user_data*/) {
+                              void* /*user_data*/) noexcept {
   if (level >= GGML_LOG_LEVEL_ERROR && text != nullptr) {
     std::fputs(text, stderr);
   }
@@ -61,51 +90,53 @@ void ensure_backend_initialized() {
   });
 }
 
-char* dup_cstr(const std::string& s) {
-  char* out = static_cast<char*>(std::malloc(s.size() + 1));
-  if (!out) return nullptr;
-  if (!s.empty()) {
-    std::memcpy(out, s.data(), s.size());
+// Pure-C, never-throwing string duplication safe to call inside catch blocks.
+char* dup_bytes_nothrow(const char* src, size_t len) noexcept {
+  char* out = static_cast<char*>(std::malloc(len + 1));
+  if (out == nullptr) return nullptr;
+  if (len > 0 && src != nullptr) {
+    std::memcpy(out, src, len);
   }
-  out[s.size()] = '\0';
+  out[len] = '\0';
   return out;
 }
 
-void set_error(int32_t code, const std::string& msg, char** err_out) {
+void set_error_cstr(int32_t code,
+                    const char* msg,
+                    char** err_out) noexcept {
   g_last_error_code = code;
   if (err_out != nullptr) {
-    *err_out = dup_cstr(msg);
+    const char* safe =
+        (msg != nullptr && msg[0] != '\0') ? msg : "Internal native error";
+    *err_out = dup_bytes_nothrow(safe, std::strlen(safe));
   }
 }
 
-void clear_error(char** err_out) {
+void clear_error(char** err_out) noexcept {
   g_last_error_code = TALLY_OK;
   if (err_out != nullptr) {
     *err_out = nullptr;
   }
 }
 
-inline bool is_cancelled(volatile int32_t* cancel_flag_ptr) noexcept {
+inline bool is_cancelled(const int32_t* cancel_flag_ptr) noexcept {
   if (cancel_flag_ptr == nullptr) return false;
   return __atomic_load_n(cancel_flag_ptr, __ATOMIC_ACQUIRE) != 0;
 }
 
-bool llama_abort_callback_fn(void* user_data) {
-  auto* cancel_ptr = static_cast<volatile int32_t*>(user_data);
-  return is_cancelled(cancel_ptr);
+bool llama_abort_callback_fn(void* user_data) noexcept {
+  return is_cancelled(static_cast<const int32_t*>(user_data));
 }
 
 struct AbortCallbackGuard {
   llama_context* ctx;
-  explicit AbortCallbackGuard(llama_context* c, volatile int32_t* flag_ptr)
+  explicit AbortCallbackGuard(llama_context* c, int32_t* flag_ptr) noexcept
       : ctx(c) {
     if (ctx != nullptr && flag_ptr != nullptr) {
-      llama_set_abort_callback(
-          ctx, llama_abort_callback_fn,
-          const_cast<int32_t*>(reinterpret_cast<volatile int32_t*>(flag_ptr)));
+      llama_set_abort_callback(ctx, llama_abort_callback_fn, flag_ptr);
     }
   }
-  ~AbortCallbackGuard() {
+  ~AbortCallbackGuard() noexcept {
     if (ctx != nullptr) {
       llama_set_abort_callback(ctx, nullptr, nullptr);
     }
@@ -124,6 +155,16 @@ constexpr bool is_ios_device() noexcept {
 #if defined(__APPLE__) && defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE && \
     (!defined(TARGET_OS_SIMULATOR) || !TARGET_OS_SIMULATOR)
   return true;
+#else
+  return false;
+#endif
+}
+
+// Compile-time check so runtime_info / config_default never initialize Metal
+// devices or shader libraries prior to the memory guard.
+constexpr bool compiled_with_metal() noexcept {
+#if defined(TALLY_HAS_METAL) && TALLY_HAS_METAL
+  return !is_ios_simulator();
 #else
   return false;
 #endif
@@ -170,8 +211,6 @@ int32_t query_performance_cores() noexcept {
 
 int32_t recommended_decode_threads() noexcept {
 #if defined(__APPLE__)
-  // Prefer Apple Silicon performance cores (2 on A-series iPhones, up to 4 on
-  // M-series iPads/Macs) to avoid E-core contention during token decode.
   const int32_t p_cores = query_performance_cores();
   return std::clamp(p_cores, 2, 4);
 #else
@@ -190,24 +229,14 @@ int32_t recommended_batch_threads() noexcept {
 #endif
 }
 
-bool runtime_metal_available() noexcept {
-#if defined(__APPLE__)
-  if (is_ios_simulator()) return false;
-  ensure_backend_initialized();
-  return llama_supports_gpu_offload();
-#else
-  return false;
-#endif
-}
-
 int32_t recommended_gpu_layers() noexcept {
-  if (is_ios_device() && runtime_metal_available()) {
-    // Offload all 28 layers of Tally-1 0.6B onto Apple Metal GPU.
+  if (is_ios_device() && compiled_with_metal()) {
     return 99;
   }
   return 0;
 }
 
+// Pure-C, never-throwing RSS/footprint query safe to call from any path.
 uint64_t query_peak_rss_bytes() noexcept {
 #if defined(__APPLE__)
   task_vm_info_data_t vm_info{};
@@ -221,25 +250,30 @@ uint64_t query_peak_rss_bytes() noexcept {
   }
   struct rusage usage {};
   if (getrusage(RUSAGE_SELF, &usage) == 0 && usage.ru_maxrss > 0) {
-    // On Darwin ru_maxrss is in bytes.
     return static_cast<uint64_t>(usage.ru_maxrss);
   }
   return 0;
 #elif defined(__linux__)
-  std::ifstream status("/proc/self/status");
-  std::string line;
-  while (std::getline(status, line)) {
-    if (line.rfind("VmHWM:", 0) == 0) {
-      std::istringstream iss(line.substr(6));
-      uint64_t kb = 0;
-      if (iss >> kb) {
-        return kb * 1024ULL;
+  FILE* fp = std::fopen("/proc/self/status", "r");
+  if (fp != nullptr) {
+    char line[256];
+    uint64_t hwm_kb = 0;
+    while (std::fgets(line, sizeof(line), fp) != nullptr) {
+      if (std::strncmp(line, "VmHWM:", 6) == 0) {
+        unsigned long long kb = 0;
+        if (std::sscanf(line + 6, " %llu", &kb) == 1) {
+          hwm_kb = static_cast<uint64_t>(kb);
+          break;
+        }
       }
+    }
+    std::fclose(fp);
+    if (hwm_kb > 0) {
+      return hwm_kb * 1024ULL;
     }
   }
   struct rusage usage {};
   if (getrusage(RUSAGE_SELF, &usage) == 0 && usage.ru_maxrss > 0) {
-    // On Linux ru_maxrss is in kilobytes.
     return static_cast<uint64_t>(usage.ru_maxrss) * 1024ULL;
   }
   return 0;
@@ -248,30 +282,9 @@ uint64_t query_peak_rss_bytes() noexcept {
 #endif
 }
 
-std::string json_escape(const std::string& input) {
-  std::string out;
-  out.reserve(input.size() + 8);
-  for (unsigned char c : input) {
-    switch (c) {
-      case '"': out += "\\\""; break;
-      case '\\': out += "\\\\"; break;
-      case '\b': out += "\\b"; break;
-      case '\f': out += "\\f"; break;
-      case '\n': out += "\\n"; break;
-      case '\r': out += "\\r"; break;
-      case '\t': out += "\\t"; break;
-      default:
-        if (c < 0x20) {
-          char buf[8];
-          std::snprintf(buf, sizeof(buf), "\\u%04x", c);
-          out += buf;
-        } else {
-          out.push_back(static_cast<char>(c));
-        }
-        break;
-    }
-  }
-  return out;
+bool contains_nul(const char* ptr, size_t len) noexcept {
+  if (ptr == nullptr || len == 0) return false;
+  return std::memchr(ptr, '\0', len) != nullptr;
 }
 
 bool tokenize_utf8(const llama_vocab* vocab,
@@ -286,8 +299,8 @@ bool tokenize_utf8(const llama_vocab* vocab,
     return true;
   }
   if (text_len > static_cast<size_t>(INT32_MAX)) {
-    set_error(TALLY_ERR_TOKENIZE, "Input prompt exceeds int32 length limit",
-              err_out);
+    set_error_cstr(TALLY_ERR_TOKENIZE,
+                   "Input prompt exceeds int32 length limit", err_out);
     return false;
   }
 
@@ -295,7 +308,7 @@ bool tokenize_utf8(const llama_vocab* vocab,
   const int32_t probe = llama_tokenize(
       vocab, text, len32, nullptr, 0, add_special, parse_special);
   if (probe == INT32_MIN) {
-    set_error(TALLY_ERR_TOKENIZE, "Tokenization overflow", err_out);
+    set_error_cstr(TALLY_ERR_TOKENIZE, "Tokenization overflow", err_out);
     return false;
   }
   const int32_t needed = probe < 0 ? -probe : probe;
@@ -309,62 +322,11 @@ bool tokenize_utf8(const llama_vocab* vocab,
       parse_special);
   if (actual < 0) {
     out_tokens.clear();
-    set_error(TALLY_ERR_TOKENIZE, "llama_tokenize failed", err_out);
+    set_error_cstr(TALLY_ERR_TOKENIZE, "llama_tokenize failed", err_out);
     return false;
   }
   out_tokens.resize(static_cast<size_t>(actual));
   return true;
-}
-
-// Extracts complete valid UTF-8 prefix bytes from `pending` into `flushed`,
-// leaving any trailing incomplete multi-byte sequence in `pending` for the
-// next token piece. Invalid bytes are replaced with U+FFFD so Dart Utf8
-// decoding never throws on split CJK/UTF-8 BPE tokens.
-void flush_complete_utf8(std::string& pending, std::string& flushed) {
-  flushed.clear();
-  size_t i = 0;
-  const size_t n = pending.size();
-  while (i < n) {
-    const uint8_t b0 = static_cast<uint8_t>(pending[i]);
-    size_t seq_len = 0;
-    if ((b0 & 0x80U) == 0x00U) {
-      seq_len = 1;
-    } else if ((b0 & 0xE0U) == 0xC0U && b0 >= 0xC2U) {
-      seq_len = 2;
-    } else if ((b0 & 0xF0U) == 0xE0U) {
-      seq_len = 3;
-    } else if ((b0 & 0xF8U) == 0xF0U && b0 <= 0xF4U) {
-      seq_len = 4;
-    } else {
-      flushed.append("\xEF\xBF\xBD");
-      ++i;
-      continue;
-    }
-
-    if (i + seq_len > n) {
-      break;
-    }
-
-    bool valid = true;
-    for (size_t k = 1; k < seq_len; ++k) {
-      if ((static_cast<uint8_t>(pending[i + k]) & 0xC0U) != 0x80U) {
-        valid = false;
-        break;
-      }
-    }
-    if (!valid) {
-      flushed.append("\xEF\xBF\xBD");
-      ++i;
-      continue;
-    }
-
-    flushed.append(pending, i, seq_len);
-    i += seq_len;
-  }
-
-  if (i > 0) {
-    pending.erase(0, i);
-  }
 }
 
 int32_t prefill_tokens_chunked(llama_context* ctx,
@@ -372,7 +334,7 @@ int32_t prefill_tokens_chunked(llama_context* ctx,
                                const std::vector<llama_token>& tokens,
                                llama_pos start_pos,
                                bool request_final_logits,
-                               volatile int32_t* cancel_flag_ptr,
+                               int32_t* cancel_flag_ptr,
                                bool& out_cancelled,
                                char** err_out) {
   out_cancelled = false;
@@ -396,8 +358,8 @@ int32_t prefill_tokens_chunked(llama_context* ctx,
       const int32_t idx =
           llama_batch_ext_add_token(batch, 0, tokens[offset + i]);
       if (idx < 0) {
-        set_error(TALLY_ERR_DECODE, "llama_batch_ext_add_token failed",
-                  err_out);
+        set_error_cstr(TALLY_ERR_DECODE, "llama_batch_ext_add_token failed",
+                       err_out);
         return TALLY_ERR_DECODE;
       }
       const llama_pos pos = start_pos + static_cast<llama_pos>(offset) + i;
@@ -415,9 +377,10 @@ int32_t prefill_tokens_chunked(llama_context* ctx,
       return TALLY_OK;
     }
     if (rc != 0) {
-      set_error(TALLY_ERR_DECODE,
-                "llama_process prefill failed with code " + std::to_string(rc),
-                err_out);
+      char buf[96];
+      std::snprintf(buf, sizeof(buf),
+                    "llama_process prefill failed with code %d", rc);
+      set_error_cstr(TALLY_ERR_DECODE, buf, err_out);
       return TALLY_ERR_DECODE;
     }
 
@@ -426,11 +389,33 @@ int32_t prefill_tokens_chunked(llama_context* ctx,
   return TALLY_OK;
 }
 
+bool populate_result_strings(tally_generate_result* result_out,
+                             const std::string& text,
+                             const std::string& backend_name,
+                             char** err_out) noexcept {
+  char* text_copy = dup_bytes_nothrow(text.data(), text.size());
+  char* backend_copy =
+      dup_bytes_nothrow(backend_name.data(), backend_name.size());
+  if (text_copy == nullptr || backend_copy == nullptr) {
+    std::free(text_copy);
+    std::free(backend_copy);
+    tally_result_free(result_out);
+    set_error_cstr(TALLY_ERR_INTERNAL,
+                   "Out of memory allocating generation result strings",
+                   err_out);
+    return false;
+  }
+  result_out->text = text_copy;
+  result_out->text_len = static_cast<uint64_t>(text.size());
+  result_out->backend_name = backend_copy;
+  return true;
+}
+
 }  // namespace
 
 struct tally_engine {
-  llama_model* model = nullptr;
-  llama_context* ctx = nullptr;
+  UniqueLlamaModel model;
+  UniqueLlamaContext ctx;
   const llama_vocab* vocab = nullptr;
   std::string backend_name = "cpu";
   std::string prefix_hash;
@@ -438,17 +423,6 @@ struct tally_engine {
   int32_t n_keep = 0;
   uint32_t n_ctx = kDefaultContextSize;
   int32_t n_gpu_layers = 0;
-
-  ~tally_engine() {
-    if (ctx != nullptr) {
-      llama_free(ctx);
-      ctx = nullptr;
-    }
-    if (model != nullptr) {
-      llama_model_free(model);
-      model = nullptr;
-    }
-  }
 };
 
 extern "C" {
@@ -456,6 +430,16 @@ extern "C" {
 int32_t tally_abi_version(void) { return TALLY_BRIDGE_ABI_VERSION; }
 
 int32_t tally_last_error_code(void) { return g_last_error_code; }
+
+void tally_cancel_flag_set(int32_t* flag, int32_t value) {
+  if (flag == nullptr) return;
+  __atomic_store_n(flag, value, __ATOMIC_RELEASE);
+}
+
+int32_t tally_cancel_flag_get(const int32_t* flag) {
+  if (flag == nullptr) return 0;
+  return __atomic_load_n(flag, __ATOMIC_ACQUIRE);
+}
 
 tally_config tally_config_default(void) {
   tally_config cfg{};
@@ -474,75 +458,131 @@ tally_config tally_config_default(void) {
   return cfg;
 }
 
-uint64_t tally_available_memory_bytes(void) {
-  try {
+int32_t tally_query_available_memory(uint64_t* bytes_out) {
+  if (bytes_out != nullptr) {
+    *bytes_out = 0;
+  }
+#if defined(TALLY_ENABLE_TEST_HOOKS)
+  const char* override_env = std::getenv("TALLY_TEST_AVAILABLE_MEMORY_BYTES");
+  if (override_env != nullptr && override_env[0] != '\0') {
+    if (std::strcmp(override_env, "unknown") == 0) {
+      return 0;
+    }
+    char* end = nullptr;
+    unsigned long long parsed = std::strtoull(override_env, &end, 10);
+    if (end != override_env && *end == '\0') {
+      if (bytes_out != nullptr) {
+        *bytes_out = static_cast<uint64_t>(parsed);
+      }
+      return 1;
+    }
+  }
+#endif
 #if defined(__APPLE__) && defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE && \
     (!defined(TARGET_OS_SIMULATOR) || !TARGET_OS_SIMULATOR)
-    return static_cast<uint64_t>(os_proc_available_memory());
+  // Note: os_proc_available_memory() legitimately returns 0 when the process
+  // has exceeded its memory headroom; returning known=1 ensures the memory
+  // guard rejects model loads under severe Jetsam pressure.
+  if (bytes_out != nullptr) {
+    *bytes_out = static_cast<uint64_t>(os_proc_available_memory());
+  }
+  return 1;
 #elif defined(__APPLE__)
-    vm_size_t page_size = 0;
-    if (host_page_size(mach_host_self(), &page_size) != KERN_SUCCESS) {
-      return 0;
-    }
-    vm_statistics64_data_t vm_stats{};
-    mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
-    if (host_statistics64(mach_host_self(), HOST_VM_INFO64,
-                          reinterpret_cast<host_info64_t>(&vm_stats),
-                          &count) != KERN_SUCCESS) {
-      return 0;
-    }
-    const uint64_t available_pages =
-        static_cast<uint64_t>(vm_stats.free_count) +
-        static_cast<uint64_t>(vm_stats.inactive_count) +
-        static_cast<uint64_t>(vm_stats.purgeable_count);
-    return available_pages * static_cast<uint64_t>(page_size);
-#elif defined(__linux__)
-    std::ifstream meminfo("/proc/meminfo");
-    std::string line;
-    uint64_t mem_free_kb = 0;
-    while (std::getline(meminfo, line)) {
-      if (line.rfind("MemAvailable:", 0) == 0) {
-        std::istringstream iss(line.substr(13));
-        uint64_t kb = 0;
-        if (iss >> kb) {
-          return kb * 1024ULL;
-        }
-      } else if (line.rfind("MemFree:", 0) == 0) {
-        std::istringstream iss(line.substr(8));
-        iss >> mem_free_kb;
-      }
-    }
-    return mem_free_kb * 1024ULL;
-#else
-    return 0;
-#endif
-  } catch (...) {
+  vm_size_t page_size = 0;
+  if (host_page_size(mach_host_self(), &page_size) != KERN_SUCCESS) {
     return 0;
   }
+  vm_statistics64_data_t vm_stats{};
+  mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
+  if (host_statistics64(mach_host_self(), HOST_VM_INFO64,
+                        reinterpret_cast<host_info64_t>(&vm_stats),
+                        &count) != KERN_SUCCESS) {
+    return 0;
+  }
+  const uint64_t available_pages =
+      static_cast<uint64_t>(vm_stats.free_count) +
+      static_cast<uint64_t>(vm_stats.inactive_count) +
+      static_cast<uint64_t>(vm_stats.purgeable_count);
+  if (bytes_out != nullptr) {
+    *bytes_out = available_pages * static_cast<uint64_t>(page_size);
+  }
+  return 1;
+#elif defined(__linux__)
+  FILE* fp = std::fopen("/proc/meminfo", "r");
+  if (fp == nullptr) {
+    return 0;
+  }
+  char line[256];
+  bool found_avail = false;
+  bool found_free = false;
+  uint64_t mem_avail_kb = 0;
+  uint64_t mem_free_kb = 0;
+  while (std::fgets(line, sizeof(line), fp) != nullptr) {
+    unsigned long long kb = 0;
+    if (std::strncmp(line, "MemAvailable:", 13) == 0 &&
+        std::sscanf(line + 13, " %llu", &kb) == 1) {
+      mem_avail_kb = static_cast<uint64_t>(kb);
+      found_avail = true;
+      break;
+    }
+    if (std::strncmp(line, "MemFree:", 8) == 0 &&
+        std::sscanf(line + 8, " %llu", &kb) == 1) {
+      mem_free_kb = static_cast<uint64_t>(kb);
+      found_free = true;
+    }
+  }
+  std::fclose(fp);
+  if (found_avail) {
+    if (bytes_out != nullptr) *bytes_out = mem_avail_kb * 1024ULL;
+    return 1;
+  }
+  if (found_free) {
+    if (bytes_out != nullptr) *bytes_out = mem_free_kb * 1024ULL;
+    return 1;
+  }
+  return 0;
+#else
+  return 0;
+#endif
+}
+
+uint64_t tally_available_memory_bytes(void) {
+  uint64_t bytes = 0;
+  return tally_query_available_memory(&bytes) ? bytes : 0;
 }
 
 char* tally_runtime_info(void) {
   try {
-    const bool metal = runtime_metal_available();
+    const bool metal = compiled_with_metal();
     const char* backend = metal ? "metal" : "cpu";
-    const uint64_t avail = tally_available_memory_bytes();
-    std::ostringstream oss;
-    oss << "{"
-        << "\"abi_version\":" << TALLY_BRIDGE_ABI_VERSION << ","
-        << "\"backend_name\":\"" << json_escape(backend) << "\","
-        << "\"arch_abi\":\"" << json_escape(current_arch_abi()) << "\","
-        << "\"metal_supported\":" << (metal ? "true" : "false") << ","
-        << "\"flash_attn_supported\":true,"
-        << "\"kv_q8_supported\":true,"
-        << "\"is_simulator\":" << (is_ios_simulator() ? "true" : "false") << ","
-        << "\"available_memory_bytes\":" << avail << ","
-        << "\"recommended_threads\":" << recommended_decode_threads() << ","
-        << "\"recommended_threads_batch\":" << recommended_batch_threads()
-        << ","
-        << "\"recommended_gpu_layers\":" << recommended_gpu_layers() << ","
-        << "\"llama_cpp_tag\":\"" << json_escape(TALLY_LLAMA_CPP_TAG) << "\""
-        << "}";
-    return dup_cstr(oss.str());
+    uint64_t avail = 0;
+    const bool avail_known = (tally_query_available_memory(&avail) != 0);
+    char buf[512];
+    const int n = std::snprintf(
+        buf, sizeof(buf),
+        "{\"abi_version\":%d,"
+        "\"backend_name\":\"%s\","
+        "\"arch_abi\":\"%s\","
+        "\"metal_supported\":%s,"
+        "\"flash_attn_supported\":true,"
+        "\"kv_q8_supported\":true,"
+        "\"is_simulator\":%s,"
+        "\"available_memory_known\":%s,"
+        "\"available_memory_bytes\":%llu,"
+        "\"recommended_threads\":%d,"
+        "\"recommended_threads_batch\":%d,"
+        "\"recommended_gpu_layers\":%d,"
+        "\"llama_cpp_tag\":\"%s\"}",
+        TALLY_BRIDGE_ABI_VERSION, backend, current_arch_abi(),
+        metal ? "true" : "false", is_ios_simulator() ? "true" : "false",
+        avail_known ? "true" : "false",
+        static_cast<unsigned long long>(avail), recommended_decode_threads(),
+        recommended_batch_threads(), recommended_gpu_layers(),
+        TALLY_LLAMA_CPP_TAG);
+    if (n <= 0 || static_cast<size_t>(n) >= sizeof(buf)) {
+      return nullptr;
+    }
+    return dup_bytes_nothrow(buf, static_cast<size_t>(n));
   } catch (...) {
     return nullptr;
   }
@@ -553,26 +593,42 @@ tally_engine* tally_engine_create(const tally_config* cfg, char** err_out) {
   try {
     if (cfg == nullptr || cfg->model_path == nullptr ||
         cfg->model_path[0] == '\0') {
-      set_error(TALLY_ERR_INVALID_ARG,
-                "tally_engine_create requires a non-empty model_path", err_out);
+      set_error_cstr(TALLY_ERR_INVALID_ARG,
+                     "tally_engine_create requires a non-empty model_path",
+                     err_out);
       return nullptr;
     }
 
+    // Perform lightweight OS memory guard BEFORE initializing llama/Metal
+    // backends or shader libraries. When min_available_memory_bytes > 0, both
+    // a real 0 reading (e.g. iOS over Jetsam limit) and an unreadable memory
+    // probe fail closed with TALLY_ERR_INSUFFICIENT_MEMORY.
     const uint64_t min_mem = cfg->min_available_memory_bytes;
     if (min_mem > 0) {
-      const uint64_t avail = tally_available_memory_bytes();
-      if (avail > 0 && avail < min_mem) {
-        std::ostringstream oss;
-        oss << "Insufficient available memory: available=" << avail
-            << " bytes, required=" << min_mem << " bytes";
-        set_error(TALLY_ERR_INSUFFICIENT_MEMORY, oss.str(), err_out);
+      uint64_t avail = 0;
+      const int32_t known = tally_query_available_memory(&avail);
+      if (!known || avail < min_mem) {
+        char buf[160];
+        if (!known) {
+          std::snprintf(buf, sizeof(buf),
+                        "Unable to determine available memory (required=%llu "
+                        "bytes)",
+                        static_cast<unsigned long long>(min_mem));
+        } else {
+          std::snprintf(buf, sizeof(buf),
+                        "Insufficient available memory: available=%llu bytes, "
+                        "required=%llu bytes",
+                        static_cast<unsigned long long>(avail),
+                        static_cast<unsigned long long>(min_mem));
+        }
+        set_error_cstr(TALLY_ERR_INSUFFICIENT_MEMORY, buf, err_out);
         return nullptr;
       }
     }
 
     ensure_backend_initialized();
 
-    const bool metal_ok = runtime_metal_available();
+    const bool metal_ok = compiled_with_metal() && llama_supports_gpu_offload();
     int32_t ngl = cfg->n_gpu_layers;
     if (ngl < 0) {
       ngl = recommended_gpu_layers();
@@ -583,15 +639,15 @@ tally_engine* tally_engine_create(const tally_config* cfg, char** err_out) {
 
     llama_model_params mparams = llama_model_default_params();
     mparams.n_gpu_layers = ngl;
-    // Never mlock on mobile to avoid OS memory pressure / Jetsam kills.
     mparams.load_mode =
         cfg->use_mmap ? LLAMA_LOAD_MODE_MMAP : LLAMA_LOAD_MODE_NONE;
 
-    llama_model* model = llama_model_load_from_file(cfg->model_path, mparams);
-    if (model == nullptr) {
-      set_error(TALLY_ERR_MODEL_LOAD,
-                std::string("Failed to load GGUF model: ") + cfg->model_path,
-                err_out);
+    UniqueLlamaModel model(llama_model_load_from_file(cfg->model_path, mparams));
+    if (!model) {
+      char buf[256];
+      std::snprintf(buf, sizeof(buf), "Failed to load GGUF model: %.180s",
+                    cfg->model_path);
+      set_error_cstr(TALLY_ERR_MODEL_LOAD, buf, err_out);
       return nullptr;
     }
 
@@ -616,43 +672,43 @@ tally_engine* tally_engine_create(const tally_config* cfg, char** err_out) {
     cparams.op_offload = (ngl > 0);
     cparams.no_perf = true;
 
-    llama_context* ctx = llama_init_from_model(model, cparams);
-    if (ctx == nullptr) {
-      llama_model_free(model);
-      set_error(TALLY_ERR_CONTEXT_INIT, "Failed to initialize llama_context",
-                err_out);
+    UniqueLlamaContext ctx(llama_init_from_model(model.get(), cparams));
+    if (!ctx) {
+      set_error_cstr(TALLY_ERR_CONTEXT_INIT,
+                     "Failed to initialize llama_context", err_out);
       return nullptr;
     }
 
-    auto* engine = new (std::nothrow) tally_engine();
-    if (engine == nullptr) {
-      llama_free(ctx);
-      llama_model_free(model);
-      set_error(TALLY_ERR_INTERNAL, "Out of memory allocating tally_engine",
-                err_out);
+    std::unique_ptr<tally_engine> engine(new (std::nothrow) tally_engine());
+    if (!engine) {
+      set_error_cstr(TALLY_ERR_INTERNAL,
+                     "Out of memory allocating tally_engine", err_out);
       return nullptr;
     }
 
-    engine->model = model;
-    engine->ctx = ctx;
-    engine->vocab = llama_model_get_vocab(model);
-    engine->n_ctx = llama_n_ctx(ctx);
+    engine->vocab = llama_model_get_vocab(model.get());
+    engine->n_ctx = llama_n_ctx(ctx.get());
     engine->n_gpu_layers = ngl;
     engine->backend_name = (ngl > 0 && metal_ok) ? "metal" : "cpu";
-    return engine;
+    engine->model = std::move(model);
+    engine->ctx = std::move(ctx);
+    return engine.release();
   } catch (const std::exception& ex) {
-    set_error(TALLY_ERR_INTERNAL, ex.what(), err_out);
+    set_error_cstr(TALLY_ERR_INTERNAL, ex.what(), err_out);
     return nullptr;
   } catch (...) {
-    set_error(TALLY_ERR_INTERNAL, "Unknown C++ error in tally_engine_create",
-              err_out);
+    set_error_cstr(TALLY_ERR_INTERNAL,
+                   "Unknown C++ error in tally_engine_create", err_out);
     return nullptr;
   }
 }
 
 int32_t tally_engine_set_prefix(tally_engine* handle,
                                 const char* system_prefix_utf8,
+                                size_t system_prefix_len,
                                 const char* prefix_hash_utf8,
+                                size_t prefix_hash_len,
+                                int32_t* cancel_flag_ptr,
                                 tally_prefix_stats* stats_out,
                                 char** err_out) {
   clear_error(err_out);
@@ -660,62 +716,96 @@ int32_t tally_engine_set_prefix(tally_engine* handle,
     *stats_out = tally_prefix_stats{};
   }
   try {
-    if (handle == nullptr || handle->ctx == nullptr ||
-        handle->vocab == nullptr || system_prefix_utf8 == nullptr) {
-      set_error(TALLY_ERR_INVALID_ARG,
-                "tally_engine_set_prefix requires valid handle and prefix",
-                err_out);
+    if (handle == nullptr || !handle->ctx || handle->vocab == nullptr ||
+        (system_prefix_len > 0 && system_prefix_utf8 == nullptr) ||
+        (prefix_hash_len > 0 && prefix_hash_utf8 == nullptr)) {
+      set_error_cstr(TALLY_ERR_INVALID_ARG,
+                     "tally_engine_set_prefix requires valid handle and buffers",
+                     err_out);
+      return TALLY_ERR_INVALID_ARG;
+    }
+    if (contains_nul(system_prefix_utf8, system_prefix_len) ||
+        contains_nul(prefix_hash_utf8, prefix_hash_len)) {
+      set_error_cstr(TALLY_ERR_INVALID_ARG,
+                     "tally_engine_set_prefix rejects embedded NUL bytes",
+                     err_out);
       return TALLY_ERR_INVALID_ARG;
     }
 
     const std::string incoming_hash =
-        prefix_hash_utf8 != nullptr ? std::string(prefix_hash_utf8)
-                                    : std::string();
+        (prefix_hash_utf8 != nullptr && prefix_hash_len > 0)
+            ? std::string(prefix_hash_utf8, prefix_hash_len)
+            : std::string();
+
     if (!incoming_hash.empty() && handle->n_keep > 0 &&
         handle->prefix_hash == incoming_hash) {
       if (stats_out != nullptr) {
         stats_out->prompt_tokens = handle->n_keep;
         stats_out->cache_hit = 1;
+        stats_out->cancelled = 0;
         stats_out->prefill_ms = 0.0;
       }
       return TALLY_OK;
     }
 
+    if (is_cancelled(cancel_flag_ptr)) {
+      if (stats_out != nullptr) {
+        stats_out->cancelled = 1;
+      }
+      set_error_cstr(TALLY_ERR_CANCELLED, "Prefix prefill cancelled", err_out);
+      return TALLY_ERR_CANCELLED;
+    }
+
     const auto t0 = std::chrono::steady_clock::now();
 
-    llama_memory_clear(llama_get_memory(handle->ctx), true);
+    // Invalidate existing KV prefix state before prefilling a new prefix so
+    // any failure or cancellation leaves the engine cleanly unpinned.
+    llama_memory_clear(llama_get_memory(handle->ctx.get()), true);
     handle->n_keep = 0;
     handle->prefix_hash.clear();
     handle->cached_prefix_tokens.clear();
 
+    if (system_prefix_len == 0) {
+      return TALLY_OK;
+    }
+
     std::vector<llama_token> prefix_tokens;
-    const size_t prefix_len = std::strlen(system_prefix_utf8);
-    if (!tokenize_utf8(handle->vocab, system_prefix_utf8, prefix_len,
+    if (!tokenize_utf8(handle->vocab, system_prefix_utf8, system_prefix_len,
                        /*add_special=*/true, /*parse_special=*/true,
                        prefix_tokens, err_out)) {
       return g_last_error_code;
     }
 
     if (prefix_tokens.size() >= handle->n_ctx) {
-      set_error(TALLY_ERR_CONTEXT_OVERFLOW,
-                "System prefix exceeds context window", err_out);
+      set_error_cstr(TALLY_ERR_CONTEXT_OVERFLOW,
+                     "System prefix exceeds context window", err_out);
       return TALLY_ERR_CONTEXT_OVERFLOW;
     }
 
     if (!prefix_tokens.empty()) {
-      llama_batch_ext* batch = llama_batch_ext_init(handle->ctx);
-      if (batch == nullptr) {
-        set_error(TALLY_ERR_INTERNAL, "llama_batch_ext_init failed", err_out);
+      AbortCallbackGuard abort_guard(handle->ctx.get(), cancel_flag_ptr);
+      UniqueLlamaBatch batch(llama_batch_ext_init(handle->ctx.get()));
+      if (!batch) {
+        set_error_cstr(TALLY_ERR_INTERNAL, "llama_batch_ext_init failed",
+                       err_out);
         return TALLY_ERR_INTERNAL;
       }
       bool cancelled = false;
       const int32_t rc = prefill_tokens_chunked(
-          handle->ctx, batch, prefix_tokens, /*start_pos=*/0,
-          /*request_final_logits=*/true, nullptr, cancelled, err_out);
-      llama_batch_ext_free(batch);
+          handle->ctx.get(), batch.get(), prefix_tokens, /*start_pos=*/0,
+          /*request_final_logits=*/true, cancel_flag_ptr, cancelled, err_out);
       if (rc != TALLY_OK) {
-        llama_memory_clear(llama_get_memory(handle->ctx), true);
+        llama_memory_clear(llama_get_memory(handle->ctx.get()), true);
         return rc;
+      }
+      if (cancelled) {
+        llama_memory_clear(llama_get_memory(handle->ctx.get()), true);
+        if (stats_out != nullptr) {
+          stats_out->cancelled = 1;
+        }
+        set_error_cstr(TALLY_ERR_CANCELLED, "Prefix prefill cancelled",
+                       err_out);
+        return TALLY_ERR_CANCELLED;
       }
     }
 
@@ -730,24 +820,39 @@ int32_t tally_engine_set_prefix(tally_engine* handle,
     if (stats_out != nullptr) {
       stats_out->prompt_tokens = handle->n_keep;
       stats_out->cache_hit = 0;
+      stats_out->cancelled = 0;
       stats_out->prefill_ms = elapsed_ms;
     }
     return TALLY_OK;
   } catch (const std::exception& ex) {
-    set_error(TALLY_ERR_INTERNAL, ex.what(), err_out);
+    if (handle != nullptr && handle->ctx) {
+      llama_memory_clear(llama_get_memory(handle->ctx.get()), true);
+      handle->n_keep = 0;
+      handle->prefix_hash.clear();
+      handle->cached_prefix_tokens.clear();
+    }
+    set_error_cstr(TALLY_ERR_INTERNAL, ex.what(), err_out);
     return TALLY_ERR_INTERNAL;
   } catch (...) {
-    set_error(TALLY_ERR_INTERNAL,
-              "Unknown C++ error in tally_engine_set_prefix", err_out);
+    if (handle != nullptr && handle->ctx) {
+      llama_memory_clear(llama_get_memory(handle->ctx.get()), true);
+      handle->n_keep = 0;
+      handle->prefix_hash.clear();
+      handle->cached_prefix_tokens.clear();
+    }
+    set_error_cstr(TALLY_ERR_INTERNAL,
+                   "Unknown C++ error in tally_engine_set_prefix", err_out);
     return TALLY_ERR_INTERNAL;
   }
 }
 
 int32_t tally_engine_generate(tally_engine* handle,
                               const char* user_suffix_utf8,
+                              size_t user_suffix_len,
                               const char* gbnf_grammar_utf8,
+                              size_t gbnf_grammar_len,
                               int32_t max_tokens,
-                              volatile int32_t* cancel_flag_ptr,
+                              int32_t* cancel_flag_ptr,
                               tally_token_callback token_cb,
                               void* user_data,
                               tally_generate_result* result_out,
@@ -757,54 +862,81 @@ int32_t tally_engine_generate(tally_engine* handle,
     *result_out = tally_generate_result{};
   }
   try {
-    if (handle == nullptr || handle->ctx == nullptr ||
-        handle->vocab == nullptr || user_suffix_utf8 == nullptr ||
-        result_out == nullptr) {
-      set_error(TALLY_ERR_INVALID_ARG,
-                "tally_engine_generate requires valid handle, prompt, and "
-                "result_out",
-                err_out);
+    if (handle == nullptr || !handle->ctx || handle->vocab == nullptr ||
+        user_suffix_utf8 == nullptr || user_suffix_len == 0 ||
+        result_out == nullptr ||
+        (gbnf_grammar_len > 0 && gbnf_grammar_utf8 == nullptr)) {
+      set_error_cstr(TALLY_ERR_INVALID_ARG,
+                     "tally_engine_generate requires valid handle, non-empty "
+                     "user_suffix, and result_out",
+                     err_out);
+      return TALLY_ERR_INVALID_ARG;
+    }
+    if (contains_nul(user_suffix_utf8, user_suffix_len) ||
+        contains_nul(gbnf_grammar_utf8, gbnf_grammar_len)) {
+      set_error_cstr(TALLY_ERR_INVALID_ARG,
+                     "tally_engine_generate rejects embedded NUL bytes",
+                     err_out);
       return TALLY_ERR_INVALID_ARG;
     }
 
     const int32_t token_budget = max_tokens > 0 ? max_tokens : 512;
     const auto t_start = std::chrono::steady_clock::now();
 
-    AbortCallbackGuard abort_guard(handle->ctx, cancel_flag_ptr);
+    AbortCallbackGuard abort_guard(handle->ctx.get(), cancel_flag_ptr);
 
-    llama_memory_t mem = llama_get_memory(handle->ctx);
-    llama_batch_ext* batch = llama_batch_ext_init(handle->ctx);
-    if (batch == nullptr) {
-      set_error(TALLY_ERR_INTERNAL, "llama_batch_ext_init failed", err_out);
+    llama_memory_t mem = llama_get_memory(handle->ctx.get());
+    UniqueLlamaBatch batch(llama_batch_ext_init(handle->ctx.get()));
+    if (!batch) {
+      set_error_cstr(TALLY_ERR_INTERNAL, "llama_batch_ext_init failed",
+                     err_out);
       return TALLY_ERR_INTERNAL;
     }
 
-    struct BatchGuard {
-      llama_batch_ext* b;
-      ~BatchGuard() {
-        if (b != nullptr) llama_batch_ext_free(b);
-      }
-    } batch_guard{batch};
+    std::vector<llama_token> suffix_tokens;
+    if (!tokenize_utf8(handle->vocab, user_suffix_utf8, user_suffix_len,
+                       /*add_special=*/(handle->n_keep == 0),
+                       /*parse_special=*/true, suffix_tokens, err_out)) {
+      return g_last_error_code;
+    }
+    if (suffix_tokens.empty()) {
+      set_error_cstr(TALLY_ERR_INVALID_ARG,
+                     "user_suffix tokenized to zero tokens", err_out);
+      return TALLY_ERR_INVALID_ARG;
+    }
+
+    const int32_t total_prompt_tokens =
+        handle->n_keep + static_cast<int32_t>(suffix_tokens.size());
+    if (static_cast<uint32_t>(total_prompt_tokens) >= handle->n_ctx) {
+      char buf[128];
+      std::snprintf(buf, sizeof(buf),
+                    "Prompt exceeds context window (%d >= %u)",
+                    total_prompt_tokens, handle->n_ctx);
+      set_error_cstr(TALLY_ERR_CONTEXT_OVERFLOW, buf, err_out);
+      return TALLY_ERR_CONTEXT_OVERFLOW;
+    }
 
     int32_t cached_prefix_tokens = handle->n_keep;
     if (handle->n_keep > 0) {
-      // Retain pinned system-prompt KV prefix [0, n_keep) and evict prior
-      // user + assistant tokens.
       if (!llama_memory_seq_rm(mem, 0, handle->n_keep, -1)) {
-        // Fallback for non-slicable memory layouts: clear and replay prefix.
         llama_memory_clear(mem, true);
         cached_prefix_tokens = 0;
         if (!handle->cached_prefix_tokens.empty()) {
           bool cancelled = false;
           const int32_t rc = prefill_tokens_chunked(
-              handle->ctx, batch, handle->cached_prefix_tokens, 0,
+              handle->ctx.get(), batch.get(), handle->cached_prefix_tokens, 0,
               /*request_final_logits=*/false, cancel_flag_ptr, cancelled,
               err_out);
           if (rc != TALLY_OK) return rc;
           if (cancelled) {
-            result_out->text = dup_cstr("");
-            result_out->backend_name = dup_cstr(handle->backend_name);
+            if (!populate_result_strings(result_out, "", handle->backend_name,
+                                         err_out)) {
+              return TALLY_ERR_INTERNAL;
+            }
+            result_out->prompt_tokens = total_prompt_tokens;
+            result_out->cached_prefix_tokens = 0;
             result_out->cancelled = 1;
+            result_out->stop_reason = TALLY_STOP_CANCELLED;
             result_out->peak_rss_bytes = query_peak_rss_bytes();
             return TALLY_OK;
           }
@@ -814,43 +946,45 @@ int32_t tally_engine_generate(tally_engine* handle,
       llama_memory_clear(mem, true);
     }
 
-    std::vector<llama_token> suffix_tokens;
-    const size_t suffix_len = std::strlen(user_suffix_utf8);
-    if (!tokenize_utf8(handle->vocab, user_suffix_utf8, suffix_len,
-                       /*add_special=*/(handle->n_keep == 0),
-                       /*parse_special=*/true, suffix_tokens, err_out)) {
-      return g_last_error_code;
+    // Build deterministic sampler chain BEFORE prefill so invalid GBNF fails
+    // fast without wasting prefill compute.
+    llama_sampler_chain_params sparams = llama_sampler_chain_default_params();
+    sparams.no_perf = true;
+    UniqueLlamaSampler sampler(llama_sampler_chain_init(sparams));
+    if (!sampler) {
+      set_error_cstr(TALLY_ERR_INTERNAL, "llama_sampler_chain_init failed",
+                     err_out);
+      return TALLY_ERR_INTERNAL;
     }
 
-    const int32_t total_prompt_tokens =
-        handle->n_keep + static_cast<int32_t>(suffix_tokens.size());
-    if (total_prompt_tokens <= 0) {
-      set_error(TALLY_ERR_INVALID_ARG, "Empty prompt cannot be evaluated",
-                err_out);
-      return TALLY_ERR_INVALID_ARG;
+    if (gbnf_grammar_utf8 != nullptr && gbnf_grammar_len > 0) {
+      std::string grammar_copy(gbnf_grammar_utf8, gbnf_grammar_len);
+      llama_sampler* grammar = llama_sampler_init_grammar(
+          handle->vocab, grammar_copy.c_str(), "root");
+      if (grammar == nullptr) {
+        set_error_cstr(TALLY_ERR_GRAMMAR, "Failed to compile GBNF grammar",
+                       err_out);
+        return TALLY_ERR_GRAMMAR;
+      }
+      llama_sampler_chain_add(sampler.get(), grammar);
     }
-    if (static_cast<uint32_t>(total_prompt_tokens) >= handle->n_ctx) {
-      set_error(TALLY_ERR_CONTEXT_OVERFLOW,
-                "Prompt exceeds context window (" +
-                    std::to_string(total_prompt_tokens) + " >= " +
-                    std::to_string(handle->n_ctx) + ")",
-                err_out);
-      return TALLY_ERR_CONTEXT_OVERFLOW;
-    }
+    llama_sampler_chain_add(sampler.get(), llama_sampler_init_greedy());
 
-    // Prefill user suffix starting right after n_keep.
     bool cancelled = false;
-    if (!suffix_tokens.empty()) {
+    {
       const int32_t rc = prefill_tokens_chunked(
-          handle->ctx, batch, suffix_tokens, handle->n_keep,
+          handle->ctx.get(), batch.get(), suffix_tokens, handle->n_keep,
           /*request_final_logits=*/true, cancel_flag_ptr, cancelled, err_out);
       if (rc != TALLY_OK) return rc;
       if (cancelled) {
-        result_out->text = dup_cstr("");
-        result_out->backend_name = dup_cstr(handle->backend_name);
+        if (!populate_result_strings(result_out, "", handle->backend_name,
+                                     err_out)) {
+          return TALLY_ERR_INTERNAL;
+        }
         result_out->prompt_tokens = total_prompt_tokens;
         result_out->cached_prefix_tokens = cached_prefix_tokens;
         result_out->cancelled = 1;
+        result_out->stop_reason = TALLY_STOP_CANCELLED;
         result_out->peak_rss_bytes = query_peak_rss_bytes();
         return TALLY_OK;
       }
@@ -861,32 +995,6 @@ int32_t tally_engine_generate(tally_engine* handle,
         std::chrono::duration<double, std::milli>(t_prefill_end - t_start)
             .count();
 
-    // Deterministic sampler chain: optional GBNF grammar -> greedy (temp=0).
-    llama_sampler_chain_params sparams = llama_sampler_chain_default_params();
-    sparams.no_perf = true;
-    llama_sampler* sampler = llama_sampler_chain_init(sparams);
-    if (sampler == nullptr) {
-      set_error(TALLY_ERR_INTERNAL, "llama_sampler_chain_init failed", err_out);
-      return TALLY_ERR_INTERNAL;
-    }
-    struct SamplerGuard {
-      llama_sampler* s;
-      ~SamplerGuard() {
-        if (s != nullptr) llama_sampler_free(s);
-      }
-    } sampler_guard{sampler};
-
-    if (gbnf_grammar_utf8 != nullptr && gbnf_grammar_utf8[0] != '\0') {
-      llama_sampler* grammar =
-          llama_sampler_init_grammar(handle->vocab, gbnf_grammar_utf8, "root");
-      if (grammar == nullptr) {
-        set_error(TALLY_ERR_GRAMMAR, "Failed to compile GBNF grammar", err_out);
-        return TALLY_ERR_GRAMMAR;
-      }
-      llama_sampler_chain_add(sampler, grammar);
-    }
-    llama_sampler_chain_add(sampler, llama_sampler_init_greedy());
-
     std::string generated_utf8;
     std::string pending_utf8;
     std::string flushed_utf8;
@@ -896,17 +1004,22 @@ int32_t tally_engine_generate(tally_engine* handle,
     int32_t generated_tokens = 0;
     double ttft_ms = prefill_ms;
     bool got_first_token = false;
+    tally_stop_reason stop_reason = TALLY_STOP_MAX_TOKENS;
 
-    const int32_t max_new_tokens = std::min<int32_t>(
-        token_budget, static_cast<int32_t>(handle->n_ctx) - cur_pos);
+    const int32_t ctx_remaining =
+        static_cast<int32_t>(handle->n_ctx) - cur_pos;
+    const int32_t max_new_tokens = std::min<int32_t>(token_budget, ctx_remaining);
+    const bool limited_by_context = (ctx_remaining <= token_budget);
 
     for (int32_t step = 0; step < max_new_tokens; ++step) {
       if (is_cancelled(cancel_flag_ptr)) {
         cancelled = true;
+        stop_reason = TALLY_STOP_CANCELLED;
         break;
       }
 
-      const llama_token tok = llama_sampler_sample(sampler, handle->ctx, -1);
+      const llama_token tok =
+          llama_sampler_sample(sampler.get(), handle->ctx.get(), -1);
       if (!got_first_token) {
         got_first_token = true;
         const auto t_first = std::chrono::steady_clock::now();
@@ -916,6 +1029,7 @@ int32_t tally_engine_generate(tally_engine* handle,
       }
 
       if (llama_vocab_is_eog(handle->vocab, tok)) {
+        stop_reason = TALLY_STOP_EOG;
         break;
       }
 
@@ -930,11 +1044,12 @@ int32_t tally_engine_generate(tally_engine* handle,
       }
       if (piece_len > 0) {
         pending_utf8.append(piece_buf.data(), static_cast<size_t>(piece_len));
-        flush_complete_utf8(pending_utf8, flushed_utf8);
+        tally_utf8::flush_streaming_utf8(pending_utf8, flushed_utf8,
+                                         /*is_final=*/false);
         if (!flushed_utf8.empty()) {
           generated_utf8.append(flushed_utf8);
           if (token_cb != nullptr) {
-            token_cb(flushed_utf8.c_str(), user_data);
+            token_cb(flushed_utf8.data(), flushed_utf8.size(), user_data);
           }
         }
       }
@@ -943,43 +1058,53 @@ int32_t tally_engine_generate(tally_engine* handle,
 
       if (is_cancelled(cancel_flag_ptr)) {
         cancelled = true;
+        stop_reason = TALLY_STOP_CANCELLED;
         break;
       }
 
       if (step + 1 >= max_new_tokens) {
+        // Distinguish hitting the requested token budget from running out of
+        // n_ctx slots before EOG.
+        stop_reason = limited_by_context ? TALLY_STOP_CONTEXT_FULL
+                                         : TALLY_STOP_MAX_TOKENS;
         break;
       }
 
-      llama_batch_ext_clear(batch);
-      const int32_t idx = llama_batch_ext_add_token(batch, 0, tok);
+      llama_batch_ext_clear(batch.get());
+      const int32_t idx = llama_batch_ext_add_token(batch.get(), 0, tok);
       if (idx < 0) {
-        set_error(TALLY_ERR_DECODE, "llama_batch_ext_add_token failed",
-                  err_out);
+        set_error_cstr(TALLY_ERR_DECODE, "llama_batch_ext_add_token failed",
+                       err_out);
         return TALLY_ERR_DECODE;
       }
       const llama_pos pos = cur_pos++;
-      llama_batch_ext_set_pos(batch, idx, &pos);
-      llama_batch_ext_set_output_logits(batch, idx, true);
+      llama_batch_ext_set_pos(batch.get(), idx, &pos);
+      llama_batch_ext_set_output_logits(batch.get(), idx, true);
 
-      const int32_t rc =
-          llama_process(handle->ctx, LLAMA_PROCESS_TYPE_DECODE, batch);
+      const int32_t rc = llama_process(handle->ctx.get(),
+                                       LLAMA_PROCESS_TYPE_DECODE, batch.get());
       if (rc == 2 || is_cancelled(cancel_flag_ptr)) {
         cancelled = true;
+        stop_reason = TALLY_STOP_CANCELLED;
         break;
       }
       if (rc != 0) {
-        set_error(TALLY_ERR_DECODE,
-                  "llama_process decode failed with code " + std::to_string(rc),
-                  err_out);
+        char buf[96];
+        std::snprintf(buf, sizeof(buf),
+                      "llama_process decode failed with code %d", rc);
+        set_error_cstr(TALLY_ERR_DECODE, buf, err_out);
         return TALLY_ERR_DECODE;
       }
     }
 
     if (!pending_utf8.empty()) {
-      // Flush any trailing incomplete UTF-8 sequence safely as U+FFFD.
-      generated_utf8.append("\xEF\xBF\xBD");
-      if (token_cb != nullptr && !cancelled) {
-        token_cb("\xEF\xBF\xBD", user_data);
+      tally_utf8::flush_streaming_utf8(pending_utf8, flushed_utf8,
+                                       /*is_final=*/true);
+      if (!flushed_utf8.empty()) {
+        generated_utf8.append(flushed_utf8);
+        if (token_cb != nullptr && !cancelled) {
+          token_cb(flushed_utf8.data(), flushed_utf8.size(), user_data);
+        }
       }
     }
 
@@ -988,8 +1113,10 @@ int32_t tally_engine_generate(tally_engine* handle,
         std::chrono::duration<double, std::milli>(t_end - t_prefill_end)
             .count();
 
-    result_out->text = dup_cstr(generated_utf8);
-    result_out->backend_name = dup_cstr(handle->backend_name);
+    if (!populate_result_strings(result_out, generated_utf8,
+                                 handle->backend_name, err_out)) {
+      return TALLY_ERR_INTERNAL;
+    }
     result_out->ttft_ms = ttft_ms;
     result_out->prefill_ms = prefill_ms;
     result_out->decode_ms = decode_ms;
@@ -997,14 +1124,17 @@ int32_t tally_engine_generate(tally_engine* handle,
     result_out->cached_prefix_tokens = cached_prefix_tokens;
     result_out->generated_tokens = generated_tokens;
     result_out->cancelled = cancelled ? 1 : 0;
+    result_out->stop_reason = static_cast<int32_t>(stop_reason);
     result_out->peak_rss_bytes = query_peak_rss_bytes();
     return TALLY_OK;
   } catch (const std::exception& ex) {
-    set_error(TALLY_ERR_INTERNAL, ex.what(), err_out);
+    tally_result_free(result_out);
+    set_error_cstr(TALLY_ERR_INTERNAL, ex.what(), err_out);
     return TALLY_ERR_INTERNAL;
   } catch (...) {
-    set_error(TALLY_ERR_INTERNAL, "Unknown C++ error in tally_engine_generate",
-              err_out);
+    tally_result_free(result_out);
+    set_error_cstr(TALLY_ERR_INTERNAL,
+                   "Unknown C++ error in tally_engine_generate", err_out);
     return TALLY_ERR_INTERNAL;
   }
 }
@@ -1012,8 +1142,8 @@ int32_t tally_engine_generate(tally_engine* handle,
 void tally_engine_clear_kv(tally_engine* handle) {
   if (handle == nullptr) return;
   try {
-    if (handle->ctx != nullptr) {
-      llama_memory_clear(llama_get_memory(handle->ctx), true);
+    if (handle->ctx) {
+      llama_memory_clear(llama_get_memory(handle->ctx.get()), true);
     }
     handle->n_keep = 0;
     handle->prefix_hash.clear();

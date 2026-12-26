@@ -30,6 +30,26 @@ enum TallyErrorCode {
   }
 }
 
+/// Termination reason reported by `tally_engine_generate()`.
+enum TallyStopReason {
+  none(0),
+  eog(1),
+  maxTokens(2),
+  contextFull(3),
+  cancelled(4);
+
+  const TallyStopReason(this.code);
+
+  final int code;
+
+  static TallyStopReason fromCode(int code) {
+    for (final value in values) {
+      if (value.code == code) return value;
+    }
+    return TallyStopReason.none;
+  }
+}
+
 /// Exception thrown by native FFI calls or worker lifecycle guards.
 class TallyNativeException implements Exception {
   const TallyNativeException(this.code, this.message);
@@ -67,18 +87,9 @@ class TallyEngineConfig {
   final int nCtx;
   final int nBatch;
   final int nUbatch;
-
-  /// `0` lets the native bridge pick platform-tuned decode threads (Apple
-  /// Silicon P-cores on iOS).
   final int nThreads;
-
-  /// `0` lets the native bridge pick platform-tuned batch/prefill threads.
   final int nThreadsBatch;
-
-  /// `-1` lets the native bridge auto-select (`99` on iOS Metal devices, `0` on
-  /// iOS Simulator and Android/Linux CPU).
   final int nGpuLayers;
-
   final bool kvCacheQ8;
   final bool flashAttn;
   final bool useMmap;
@@ -123,16 +134,19 @@ class TallyPrefixStats {
     required this.promptTokens,
     required this.cacheHit,
     required this.prefillMs,
+    this.cancelled = false,
   });
 
   final int promptTokens;
   final bool cacheHit;
   final double prefillMs;
+  final bool cancelled;
 
   Map<String, Object?> toMap() => <String, Object?>{
     'promptTokens': promptTokens,
     'cacheHit': cacheHit,
     'prefillMs': prefillMs,
+    'cancelled': cancelled,
   };
 
   factory TallyPrefixStats.fromMap(Map<Object?, Object?> map) =>
@@ -140,6 +154,7 @@ class TallyPrefixStats {
         promptTokens: map['promptTokens'] as int? ?? 0,
         cacheHit: map['cacheHit'] as bool? ?? false,
         prefillMs: (map['prefillMs'] as num?)?.toDouble() ?? 0.0,
+        cancelled: map['cancelled'] as bool? ?? false,
       );
 }
 
@@ -157,6 +172,7 @@ class TallyGenerationResult {
     required this.generatedTokens,
     required this.cancelled,
     required this.peakRssBytes,
+    this.stopReason = TallyStopReason.eog,
   });
 
   final String text;
@@ -169,6 +185,7 @@ class TallyGenerationResult {
   final int generatedTokens;
   final bool cancelled;
   final int peakRssBytes;
+  final TallyStopReason stopReason;
 
   double get totalLatencyMs => prefillMs + decodeMs;
 
@@ -183,6 +200,7 @@ class TallyGenerationResult {
     'generatedTokens': generatedTokens,
     'cancelled': cancelled,
     'peakRssBytes': peakRssBytes,
+    'stopReason': stopReason.code,
   };
 
   factory TallyGenerationResult.fromMap(Map<Object?, Object?> map) =>
@@ -197,6 +215,29 @@ class TallyGenerationResult {
         generatedTokens: map['generatedTokens'] as int? ?? 0,
         cancelled: map['cancelled'] as bool? ?? false,
         peakRssBytes: map['peakRssBytes'] as int? ?? 0,
+        stopReason: TallyStopReason.fromCode(
+          map['stopReason'] as int? ?? TallyStopReason.eog.code,
+        ),
+      );
+}
+
+/// Result of a lightweight OS available-memory probe.
+@immutable
+class TallyMemoryQueryResult {
+  const TallyMemoryQueryResult({required this.known, required this.bytes});
+
+  final bool known;
+  final int bytes;
+
+  Map<String, Object?> toMap() => <String, Object?>{
+    'known': known,
+    'bytes': bytes,
+  };
+
+  factory TallyMemoryQueryResult.fromMap(Map<Object?, Object?> map) =>
+      TallyMemoryQueryResult(
+        known: map['known'] as bool? ?? false,
+        bytes: map['bytes'] as int? ?? 0,
       );
 }
 
@@ -216,6 +257,7 @@ class TallyRuntimeInfo {
     required this.recommendedThreadsBatch,
     required this.recommendedGpuLayers,
     required this.llamaCppTag,
+    this.availableMemoryKnown = true,
   });
 
   final int abiVersion;
@@ -225,6 +267,7 @@ class TallyRuntimeInfo {
   final bool flashAttnSupported;
   final bool kvQ8Supported;
   final bool isSimulator;
+  final bool availableMemoryKnown;
   final int availableMemoryBytes;
   final int recommendedThreads;
   final int recommendedThreadsBatch;
@@ -241,6 +284,7 @@ class TallyRuntimeInfo {
       flashAttnSupported: decoded['flash_attn_supported'] as bool? ?? false,
       kvQ8Supported: decoded['kv_q8_supported'] as bool? ?? false,
       isSimulator: decoded['is_simulator'] as bool? ?? false,
+      availableMemoryKnown: decoded['available_memory_known'] as bool? ?? true,
       availableMemoryBytes:
           (decoded['available_memory_bytes'] as num?)?.toInt() ?? 0,
       recommendedThreads:
@@ -261,6 +305,7 @@ class TallyRuntimeInfo {
     'flashAttnSupported': flashAttnSupported,
     'kvQ8Supported': kvQ8Supported,
     'isSimulator': isSimulator,
+    'availableMemoryKnown': availableMemoryKnown,
     'availableMemoryBytes': availableMemoryBytes,
     'recommendedThreads': recommendedThreads,
     'recommendedThreadsBatch': recommendedThreadsBatch,
@@ -277,6 +322,7 @@ class TallyRuntimeInfo {
         flashAttnSupported: map['flashAttnSupported'] as bool? ?? false,
         kvQ8Supported: map['kvQ8Supported'] as bool? ?? false,
         isSimulator: map['isSimulator'] as bool? ?? false,
+        availableMemoryKnown: map['availableMemoryKnown'] as bool? ?? true,
         availableMemoryBytes: map['availableMemoryBytes'] as int? ?? 0,
         recommendedThreads: map['recommendedThreads'] as int? ?? 2,
         recommendedThreadsBatch: map['recommendedThreadsBatch'] as int? ?? 4,

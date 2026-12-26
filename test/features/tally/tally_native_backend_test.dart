@@ -1,15 +1,20 @@
 import 'dart:async';
 import 'dart:ffi';
 
+import 'package:decimal/decimal.dart';
 import 'package:fake_async/fake_async.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tally_llm/tally_llm.dart';
+import 'package:zhang_app/data/models/account.dart';
+import 'package:zhang_app/data/models/amount.dart';
 import 'package:zhang_app/features/tally/tally.dart';
+import 'package:zhang_app/features/transaction_new/create_intent.dart';
 
 /// Top-level fake native API factory that runs inside a real background
-/// `Isolate` to exercise `IsolateTallyWorkerClient`, native `Pointer<Int32>`
-/// atomic cancellation flags, streaming token ports, and lifecycle isolation.
+/// `Isolate` to exercise `IsolateTallyWorkerClient`, cancel-flag ownership,
+/// atomic prefix+generate reconciliation, streaming token ports, and lifecycle
+/// isolation.
 TallyNativeApi _createIsolateFakeApi(String? mode) =>
     _IsolateFakeNativeApi(mode: mode ?? 'normal');
 
@@ -27,8 +32,40 @@ class _IsolateFakeNativeApi implements TallyNativeApi {
   int lastErrorCode() => TallyErrorCode.ok.code;
 
   @override
-  int availableMemoryBytes() =>
-      mode == 'low_mem' ? 200 * 1024 * 1024 : 2 * 1024 * 1024 * 1024;
+  void setCancelFlag(int address, int value) {
+    if (address == 0) return;
+    Pointer<Int32>.fromAddress(address).value = value;
+  }
+
+  @override
+  int getCancelFlag(int address) {
+    if (address == 0) return 0;
+    return Pointer<Int32>.fromAddress(address).value;
+  }
+
+  @override
+  TallyMemoryQueryResult queryAvailableMemory() => switch (mode) {
+    'mem_zero' => const TallyMemoryQueryResult(known: true, bytes: 0),
+    'mem_449' => const TallyMemoryQueryResult(
+      known: true,
+      bytes: 449 * 1024 * 1024,
+    ),
+    'mem_450' => const TallyMemoryQueryResult(
+      known: true,
+      bytes: 450 * 1024 * 1024,
+    ),
+    'mem_unknown' => const TallyMemoryQueryResult(known: false, bytes: 0),
+    _ => const TallyMemoryQueryResult(
+      known: true,
+      bytes: 2 * 1024 * 1024 * 1024,
+    ),
+  };
+
+  @override
+  int availableMemoryBytes() {
+    final q = queryAvailableMemory();
+    return q.known ? q.bytes : 0;
+  }
 
   @override
   TallyRuntimeInfo runtimeInfo() {
@@ -38,6 +75,7 @@ class _IsolateFakeNativeApi implements TallyNativeApi {
         'libtally_llm.so unavailable on armeabi-v7a',
       );
     }
+    final mem = queryAvailableMemory();
     return TallyRuntimeInfo(
       abiVersion: kTallyExpectedAbiVersion,
       backendName: 'metal',
@@ -46,7 +84,8 @@ class _IsolateFakeNativeApi implements TallyNativeApi {
       flashAttnSupported: true,
       kvQ8Supported: true,
       isSimulator: false,
-      availableMemoryBytes: availableMemoryBytes(),
+      availableMemoryKnown: mem.known,
+      availableMemoryBytes: mem.bytes,
       recommendedThreads: 2,
       recommendedThreadsBatch: 4,
       recommendedGpuLayers: 99,
@@ -65,11 +104,18 @@ class _IsolateFakeNativeApi implements TallyNativeApi {
         'Unsupported ABI',
       );
     }
-    if (config.minAvailableMemoryBytes > availableMemoryBytes()) {
-      throw const TallyNativeException(
-        TallyErrorCode.insufficientMemory,
-        'Insufficient available memory',
-      );
+    if (mode == 'slow_load') {
+      final sw = Stopwatch()..start();
+      while (sw.elapsedMilliseconds < 120) {}
+    }
+    if (config.minAvailableMemoryBytes > 0) {
+      final mem = queryAvailableMemory();
+      if (!mem.known || mem.bytes < config.minAvailableMemoryBytes) {
+        throw const TallyNativeException(
+          TallyErrorCode.insufficientMemory,
+          'Insufficient available memory',
+        );
+      }
     }
     final handle = _nextHandle++;
     _engines[handle] = _FakeEngineState();
@@ -80,17 +126,60 @@ class _IsolateFakeNativeApi implements TallyNativeApi {
   TallyPrefixStats setPrefix(
     int handle,
     String systemPrefix,
-    String prefixHash,
-  ) {
+    String prefixHash, {
+    int cancelFlagAddress = 0,
+  }) {
     final engine = _engines[handle]!;
-    if (engine.prefixHash == prefixHash && engine.nKeep > 0) {
+    if (prefixHash.isNotEmpty &&
+        engine.prefixHash == prefixHash &&
+        engine.nKeep > 0) {
       return TallyPrefixStats(
         promptTokens: engine.nKeep,
         cacheHit: true,
         prefillMs: 0.0,
       );
     }
+
+    if (mode == 'slow_warmup') {
+      final sw = Stopwatch()..start();
+      while (sw.elapsedMilliseconds < 120) {
+        if (getCancelFlag(cancelFlagAddress) != 0) {
+          engine.prefixHash = null;
+          engine.pinnedPrefix = '';
+          engine.nKeep = 0;
+          return const TallyPrefixStats(
+            promptTokens: 0,
+            cacheHit: false,
+            prefillMs: 0.0,
+            cancelled: true,
+          );
+        }
+      }
+    }
+
+    // Mirror C++ invalidation-before-prefill so overflow leaves KV empty.
+    engine.prefixHash = null;
+    engine.pinnedPrefix = '';
+    engine.nKeep = 0;
+
+    if (systemPrefix.contains('OVERFLOW')) {
+      throw const TallyNativeException(
+        TallyErrorCode.contextOverflow,
+        'System prefix exceeds context window',
+      );
+    }
+
+    if (getCancelFlag(cancelFlagAddress) != 0) {
+      return const TallyPrefixStats(
+        promptTokens: 0,
+        cacheHit: false,
+        prefillMs: 0.0,
+        cancelled: true,
+      );
+    }
+
     engine.prefixHash = prefixHash;
+    engine.pinnedPrefix = systemPrefix;
     engine.nKeep = systemPrefix.length ~/ 4 + 1;
     return TallyPrefixStats(
       promptTokens: engine.nKeep,
@@ -109,9 +198,64 @@ class _IsolateFakeNativeApi implements TallyNativeApi {
     void Function(String chunk)? onToken,
   }) {
     final engine = _engines[handle]!;
-    final cancelPtr = cancelFlagAddress != 0
-        ? Pointer<Int32>.fromAddress(cancelFlagAddress)
-        : null;
+
+    if (mode == 'delayed_ignore_cancel') {
+      // Simulates a blocked native call that ignores cancel briefly (longer
+      // than a short test disposeTimeout) and reads cancelFlagAddress at the
+      // very end to prove the main isolate did NOT free it prematurely.
+      final sw = Stopwatch()..start();
+      while (sw.elapsedMilliseconds < 250) {}
+      final flagAtEnd = getCancelFlag(cancelFlagAddress);
+      return TallyGenerationResult(
+        text: 'flag=$flagAtEnd',
+        backendName: 'metal',
+        ttftMs: 1.0,
+        prefillMs: 1.0,
+        decodeMs: 250.0,
+        promptTokens: 8,
+        cachedPrefixTokens: engine.nKeep,
+        generatedTokens: 1,
+        cancelled: flagAtEnd != 0,
+        peakRssBytes: 128 * 1024 * 1024,
+        stopReason: flagAtEnd != 0
+            ? TallyStopReason.cancelled
+            : TallyStopReason.eog,
+      );
+    }
+
+    if (mode == 'echo_prefix') {
+      final text = 'PREFIX=${engine.pinnedPrefix}|SUFFIX=$userSuffix';
+      onToken?.call(text);
+      return TallyGenerationResult(
+        text: text,
+        backendName: 'metal',
+        ttftMs: 10.0,
+        prefillMs: 10.0,
+        decodeMs: 5.0,
+        promptTokens: engine.nKeep + userSuffix.length ~/ 4,
+        cachedPrefixTokens: engine.nKeep,
+        generatedTokens: 4,
+        cancelled: false,
+        peakRssBytes: 256 * 1024 * 1024,
+        stopReason: TallyStopReason.eog,
+      );
+    }
+
+    if (mode == 'context_full') {
+      return const TallyGenerationResult(
+        text: '{"date":"2026-',
+        backendName: 'metal',
+        ttftMs: 10.0,
+        prefillMs: 10.0,
+        decodeMs: 5.0,
+        promptTokens: 2047,
+        cachedPrefixTokens: 0,
+        generatedTokens: 1,
+        cancelled: false,
+        peakRssBytes: 256 * 1024 * 1024,
+        stopReason: TallyStopReason.contextFull,
+      );
+    }
 
     final chunks = mode == 'slow_cancel'
         ? List<String>.generate(200, (i) => 'tok$i ')
@@ -122,16 +266,14 @@ class _IsolateFakeNativeApi implements TallyNativeApi {
     var cancelled = false;
 
     for (final chunk in chunks) {
-      if (cancelPtr != null && cancelPtr.value != 0) {
+      if (getCancelFlag(cancelFlagAddress) != 0) {
         cancelled = true;
         break;
       }
       if (mode == 'slow_cancel') {
-        // Busy-wait briefly (~10ms) inside the background isolate while
-        // polling the shared native atomic cancel flag.
         final sw = Stopwatch()..start();
         while (sw.elapsedMilliseconds < 10) {
-          if (cancelPtr != null && cancelPtr.value != 0) {
+          if (getCancelFlag(cancelFlagAddress) != 0) {
             cancelled = true;
             break;
           }
@@ -154,6 +296,7 @@ class _IsolateFakeNativeApi implements TallyNativeApi {
       generatedTokens: generated,
       cancelled: cancelled,
       peakRssBytes: 512 * 1024 * 1024,
+      stopReason: cancelled ? TallyStopReason.cancelled : TallyStopReason.eog,
     );
   }
 
@@ -162,19 +305,146 @@ class _IsolateFakeNativeApi implements TallyNativeApi {
     final engine = _engines[handle];
     if (engine != null) {
       engine.prefixHash = null;
+      engine.pinnedPrefix = '';
       engine.nKeep = 0;
     }
   }
 
   @override
   void destroyEngine(int handle) {
+    if (mode == 'slow_unload') {
+      final sw = Stopwatch()..start();
+      while (sw.elapsedMilliseconds < 120) {}
+    }
     _engines.remove(handle);
   }
 }
 
 class _FakeEngineState {
   String? prefixHash;
+  String pinnedPrefix = '';
   int nKeep = 0;
+}
+
+class _FakeBackgroundTaskBridge implements TallyBackgroundTaskBridge {
+  _FakeBackgroundTaskBridge({this.grant = true});
+
+  bool grant;
+  int beginCount = 0;
+  int endCount = 0;
+  VoidCallback? _onExpired;
+
+  void triggerExpiration() {
+    final cb = _onExpired;
+    _onExpired = null;
+    cb?.call();
+  }
+
+  @override
+  Future<bool> beginBackgroundTask({required VoidCallback onExpired}) async {
+    beginCount++;
+    if (!grant) return false;
+    _onExpired = onExpired;
+    return true;
+  }
+
+  @override
+  Future<void> endBackgroundTask() async {
+    endCount++;
+    _onExpired = null;
+  }
+}
+
+/// Deterministic in-process executor for `FakeAsync` timer tests.
+class _SyncTimerExecutor implements TallyRuntimeExecutor {
+  _SyncTimerExecutor({this.failWarmUp = false, this.warmUpCompleter});
+
+  bool failWarmUp;
+  Completer<TallyPrefixStats>? warmUpCompleter;
+  int unloadCount = 0;
+
+  @override
+  Future<TallyMemoryQueryResult> queryAvailableMemory() async =>
+      const TallyMemoryQueryResult(known: true, bytes: 2 * 1024 * 1024 * 1024);
+
+  @override
+  Future<TallyRuntimeInfo> runtimeInfo() async => const TallyRuntimeInfo(
+    abiVersion: kTallyExpectedAbiVersion,
+    backendName: 'metal',
+    archAbi: 'arm64-v8a',
+    metalSupported: true,
+    flashAttnSupported: true,
+    kvQ8Supported: true,
+    isSimulator: false,
+    availableMemoryBytes: 2 * 1024 * 1024 * 1024,
+    recommendedThreads: 2,
+    recommendedThreadsBatch: 4,
+    recommendedGpuLayers: 99,
+    llamaCppTag: 'b13718',
+  );
+
+  @override
+  Future<int> availableMemoryBytes() async => 2 * 1024 * 1024 * 1024;
+
+  @override
+  Future<void> load(TallyEngineConfig config) async {}
+
+  @override
+  Future<TallyPrefixStats> setPrefix(
+    String systemPrefix,
+    String prefixHash,
+  ) async {
+    if (warmUpCompleter != null) {
+      return warmUpCompleter!.future;
+    }
+    if (failWarmUp) {
+      throw const TallyNativeException(
+        TallyErrorCode.contextOverflow,
+        'Prefix too long',
+      );
+    }
+    return const TallyPrefixStats(
+      promptTokens: 32,
+      cacheHit: false,
+      prefillMs: 5.0,
+    );
+  }
+
+  @override
+  Future<TallyGenerationResult> infer({
+    required String systemPrefix,
+    required String prefixHash,
+    required String userSuffix,
+    String? gbnfGrammar,
+    required int maxTokens,
+    void Function(String token)? onToken,
+  }) async => const TallyGenerationResult(
+    text: '',
+    backendName: 'metal',
+    ttftMs: 1.0,
+    prefillMs: 1.0,
+    decodeMs: 1.0,
+    promptTokens: 10,
+    cachedPrefixTokens: 0,
+    generatedTokens: 0,
+    cancelled: true,
+    peakRssBytes: 0,
+    stopReason: TallyStopReason.cancelled,
+  );
+
+  @override
+  Future<void> cancel() async {}
+
+  @override
+  Future<void> clearKv() async {}
+
+  @override
+  Future<void> unload() async {
+    unloadCount++;
+  }
+
+  @override
+  Future<void> dispose() async {}
 }
 
 void main() {
@@ -188,20 +458,42 @@ void main() {
         maxTokens: 128,
       );
 
+  /// Helper enforcing teardown order: unload backend first, then dispose
+  /// injected worker and assert clean exit with zero leaked cancel flags.
+  (IsolateTallyWorkerClient, NativeTallyBackend) createManagedWorkerBackend({
+    required String mode,
+    TallyEngineConfig Function()? configProvider,
+    TallyCircuitBreakerStore? store,
+    Duration disposeTimeout = const Duration(seconds: 5),
+  }) {
+    final worker = IsolateTallyWorkerClient(
+      libraryPath: mode,
+      apiFactory: _createIsolateFakeApi,
+      disposeTimeout: disposeTimeout,
+    );
+    final backend = NativeTallyBackend(
+      configProvider:
+          configProvider ??
+          () => const TallyEngineConfig(modelPath: '/tmp/tally.gguf'),
+      executor: worker,
+      circuitBreakerStore: store,
+    );
+    addTearDown(() async {
+      await backend.unload();
+      await backend.dispose();
+      await worker.dispose();
+      expect(worker.hasExited, isTrue);
+      expect(worker.ownedCancelFlagCount, 0);
+    });
+    return (worker, backend);
+  }
+
   group('NativeTallyBackend with real background Worker Isolate', () {
     test(
       'warmUp pins prefix idempotently, infer streams tokens with telemetry, '
       'clearKvCache evicts prefix, and unload releases engine',
       () async {
-        final backend = NativeTallyBackend(
-          configProvider: () =>
-              const TallyEngineConfig(modelPath: '/tmp/tally.gguf'),
-          executor: IsolateTallyWorkerClient(
-            libraryPath: 'normal',
-            apiFactory: _createIsolateFakeApi,
-          ),
-        );
-        addTearDown(backend.dispose);
+        final (_, backend) = createManagedWorkerBackend(mode: 'normal');
 
         expect(backend.status, TallyBackendStatus.unloaded);
 
@@ -211,22 +503,20 @@ void main() {
         expect(info.recommendedGpuLayers, 99);
         expect(backend.capabilities.backendName, 'metal');
 
-        // First warmUp prefills system prompt.
         final w1 = await backend.warmUp(
           '<|im_start|>system\nLedger A<|im_end|>\n',
         );
         expect(backend.status, TallyBackendStatus.ready);
         expect(w1.cacheHit, isFalse);
+        expect(w1.cancelled, isFalse);
         expect(w1.promptTokens, greaterThan(0));
 
-        // Second warmUp with identical prefix hits cache with zero latency.
         final w2 = await backend.warmUp(
           '<|im_start|>system\nLedger A<|im_end|>\n',
         );
         expect(w2.cacheHit, isTrue);
         expect(w2.latencyMs, 0.0);
 
-        // Infer streams tokens and reports prefix cache hit + telemetry.
         final streamed = <String>[];
         final req = buildRequest('Ledger A', 'Coffee 32 CNY');
         final res = await backend.infer(req, onToken: streamed.add);
@@ -239,15 +529,13 @@ void main() {
         expect(backend.lastTelemetry?.peakRssBytes, 512 * 1024 * 1024);
         expect(backend.status, TallyBackendStatus.ready);
 
-        // Switching ledger profiles clears KV cache so next warmUp re-prefills.
         await backend.clearKvCache();
-        expect(backend.pinnedPrefixHash, isNull);
+        expect(backend.lastTelemetry, isNull);
         final w3 = await backend.warmUp(
           '<|im_start|>system\nLedger A<|im_end|>\n',
         );
         expect(w3.cacheHit, isFalse);
 
-        // Unload releases engine and transitions to unloaded; reload works.
         await backend.unload();
         expect(backend.status, TallyBackendStatus.unloaded);
         final res2 = await backend.infer(req);
@@ -256,19 +544,200 @@ void main() {
       },
     );
 
+    test('A -> overflow B -> A re-prefills A and concurrent warmUp(B) + '
+        'infer(A) always runs A against A prefix, empty prefix clears KV', () async {
+      final (_, backend) = createManagedWorkerBackend(mode: 'echo_prefix');
+
+      final reqA = buildRequest('LEDGER_A', 'coffee 10');
+      final wA = await backend.warmUp(
+        reqA.prompt.systemPrefix,
+        prefixHash: reqA.prompt.systemPrefixHash,
+      );
+      expect(wA.cacheHit, isFalse);
+
+      // Overflowing prefix B clears KV in native engine.
+      await expectLater(
+        backend.warmUp('OVERFLOW_LEDGER_B', prefixHash: 'hash-overflow'),
+        throwsA(
+          isA<TallyNativeException>().having(
+            (e) => e.code,
+            'code',
+            TallyErrorCode.contextOverflow,
+          ),
+        ),
+      );
+
+      // Next infer(A) must re-prefill LEDGER_A rather than hitting stale cache.
+      final resAfterOverflow = await backend.infer(reqA);
+      expect(resAfterOverflow.cancelled, isFalse);
+      expect(
+        resAfterOverflow.rawOutput,
+        contains('PREFIX=${reqA.prompt.systemPrefix}'),
+      );
+
+      // Concurrent warmUp(B) queued right before infer(A) must NEVER feed B's
+      // prefix to infer(A).
+      final reqB = buildRequest('LEDGER_B', 'lunch 25');
+      final warmBFuture = backend.warmUp(
+        reqB.prompt.systemPrefix,
+        prefixHash: reqB.prompt.systemPrefixHash,
+      );
+      final inferAFuture = backend.infer(reqA);
+      await warmBFuture;
+      final resA = await inferAFuture;
+      expect(resA.cancelled, isFalse);
+      expect(resA.rawOutput, contains('PREFIX=${reqA.prompt.systemPrefix}'));
+      expect(resA.rawOutput, isNot(contains('LEDGER_B')));
+
+      // Empty systemPrefix explicitly clears KV so LEDGER_A is not reused.
+      final emptyPrefixReq = TallyInferenceRequest(
+        prompt: const TallyChatMlPrompt(
+          systemPrompt: '',
+          userPrompt: 'bare suffix',
+          systemPrefix: '',
+          systemPrefixHash: '',
+          userSuffix: 'bare suffix',
+        ),
+        maxTokens: 32,
+      );
+      final resEmpty = await backend.infer(emptyPrefixReq);
+      expect(resEmpty.rawOutput, 'PREFIX=|SUFFIX=bare suffix');
+    });
+
+    test(
+      'cancellation during load, profile switch during warmUp, and '
+      'interleaved unload never leak stale output or report ready prematurely',
+      () async {
+        // 1. Cancel during load aborts warmUp cleanly.
+        final (_, loadBackend) = createManagedWorkerBackend(mode: 'slow_load');
+        final warmFuture = loadBackend.warmUp('Ledger A');
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+        await loadBackend.cancel();
+        final warmCancelled = await warmFuture;
+        expect(warmCancelled.cancelled, isTrue);
+
+        // 2. Switching ledger during warmUp inside runTallyContractPipeline
+        //    cancels warmUp and NEVER proceeds to infer().
+        final (_, warmBackend) = createManagedWorkerBackend(
+          mode: 'slow_warmup',
+        );
+        await warmBackend.ensureLoaded();
+        final accounts = [
+          Account(
+            name: 'Expenses:Food',
+            status: AccountStatus.open,
+            amount: CalculatedAmount(
+              calculated: Amount(Decimal.zero, 'CNY'),
+              detail: {'CNY': Decimal.zero},
+            ),
+          ),
+          Account(
+            name: 'Assets:Cash',
+            status: AccountStatus.open,
+            amount: CalculatedAmount(
+              calculated: Amount(Decimal.zero, 'CNY'),
+              detail: {'CNY': Decimal.zero},
+            ),
+          ),
+        ];
+        final pipeFuture = runTallyContractPipeline(
+          backend: warmBackend,
+          rawText: 'coffee 10',
+          accounts: accounts,
+          today: DateTime(2026, 12, 26),
+          intent: CreateIntent(),
+        );
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+        await warmBackend.clearKvCache();
+        final outcome = await pipeFuture;
+        expect(outcome.isCancelled, isTrue);
+        expect(outcome.mapping, isNull);
+        expect(warmBackend.lastTelemetry, isNull);
+
+        // 3. Unload in progress immediately reports unloaded and queues next
+        //    infer cleanly after teardown.
+        final (_, unloadBackend) = createManagedWorkerBackend(
+          mode: 'slow_unload',
+        );
+        await unloadBackend.ensureLoaded();
+        expect(unloadBackend.status, TallyBackendStatus.ready);
+        final unloadFuture = unloadBackend.unload();
+        expect(unloadBackend.status, TallyBackendStatus.unloaded);
+        final req = buildRequest('Ledger A', 'tea 8');
+        final inferAfterUnload = unloadBackend.infer(req);
+        await unloadFuture;
+        final res = await inferAfterUnload;
+        expect(res.cancelled, isFalse);
+        expect(unloadBackend.status, TallyBackendStatus.ready);
+      },
+    );
+
+    test('worker dispose timeout defers cancel-flag free until blocked native '
+        'call returns and worker isolate exits cleanly without UAF', () async {
+      final worker = IsolateTallyWorkerClient(
+        libraryPath: 'delayed_ignore_cancel',
+        apiFactory: _createIsolateFakeApi,
+        disposeTimeout: const Duration(milliseconds: 40),
+      );
+      await worker.load(const TallyEngineConfig(modelPath: '/tmp/tally.gguf'));
+
+      final inferFuture = worker.infer(
+        systemPrefix: 'sys',
+        prefixHash: 'h1',
+        userSuffix: 'usr',
+        maxTokens: 16,
+      );
+      final expectInferErr = expectLater(
+        inferFuture,
+        throwsA(isA<TallyNativeException>()),
+      );
+      // Let the worker enter the 250ms blocked native call.
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+
+      // dispose() times out after 40ms without killing the isolate or
+      // prematurely freeing the cancel flag while C++ is still reading it.
+      await worker.dispose();
+      await expectInferErr;
+      expect(worker.hasExited, isFalse);
+      expect(worker.ownedCancelFlagCount, greaterThan(0));
+
+      // Wait for the 250ms native call to return and worker to exit cleanly.
+      final sw = Stopwatch()..start();
+      while (!worker.hasExited && sw.elapsedMilliseconds < 3000) {
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+      }
+      expect(worker.hasExited, isTrue);
+      expect(worker.ownedCancelFlagCount, 0);
+    });
+
+    test('disposing worker while Isolate.spawn is still starting cleanly '
+        'terminates the late isolate with zero leaks', () async {
+      final worker = IsolateTallyWorkerClient(
+        libraryPath: 'normal',
+        apiFactory: _createIsolateFakeApi,
+      );
+      final infoFuture = worker.runtimeInfo();
+      final expectInfoErr = expectLater(
+        infoFuture,
+        throwsA(isA<TallyNativeException>()),
+      );
+      // Immediately dispose before spawn handshake finishes.
+      await worker.dispose();
+      await expectInfoErr;
+
+      final sw = Stopwatch()..start();
+      while (!worker.hasExited && sw.elapsedMilliseconds < 3000) {
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+      }
+      expect(worker.hasExited, isTrue);
+      expect(worker.ownedCancelFlagCount, 0);
+    });
+
     test(
       'cancel interrupts in-flight generation inside background Worker Isolate '
-      'via native atomic cancel flag',
+      'via atomic cancel flag',
       () async {
-        final backend = NativeTallyBackend(
-          configProvider: () =>
-              const TallyEngineConfig(modelPath: '/tmp/tally.gguf'),
-          executor: IsolateTallyWorkerClient(
-            libraryPath: 'slow_cancel',
-            apiFactory: _createIsolateFakeApi,
-          ),
-        );
-        addTearDown(backend.dispose);
+        final (_, backend) = createManagedWorkerBackend(mode: 'slow_cancel');
 
         final received = <String>[];
         final req = buildRequest('Ledger A', 'Slow receipt');
@@ -291,19 +760,31 @@ void main() {
       },
     );
 
+    test(
+      'context-full stop reason surfaces explicit contextOverflow error',
+      () async {
+        final (_, backend) = createManagedWorkerBackend(mode: 'context_full');
+        await expectLater(
+          backend.infer(buildRequest('Ledger A', 'long receipt')),
+          throwsA(
+            isA<TallyNativeException>().having(
+              (e) => e.code,
+              'code',
+              TallyErrorCode.contextOverflow,
+            ),
+          ),
+        );
+        expect(backend.status, TallyBackendStatus.ready);
+      },
+    );
+
     test('unsupported platform trips persistent circuit breaker and recovers '
         'only after resetCircuitBreaker()', () async {
       final store = InMemoryTallyCircuitBreakerStore();
-      final backend = NativeTallyBackend(
-        configProvider: () =>
-            const TallyEngineConfig(modelPath: '/tmp/tally.gguf'),
-        executor: IsolateTallyWorkerClient(
-          libraryPath: 'unsupported',
-          apiFactory: _createIsolateFakeApi,
-        ),
-        circuitBreakerStore: store,
+      final (_, backend) = createManagedWorkerBackend(
+        mode: 'unsupported',
+        store: store,
       );
-      addTearDown(backend.dispose);
 
       await expectLater(
         backend.ensureLoaded(),
@@ -319,7 +800,6 @@ void main() {
       expect(backend.status, TallyBackendStatus.error);
       expect(store.readReason(), isNotNull);
 
-      // Subsequent calls fail fast with circuitBroken without hitting FFI.
       await expectLater(
         backend.ensureLoaded(),
         throwsA(
@@ -337,78 +817,180 @@ void main() {
       expect(store.readReason(), isNull);
     });
 
-    test('insufficient available memory (< 450 MiB) rejects load gracefully '
-        'without permanently tripping circuit breaker', () async {
-      final backend = NativeTallyBackend(
-        configProvider: () =>
-            const TallyEngineConfig(modelPath: '/tmp/tally.gguf'),
-        executor: IsolateTallyWorkerClient(
-          libraryPath: 'low_mem',
-          apiFactory: _createIsolateFakeApi,
-        ),
-      );
-      addTearDown(backend.dispose);
+    test(
+      'memory guard enforces 0, 449 MiB, unknown (reject) vs 450 MiB and '
+      'disabled threshold 0 (allow) without tripping circuit breaker',
+      () async {
+        for (final rejectMode in const ['mem_zero', 'mem_449', 'mem_unknown']) {
+          final (_, backend) = createManagedWorkerBackend(mode: rejectMode);
+          await expectLater(
+            backend.ensureLoaded(),
+            throwsA(
+              isA<TallyNativeException>().having(
+                (e) => e.code,
+                'code',
+                TallyErrorCode.insufficientMemory,
+              ),
+            ),
+            reason: '$rejectMode must reject under 450 MiB threshold',
+          );
+          expect(backend.isCircuitBroken, isFalse);
+          expect(backend.status, TallyBackendStatus.unloaded);
+        }
 
-      await expectLater(
-        backend.ensureLoaded(),
-        throwsA(
-          isA<TallyNativeException>().having(
-            (e) => e.code,
-            'code',
-            TallyErrorCode.insufficientMemory,
+        // Exactly 450 MiB passes the memory guard.
+        final (_, ok450) = createManagedWorkerBackend(mode: 'mem_450');
+        await ok450.ensureLoaded();
+        expect(ok450.status, TallyBackendStatus.ready);
+
+        // Explicitly disabling threshold (0) allows load even when avail == 0.
+        final (_, okDisabled) = createManagedWorkerBackend(
+          mode: 'mem_zero',
+          configProvider: () => const TallyEngineConfig(
+            modelPath: '/tmp/tally.gguf',
+            minAvailableMemoryBytes: 0,
           ),
-        ),
-      );
-      expect(backend.isCircuitBroken, isFalse);
-      expect(backend.status, TallyBackendStatus.unloaded);
-    });
+        );
+        await okDisabled.ensureLoaded();
+        expect(okDisabled.status, TallyBackendStatus.ready);
+      },
+    );
   });
 
   group('TallyLifecycleController', () {
-    test('unloads 15s after entering paused/detached background state', () {
+    test('unloads 15s after entering paused/detached when bg task granted', () {
       fakeAsync((async) {
         final fake = FakeTallyBackend();
         fake.warmUp('sys');
         async.flushMicrotasks();
-        expect(fake.status, TallyBackendStatus.ready);
+        final bg = _FakeBackgroundTaskBridge(grant: true);
 
-        final controller = TallyLifecycleController(backend: fake);
+        final controller = TallyLifecycleController(
+          backend: fake,
+          backgroundTaskBridge: bg,
+          clock: () => async.getClock(DateTime(2026, 12, 26, 12)).now(),
+        );
         controller.didChangeAppLifecycleState(AppLifecycleState.paused);
+        async.flushMicrotasks();
+        expect(bg.beginCount, 1);
         expect(controller.hasPendingBackgroundUnload, isTrue);
 
         async.elapse(const Duration(seconds: 14));
         expect(fake.unloadCount, 0);
-        expect(fake.status, TallyBackendStatus.ready);
 
         async.elapse(const Duration(seconds: 1));
         expect(fake.unloadCount, 1);
         expect(fake.status, TallyBackendStatus.unloaded);
+        expect(bg.endCount, greaterThanOrEqualTo(1));
 
         controller.dispose();
       });
     });
 
-    test('cancels 15s background unload timer when resumed in time', () {
+    test(
+      'unloads immediately when OS denies background task or expires early',
+      () {
+        // 1. OS refuses background task -> immediate unload.
+        fakeAsync((async) {
+          final fake = FakeTallyBackend();
+          fake.warmUp('sys');
+          async.flushMicrotasks();
+          final bg = _FakeBackgroundTaskBridge(grant: false);
+
+          final controller = TallyLifecycleController(
+            backend: fake,
+            backgroundTaskBridge: bg,
+            clock: () => async.getClock(DateTime(2026, 12, 26, 12)).now(),
+          );
+          controller.didChangeAppLifecycleState(AppLifecycleState.paused);
+          async.flushMicrotasks();
+          expect(fake.unloadCount, 1);
+          expect(fake.status, TallyBackendStatus.unloaded);
+          controller.dispose();
+        });
+
+        // 2. OS fires expirationHandler at t=3s -> immediate unload before 15s.
+        fakeAsync((async) {
+          final fake = FakeTallyBackend();
+          fake.warmUp('sys');
+          async.flushMicrotasks();
+          final bg = _FakeBackgroundTaskBridge(grant: true);
+
+          final controller = TallyLifecycleController(
+            backend: fake,
+            backgroundTaskBridge: bg,
+            clock: () => async.getClock(DateTime(2026, 12, 26, 12)).now(),
+          );
+          controller.didChangeAppLifecycleState(AppLifecycleState.paused);
+          async.elapse(const Duration(seconds: 3));
+          expect(fake.unloadCount, 0);
+
+          bg.triggerExpiration();
+          async.flushMicrotasks();
+          expect(fake.unloadCount, 1);
+          expect(fake.status, TallyBackendStatus.unloaded);
+          controller.dispose();
+        });
+      },
+    );
+
+    test('resumed after wall-clock 15s suspension deadline still unloads', () {
       fakeAsync((async) {
+        var wallNow = DateTime(2026, 12, 26, 12, 0, 0);
         final fake = FakeTallyBackend();
         fake.warmUp('sys');
         async.flushMicrotasks();
+        final bg = _FakeBackgroundTaskBridge(grant: true);
 
-        final controller = TallyLifecycleController(backend: fake);
+        final controller = TallyLifecycleController(
+          backend: fake,
+          backgroundTaskBridge: bg,
+          clock: () => wallNow,
+        );
         controller.didChangeAppLifecycleState(AppLifecycleState.paused);
-        async.elapse(const Duration(seconds: 10));
-        expect(fake.unloadCount, 0);
+        async.flushMicrotasks();
 
+        // Simulate OS suspension where Dart timer did NOT advance, yet 25s of
+        // real wall-clock time elapsed before resuming.
+        wallNow = wallNow.add(const Duration(seconds: 25));
         controller.didChangeAppLifecycleState(AppLifecycleState.resumed);
-        expect(controller.hasPendingBackgroundUnload, isFalse);
+        async.flushMicrotasks();
 
-        async.elapse(const Duration(seconds: 30));
-        expect(fake.unloadCount, 0);
-        expect(fake.status, TallyBackendStatus.ready);
-
+        expect(fake.unloadCount, 1);
+        expect(fake.status, TallyBackendStatus.unloaded);
         controller.dispose();
       });
     });
+
+    test(
+      'cancels 15s background unload timer when resumed before deadline',
+      () {
+        fakeAsync((async) {
+          final fake = FakeTallyBackend();
+          fake.warmUp('sys');
+          async.flushMicrotasks();
+          final bg = _FakeBackgroundTaskBridge(grant: true);
+
+          final controller = TallyLifecycleController(
+            backend: fake,
+            backgroundTaskBridge: bg,
+            clock: () => async.getClock(DateTime(2026, 12, 26, 12)).now(),
+          );
+          controller.didChangeAppLifecycleState(AppLifecycleState.paused);
+          async.elapse(const Duration(seconds: 10));
+          expect(fake.unloadCount, 0);
+
+          controller.didChangeAppLifecycleState(AppLifecycleState.resumed);
+          expect(controller.hasPendingBackgroundUnload, isFalse);
+
+          async.elapse(const Duration(seconds: 30));
+          expect(fake.unloadCount, 0);
+          expect(fake.status, TallyBackendStatus.ready);
+
+          controller.dispose();
+        });
+      },
+    );
 
     test('unloads immediately on didHaveMemoryPressure', () {
       fakeAsync((async) {
@@ -416,7 +998,10 @@ void main() {
         fake.warmUp('sys');
         async.flushMicrotasks();
 
-        final controller = TallyLifecycleController(backend: fake);
+        final controller = TallyLifecycleController(
+          backend: fake,
+          backgroundTaskBridge: _FakeBackgroundTaskBridge(),
+        );
         controller.didHaveMemoryPressure();
         async.flushMicrotasks();
 
@@ -426,28 +1011,104 @@ void main() {
       });
     });
 
-    test('unloads after 90s idle and resets timer on new activity', () {
+    test('failed warmUp, cancelled infer, long warmUp across 90s, and '
+        'controller dispose callback unbinding all behave deterministically', () {
+      // 1. Failed first warmUp still arms 90s idle timer and unloads at 90s.
       fakeAsync((async) {
-        final fake = FakeTallyBackend();
-        fake.warmUp('sys');
+        final exec = _SyncTimerExecutor(failWarmUp: true);
+        final backend = NativeTallyBackend(
+          configProvider: () => const TallyEngineConfig(modelPath: '/m.gguf'),
+          executor: exec,
+        );
+        final controller = TallyLifecycleController(
+          backend: backend,
+          backgroundTaskBridge: _FakeBackgroundTaskBridge(),
+        );
+
+        expect(
+          backend.warmUp('OVERFLOW'),
+          throwsA(isA<TallyNativeException>()),
+        );
         async.flushMicrotasks();
+        expect(backend.status, TallyBackendStatus.ready);
 
-        final controller = TallyLifecycleController(backend: fake);
-        controller.recordActivity();
-
-        async.elapse(const Duration(seconds: 60));
-        expect(fake.unloadCount, 0);
-
-        // Activity at t=60s pushes idle deadline to t=150s.
-        controller.recordActivity();
         async.elapse(const Duration(seconds: 89));
-        expect(fake.unloadCount, 0);
-
+        expect(exec.unloadCount, 0);
         async.elapse(const Duration(seconds: 1));
-        expect(fake.unloadCount, 1);
-        expect(fake.status, TallyBackendStatus.unloaded);
+        expect(exec.unloadCount, 1);
+        expect(backend.status, TallyBackendStatus.unloaded);
 
         controller.dispose();
+        expect(backend.onActivity, isNull);
+      });
+
+      // 2. Cancelled first infer still arms 90s idle timer and unloads at 90s.
+      fakeAsync((async) {
+        final exec = _SyncTimerExecutor();
+        final backend = NativeTallyBackend(
+          configProvider: () => const TallyEngineConfig(modelPath: '/m.gguf'),
+          executor: exec,
+        );
+        final controller = TallyLifecycleController(
+          backend: backend,
+          backgroundTaskBridge: _FakeBackgroundTaskBridge(),
+        );
+
+        backend.infer(buildRequest('sys', 'usr'));
+        async.flushMicrotasks();
+        expect(backend.status, TallyBackendStatus.ready);
+
+        async.elapse(const Duration(seconds: 90));
+        expect(exec.unloadCount, 1);
+        expect(backend.status, TallyBackendStatus.unloaded);
+
+        controller.dispose();
+      });
+
+      // 3. Long warmUp crossing 90s stays busy and is NOT interrupted.
+      fakeAsync((async) {
+        final warmCompleter = Completer<TallyPrefixStats>();
+        final exec = _SyncTimerExecutor(warmUpCompleter: warmCompleter);
+        final backend = NativeTallyBackend(
+          configProvider: () => const TallyEngineConfig(modelPath: '/m.gguf'),
+          executor: exec,
+        );
+        final controller = TallyLifecycleController(
+          backend: backend,
+          backgroundTaskBridge: _FakeBackgroundTaskBridge(),
+        );
+
+        backend.ensureLoaded();
+        async.flushMicrotasks();
+        expect(backend.status, TallyBackendStatus.ready);
+
+        // Start a slow warmUp at t=80s that crosses the t=90s idle deadline.
+        async.elapse(const Duration(seconds: 80));
+        backend.warmUp('slow prefix');
+        async.flushMicrotasks();
+        expect(backend.status, TallyBackendStatus.busy);
+
+        async.elapse(const Duration(seconds: 20));
+        expect(exec.unloadCount, 0);
+        expect(backend.status, TallyBackendStatus.busy);
+
+        // Finish warmUp -> returns to ready and unloads 90s later.
+        warmCompleter.complete(
+          const TallyPrefixStats(
+            promptTokens: 32,
+            cacheHit: false,
+            prefillMs: 100.0,
+          ),
+        );
+        async.flushMicrotasks();
+        expect(backend.status, TallyBackendStatus.ready);
+
+        async.elapse(const Duration(seconds: 90));
+        expect(exec.unloadCount, 1);
+        expect(backend.status, TallyBackendStatus.unloaded);
+
+        controller.dispose();
+        expect(backend.onActivity, isNull);
       });
     });
 
@@ -456,7 +1117,10 @@ void main() {
       await fake.warmUp('Ledger A system prompt');
       expect(fake.lastWarmedPrefix, isNotNull);
 
-      final controller = TallyLifecycleController(backend: fake);
+      final controller = TallyLifecycleController(
+        backend: fake,
+        backgroundTaskBridge: _FakeBackgroundTaskBridge(),
+      );
       await controller.onLedgerProfileChanged();
 
       expect(fake.clearKvCacheCount, 1);

@@ -14,7 +14,7 @@
 extern "C" {
 #endif
 
-#define TALLY_BRIDGE_ABI_VERSION 1
+#define TALLY_BRIDGE_ABI_VERSION 2
 
 typedef enum tally_error_code {
   TALLY_OK = 0,
@@ -29,6 +29,14 @@ typedef enum tally_error_code {
   TALLY_ERR_CONTEXT_OVERFLOW = -9,
   TALLY_ERR_INTERNAL = -10
 } tally_error_code;
+
+typedef enum tally_stop_reason {
+  TALLY_STOP_NONE = 0,
+  TALLY_STOP_EOG = 1,
+  TALLY_STOP_MAX_TOKENS = 2,
+  TALLY_STOP_CONTEXT_FULL = 3,
+  TALLY_STOP_CANCELLED = 4
+} tally_stop_reason;
 
 typedef struct tally_engine tally_engine;
 
@@ -58,6 +66,8 @@ typedef struct tally_config {
 typedef struct tally_prefix_stats {
   int32_t prompt_tokens;
   int32_t cache_hit;
+  int32_t cancelled;
+  int32_t reserved0;
   double prefill_ms;
 } tally_prefix_stats;
 
@@ -67,6 +77,7 @@ typedef struct tally_prefix_stats {
  */
 typedef struct tally_generate_result {
   char* text;
+  uint64_t text_len;
   char* backend_name;
   double ttft_ms;
   double prefill_ms;
@@ -75,13 +86,18 @@ typedef struct tally_generate_result {
   int32_t cached_prefix_tokens;
   int32_t generated_tokens;
   int32_t cancelled;
+  int32_t stop_reason;
+  int32_t reserved0;
   uint64_t peak_rss_bytes;
 } tally_generate_result;
 
 /**
- * Streaming callback invoked on the calling thread with valid UTF-8 chunks.
+ * Streaming callback invoked on the calling thread with valid UTF-8 bytes
+ * and explicit byte length.
  */
-typedef void (*tally_token_callback)(const char* token_utf8, void* user_data);
+typedef void (*tally_token_callback)(const char* token_utf8,
+                                     size_t token_len,
+                                     void* user_data);
 
 /** Returns the C-ABI version (TALLY_BRIDGE_ABI_VERSION). */
 TALLY_API int32_t tally_abi_version(void);
@@ -89,8 +105,32 @@ TALLY_API int32_t tally_abi_version(void);
 /** Returns the thread-local error code from the last bridge call. */
 TALLY_API int32_t tally_last_error_code(void);
 
-/** Returns platform-tuned default configuration values. */
+/** Returns platform-tuned default configuration values (no Metal init). */
 TALLY_API tally_config tally_config_default(void);
+
+/**
+ * Performs an atomic release store to a cancellation flag pointer shared
+ * across isolates/threads. NULL-safe.
+ */
+TALLY_API void tally_cancel_flag_set(int32_t* flag, int32_t value);
+
+/**
+ * Performs an atomic acquire load from a cancellation flag pointer. Returns 0
+ * if flag is NULL.
+ */
+TALLY_API int32_t tally_cancel_flag_get(const int32_t* flag);
+
+/**
+ * Queries currently available process/system memory without initializing GPU
+ * backends.
+ * - Returns 1 if available memory was obtained (note: *bytes_out may be 0 on
+ *   iOS when os_proc_available_memory() reports over-limit pressure).
+ * - Returns 0 if the platform could not report available memory.
+ */
+TALLY_API int32_t tally_query_available_memory(uint64_t* bytes_out);
+
+/** Convenience wrapper returning available memory bytes, or 0 if unknown. */
+TALLY_API uint64_t tally_available_memory_bytes(void);
 
 /**
  * Creates a model + context engine handle.
@@ -103,13 +143,19 @@ TALLY_API tally_engine* tally_engine_create(
 
 /**
  * Prefills and pins the ledger's static system prompt in the KV cache.
- * If prefix_hash_utf8 matches the currently pinned prefix, returns immediately
- * with stats_out->cache_hit = 1 and prefill_ms = 0.0.
+ * - Uses explicit byte lengths to prevent embedded-NUL truncation.
+ * - If prefix_hash matches the currently pinned prefix, returns immediately
+ *   with stats_out->cache_hit = 1 and prefill_ms = 0.0.
+ * - cancel_flag_ptr may be NULL; when non-NULL, setting it via
+ *   tally_cancel_flag_set() aborts prefill and returns TALLY_ERR_CANCELLED.
  */
 TALLY_API int32_t tally_engine_set_prefix(
     tally_engine* handle,
     const char* system_prefix_utf8,
+    size_t system_prefix_len,
     const char* prefix_hash_utf8,
+    size_t prefix_hash_len,
+    int32_t* cancel_flag_ptr,
     tally_prefix_stats* stats_out,
     char** err_out);
 
@@ -117,18 +163,20 @@ TALLY_API int32_t tally_engine_set_prefix(
  * Generates constrained output for user_suffix_utf8 while reusing the pinned
  * system-prompt KV prefix [0, n_keep).
  *
- * - gbnf_grammar_utf8 may be NULL or empty for unconstrained greedy decoding.
- * - cancel_flag_ptr may be NULL; when non-NULL, setting *cancel_flag_ptr != 0
- *   from another thread/isolate aborts generation promptly.
- * - token_cb may be NULL.
+ * - user_suffix_len must be > 0 (empty suffix returns TALLY_ERR_INVALID_ARG).
+ * - gbnf_grammar_utf8 may be NULL or gbnf_grammar_len == 0 for greedy decoding.
+ * - cancel_flag_ptr may be NULL; set via tally_cancel_flag_set() from another
+ *   thread/isolate to abort promptly.
  * - Caller must release result_out via tally_result_free().
  */
 TALLY_API int32_t tally_engine_generate(
     tally_engine* handle,
     const char* user_suffix_utf8,
+    size_t user_suffix_len,
     const char* gbnf_grammar_utf8,
+    size_t gbnf_grammar_len,
     int32_t max_tokens,
-    volatile int32_t* cancel_flag_ptr,
+    int32_t* cancel_flag_ptr,
     tally_token_callback token_cb,
     void* user_data,
     tally_generate_result* result_out,
@@ -141,17 +189,10 @@ TALLY_API void tally_engine_clear_kv(tally_engine* handle);
 TALLY_API void tally_engine_destroy(tally_engine* handle);
 
 /**
- * Returns currently available process/system memory in bytes, or 0 if unknown.
- * - iOS device: os_proc_available_memory()
- * - Android/Linux: MemAvailable from /proc/meminfo
- * - macOS / iOS Simulator: Mach VM free + inactive pages
- */
-TALLY_API uint64_t tally_available_memory_bytes(void);
-
-/**
  * Returns a heap-allocated JSON string describing runtime backend capabilities,
  * architecture ABI, Metal/FlashAttn/Q8_0 KV support, thread recommendations,
- * and available memory. Caller must free with tally_free_string().
+ * and available memory WITHOUT initializing GPU devices or shaders.
+ * Caller must free with tally_free_string().
  */
 TALLY_API char* tally_runtime_info(void);
 

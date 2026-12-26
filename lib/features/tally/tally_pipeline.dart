@@ -208,10 +208,35 @@ Future<TallyPipelineOutcome> runTallyContractPipeline({
 
   if (!prepared.usedAccountPruning &&
       backend.capabilities.supportsKvPrefixCache) {
-    await backend.warmUp(
+    final warmUpResult = await backend.warmUp(
       prepared.prompt.systemPrefix,
       prefixHash: prepared.prompt.systemPrefixHash,
     );
+    if (warmUpResult.cancelled ||
+        backend.status == TallyBackendStatus.unloaded) {
+      return TallyPipelineOutcome(
+        prepared: prepared,
+        response: TallyInferenceResponse(
+          rawOutput: '',
+          promptTokens: warmUpResult.promptTokens,
+          completionTokens: 0,
+          latencyMs: warmUpResult.latencyMs,
+          prefixCacheHit: warmUpResult.cacheHit,
+          cancelled: true,
+        ),
+        validation: const TallyValidationReport(
+          valid: false,
+          issues: [],
+          gateResults: {
+            'schema': false,
+            'numeric_anchor': false,
+            'balance': false,
+            'accounts': false,
+          },
+        ),
+        mapping: null,
+      );
+    }
   }
 
   final response = await backend.infer(

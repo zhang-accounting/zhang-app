@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter/widgets.dart';
+import 'package:tally_llm/tally_llm.dart';
 
 import 'tally_backend.dart';
 import 'tally_native_backend.dart';
@@ -9,23 +10,33 @@ import 'tally_native_backend.dart';
 /// lifecycle events, OS memory-pressure notifications, idle timeouts, and
 /// ledger profile switches.
 ///
-/// Default guardrails (aligned with iOS Jetsam prevention):
-/// - App backgrounded (`paused` / `detached`): unloads after **15 seconds**
-///   (timer is cancelled if the app returns to `resumed` beforehand).
-/// - OS `didHaveMemoryPressure`: unloads **immediately**.
-/// - Idle for **90 seconds** with no inference activity: unloads automatically
-///   (`mmap` warm reload takes ~150–300 ms).
-/// - Ledger `ServerProfile` switch: immediately clears the pinned KV prefix
-///   cache so accounts from one ledger never leak into another.
+/// Guardrails (aligned with iOS Jetsam prevention):
+/// - App backgrounded (`paused` / `detached`):
+///   1. Immediately cancels any in-flight prefill or generation;
+///   2. Requests an iOS background task via [TallyBackgroundTaskBridge] so the
+///      15-second grace timer can reliably execute before iOS suspends the app;
+///   3. If background execution time is denied or expires early, unloads
+///      immediately;
+///   4. On returning to `resumed`, checks the real wall-clock deadline so an
+///      overdue timer after suspension still unloads cleanly instead of being
+///      silently cancelled.
+/// - OS `didHaveMemoryPressure`: cancels active ops and unloads **immediately**.
+/// - Idle for **90 seconds** with no activity: unloads automatically (`mmap`
+///   warm reload takes ~150–300 ms); never interrupts an active `busy` op.
+/// - Ledger `ServerProfile` switch: immediately clears the pinned KV prefix.
 class TallyLifecycleController with WidgetsBindingObserver {
   TallyLifecycleController({
     required this.backend,
     this.backgroundUnloadDelay = defaultBackgroundUnloadDelay,
     this.idleUnloadDelay = defaultIdleUnloadDelay,
+    TallyBackgroundTaskBridge? backgroundTaskBridge,
+    DateTime Function()? clock,
     bool autoAttach = false,
-  }) {
+  }) : _backgroundTaskBridge =
+           backgroundTaskBridge ?? MethodChannelTallyBackgroundTaskBridge(),
+       _clock = clock ?? DateTime.now {
     if (backend is NativeTallyBackend) {
-      (backend as NativeTallyBackend).onActivity = recordActivity;
+      (backend as NativeTallyBackend).onActivity = _activityCallback;
     }
     if (autoAttach) {
       attach();
@@ -38,9 +49,16 @@ class TallyLifecycleController with WidgetsBindingObserver {
   final TallyInferenceBackend backend;
   final Duration backgroundUnloadDelay;
   final Duration idleUnloadDelay;
+  final TallyBackgroundTaskBridge _backgroundTaskBridge;
+  final DateTime Function() _clock;
+
+  /// Stored callback instance so [dispose] unbinds reliably via [identical].
+  late final VoidCallback _activityCallback = recordActivity;
 
   Timer? _backgroundTimer;
   Timer? _idleTimer;
+  DateTime? _backgroundDeadline;
+  int _backgroundEpoch = 0;
   bool _attached = false;
   bool _disposed = false;
 
@@ -62,7 +80,7 @@ class TallyLifecycleController with WidgetsBindingObserver {
     _attached = false;
   }
 
-  /// Resets the 90-second idle unload timer after a `warmUp` or `infer` call.
+  /// Resets the 90-second idle unload timer after loading or returning to idle.
   void recordActivity() {
     if (_disposed) return;
     _idleTimer?.cancel();
@@ -72,7 +90,7 @@ class TallyLifecycleController with WidgetsBindingObserver {
   void _onIdleTimeout() {
     if (_disposed) return;
     if (backend.status == TallyBackendStatus.busy) {
-      // Never interrupt an active generation; reschedule instead.
+      // Never interrupt an active generation or prefix warm-up; reschedule.
       recordActivity();
       return;
     }
@@ -95,15 +113,13 @@ class TallyLifecycleController with WidgetsBindingObserver {
     switch (state) {
       case AppLifecycleState.paused:
       case AppLifecycleState.detached:
-        _scheduleBackgroundUnload();
+        _onBackgrounded();
         break;
       case AppLifecycleState.resumed:
-        _cancelBackgroundUnload();
+        _onResumed();
         break;
       case AppLifecycleState.inactive:
       case AppLifecycleState.hidden:
-        // Wait for paused/detached before starting the background countdown so
-        // brief overlays (Face ID, Notification Center) keep the KV cache warm.
         break;
     }
   }
@@ -111,25 +127,104 @@ class TallyLifecycleController with WidgetsBindingObserver {
   @override
   void didHaveMemoryPressure() {
     if (_disposed) return;
+    _backgroundEpoch++;
     _cancelBackgroundUnload();
+    _backgroundDeadline = null;
     _idleTimer?.cancel();
     _idleTimer = null;
-    unawaited(_safeUnload());
+    unawaited(_cancelAndUnloadAndEndBgTask());
   }
 
-  void _scheduleBackgroundUnload() {
-    _backgroundTimer?.cancel();
+  void _onBackgrounded() {
+    final epoch = ++_backgroundEpoch;
+    _cancelBackgroundUnload();
+    _backgroundDeadline = _clock().add(backgroundUnloadDelay);
+
+    // Immediately cancel in-flight prefill/generation so unload is never stuck
+    // waiting behind heavy compute during backgrounding.
+    unawaited(_safeCancel());
+
+    if (backend.status == TallyBackendStatus.unloaded) {
+      return;
+    }
+
+    // Arm the Dart grace timer immediately so FakeAsync and non-iOS platforms
+    // honor the 15s delay synchronously, while simultaneously acquiring an iOS
+    // native background task so iOS does not suspend the process early.
     _backgroundTimer = Timer(backgroundUnloadDelay, () {
-      if (_disposed) return;
+      if (_disposed || _backgroundEpoch != epoch) return;
+      _backgroundDeadline = null;
+      _idleTimer?.cancel();
+      _idleTimer = null;
+      unawaited(_unloadAndEndBgTask());
+    });
+
+    unawaited(_acquireNativeBackgroundTask(epoch));
+  }
+
+  Future<void> _acquireNativeBackgroundTask(int epoch) async {
+    bool granted;
+    try {
+      granted = await _backgroundTaskBridge.beginBackgroundTask(
+        onExpired: () {
+          if (_disposed || _backgroundEpoch != epoch) return;
+          _cancelBackgroundUnload();
+          _backgroundDeadline = null;
+          _idleTimer?.cancel();
+          _idleTimer = null;
+          unawaited(_cancelAndUnloadAndEndBgTask());
+        },
+      );
+    } catch (_) {
+      granted = false;
+    }
+
+    if (_disposed || _backgroundEpoch != epoch) {
+      if (granted) {
+        unawaited(_safeEndBackgroundTask());
+      }
+      return;
+    }
+
+    if (!granted) {
+      // OS refused background execution time: unload immediately rather than
+      // risking suspension while holding model/Metal buffers.
+      _cancelBackgroundUnload();
+      _backgroundDeadline = null;
+      _idleTimer?.cancel();
+      _idleTimer = null;
+      await _cancelAndUnloadAndEndBgTask();
+    }
+  }
+
+  void _onResumed() {
+    _backgroundEpoch++;
+    final deadline = _backgroundDeadline;
+    _backgroundDeadline = null;
+    _cancelBackgroundUnload();
+    unawaited(_safeEndBackgroundTask());
+
+    // If iOS suspended the process before the Dart timer fired and the real
+    // wall-clock deadline has already passed on resume, still release stale
+    // buffers instead of silently keeping them past the 15s budget.
+    if (deadline != null && !_clock().isBefore(deadline)) {
       _idleTimer?.cancel();
       _idleTimer = null;
       unawaited(_safeUnload());
-    });
+    }
   }
 
   void _cancelBackgroundUnload() {
     _backgroundTimer?.cancel();
     _backgroundTimer = null;
+  }
+
+  Future<void> _safeCancel() async {
+    try {
+      await backend.cancel();
+    } catch (_) {
+      // Best-effort cancellation on lifecycle transition.
+    }
   }
 
   Future<void> _safeUnload() async {
@@ -140,15 +235,40 @@ class TallyLifecycleController with WidgetsBindingObserver {
     }
   }
 
+  Future<void> _safeEndBackgroundTask() async {
+    try {
+      await _backgroundTaskBridge.endBackgroundTask();
+    } catch (_) {
+      // Best-effort OS background task release.
+    }
+  }
+
+  Future<void> _unloadAndEndBgTask() async {
+    await _safeUnload();
+    await _safeEndBackgroundTask();
+  }
+
+  Future<void> _cancelAndUnloadAndEndBgTask() async {
+    await _safeCancel();
+    await _safeUnload();
+    await _safeEndBackgroundTask();
+  }
+
   void dispose() {
     if (_disposed) return;
     _disposed = true;
+    _backgroundEpoch++;
     detach();
     _cancelBackgroundUnload();
+    _backgroundDeadline = null;
     _idleTimer?.cancel();
     _idleTimer = null;
+    unawaited(_safeEndBackgroundTask());
     if (backend is NativeTallyBackend &&
-        identical((backend as NativeTallyBackend).onActivity, recordActivity)) {
+        identical(
+          (backend as NativeTallyBackend).onActivity,
+          _activityCallback,
+        )) {
       (backend as NativeTallyBackend).onActivity = null;
     }
   }

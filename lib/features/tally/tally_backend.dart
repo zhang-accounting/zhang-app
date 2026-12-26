@@ -48,12 +48,14 @@ class TallyWarmUpResult {
     this.promptTokens = 0,
     this.latencyMs = 0.0,
     this.cacheHit = false,
+    this.cancelled = false,
   });
 
   final String systemPrefixHash;
   final int promptTokens;
   final double latencyMs;
   final bool cacheHit;
+  final bool cancelled;
 }
 
 /// Parameters passed to a single [TallyInferenceBackend.infer] call.

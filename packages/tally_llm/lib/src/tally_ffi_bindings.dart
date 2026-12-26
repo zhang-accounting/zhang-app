@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:ffi';
 import 'dart:io';
 
@@ -6,7 +7,7 @@ import 'package:ffi/ffi.dart';
 import 'tally_native_types.dart';
 
 /// Expected C-ABI version (`TALLY_BRIDGE_ABI_VERSION` in `tally_bridge.h`).
-const int kTallyExpectedAbiVersion = 1;
+const int kTallyExpectedAbiVersion = 2;
 
 final class TallyEngineOpaque extends Opaque {}
 
@@ -54,12 +55,22 @@ final class TallyPrefixStatsStruct extends Struct {
   @Int32()
   external int cacheHit;
 
+  @Int32()
+  external int cancelled;
+
+  @Int32()
+  external int reserved0;
+
   @Double()
   external double prefillMs;
 }
 
 final class TallyGenerateResultStruct extends Struct {
   external Pointer<Utf8> text;
+
+  @Uint64()
+  external int textLen;
+
   external Pointer<Utf8> backendName;
 
   @Double()
@@ -83,6 +94,12 @@ final class TallyGenerateResultStruct extends Struct {
   @Int32()
   external int cancelled;
 
+  @Int32()
+  external int stopReason;
+
+  @Int32()
+  external int reserved0;
+
   @Uint64()
   external int peakRssBytes;
 }
@@ -96,6 +113,20 @@ typedef _TallyLastErrorCodeDart = int Function();
 typedef _TallyConfigDefaultNative = TallyConfigStruct Function();
 typedef _TallyConfigDefaultDart = TallyConfigStruct Function();
 
+typedef _TallyCancelFlagSetNative = Void Function(
+  Pointer<Int32> flag,
+  Int32 value,
+);
+typedef _TallyCancelFlagSetDart = void Function(Pointer<Int32> flag, int value);
+
+typedef _TallyCancelFlagGetNative = Int32 Function(Pointer<Int32> flag);
+typedef _TallyCancelFlagGetDart = int Function(Pointer<Int32> flag);
+
+typedef _TallyQueryAvailableMemoryNative = Int32 Function(
+  Pointer<Uint64> bytesOut,
+);
+typedef _TallyQueryAvailableMemoryDart = int Function(Pointer<Uint64> bytesOut);
+
 typedef _TallyEngineCreateNative = Pointer<TallyEngineOpaque> Function(
   Pointer<TallyConfigStruct> cfg,
   Pointer<Pointer<Utf8>> errOut,
@@ -107,28 +138,37 @@ typedef _TallyEngineCreateDart = Pointer<TallyEngineOpaque> Function(
 
 typedef _TallyEngineSetPrefixNative = Int32 Function(
   Pointer<TallyEngineOpaque> handle,
-  Pointer<Utf8> systemPrefixUtf8,
-  Pointer<Utf8> prefixHashUtf8,
+  Pointer<Uint8> systemPrefixUtf8,
+  Size systemPrefixLen,
+  Pointer<Uint8> prefixHashUtf8,
+  Size prefixHashLen,
+  Pointer<Int32> cancelFlagPtr,
   Pointer<TallyPrefixStatsStruct> statsOut,
   Pointer<Pointer<Utf8>> errOut,
 );
 typedef _TallyEngineSetPrefixDart = int Function(
   Pointer<TallyEngineOpaque> handle,
-  Pointer<Utf8> systemPrefixUtf8,
-  Pointer<Utf8> prefixHashUtf8,
+  Pointer<Uint8> systemPrefixUtf8,
+  int systemPrefixLen,
+  Pointer<Uint8> prefixHashUtf8,
+  int prefixHashLen,
+  Pointer<Int32> cancelFlagPtr,
   Pointer<TallyPrefixStatsStruct> statsOut,
   Pointer<Pointer<Utf8>> errOut,
 );
 
 typedef TallyTokenCallbackNative = Void Function(
-  Pointer<Utf8> tokenUtf8,
-  Pointer<Void> userData,
+  Pointer<Uint8> tokenUtf8,
+  Size tokenLen,
+  Pointer<Void> user,
 );
 
 typedef _TallyEngineGenerateNative = Int32 Function(
   Pointer<TallyEngineOpaque> handle,
-  Pointer<Utf8> userSuffixUtf8,
-  Pointer<Utf8> gbnfGrammarUtf8,
+  Pointer<Uint8> userSuffixUtf8,
+  Size userSuffixLen,
+  Pointer<Uint8> gbnfGrammarUtf8,
+  Size gbnfGrammarLen,
   Int32 maxTokens,
   Pointer<Int32> cancelFlagPtr,
   Pointer<NativeFunction<TallyTokenCallbackNative>> tokenCb,
@@ -138,8 +178,10 @@ typedef _TallyEngineGenerateNative = Int32 Function(
 );
 typedef _TallyEngineGenerateDart = int Function(
   Pointer<TallyEngineOpaque> handle,
-  Pointer<Utf8> userSuffixUtf8,
-  Pointer<Utf8> gbnfGrammarUtf8,
+  Pointer<Uint8> userSuffixUtf8,
+  int userSuffixLen,
+  Pointer<Uint8> gbnfGrammarUtf8,
+  int gbnfGrammarLen,
   int maxTokens,
   Pointer<Int32> cancelFlagPtr,
   Pointer<NativeFunction<TallyTokenCallbackNative>> tokenCb,
@@ -183,6 +225,9 @@ typedef _TallyResultFreeDart = void Function(
 abstract interface class TallyNativeApi {
   int abiVersion();
   int lastErrorCode();
+  void setCancelFlag(int address, int value);
+  int getCancelFlag(int address);
+  TallyMemoryQueryResult queryAvailableMemory();
   int availableMemoryBytes();
   TallyRuntimeInfo runtimeInfo();
   TallyEngineConfig defaultConfig();
@@ -190,8 +235,9 @@ abstract interface class TallyNativeApi {
   TallyPrefixStats setPrefix(
     int handle,
     String systemPrefix,
-    String prefixHash,
-  );
+    String prefixHash, {
+    int cancelFlagAddress = 0,
+  });
   TallyGenerationResult generate({
     required int handle,
     required String userSuffix,
@@ -248,6 +294,18 @@ DynamicLibrary openTallyDynamicLibrary({String? overridePath}) {
   );
 }
 
+/// Binds only `tally_cancel_flag_set` so the UI isolate can issue an atomic
+/// C11 release store to a shared cancellation flag without loading full engine
+/// state or writing non-atomically via `Pointer.value`.
+void Function(Pointer<Int32>, int) lookupNativeCancelFlagSetter({
+  String? libraryPath,
+}) {
+  final lib = openTallyDynamicLibrary(overridePath: libraryPath);
+  return lib.lookupFunction<_TallyCancelFlagSetNative, _TallyCancelFlagSetDart>(
+    'tally_cancel_flag_set',
+  );
+}
+
 /// Real `dart:ffi` implementation bound to `libtally_llm.so` /
 /// `tally_llm_native.framework`.
 class DynamicLibraryTallyNativeApi implements TallyNativeApi {
@@ -264,6 +322,19 @@ class DynamicLibraryTallyNativeApi implements TallyNativeApi {
           .lookupFunction<_TallyConfigDefaultNative, _TallyConfigDefaultDart>(
             'tally_config_default',
           ),
+      _cancelFlagSet = library
+          .lookupFunction<_TallyCancelFlagSetNative, _TallyCancelFlagSetDart>(
+            'tally_cancel_flag_set',
+          ),
+      _cancelFlagGet = library
+          .lookupFunction<_TallyCancelFlagGetNative, _TallyCancelFlagGetDart>(
+            'tally_cancel_flag_get',
+          ),
+      _queryAvailableMemory = library
+          .lookupFunction<
+            _TallyQueryAvailableMemoryNative,
+            _TallyQueryAvailableMemoryDart
+          >('tally_query_available_memory'),
       _engineCreate = library
           .lookupFunction<_TallyEngineCreateNative, _TallyEngineCreateDart>(
             'tally_engine_create',
@@ -320,6 +391,9 @@ class DynamicLibraryTallyNativeApi implements TallyNativeApi {
   final _TallyAbiVersionDart _abiVersion;
   final _TallyLastErrorCodeDart _lastErrorCode;
   final _TallyConfigDefaultDart _configDefault;
+  final _TallyCancelFlagSetDart _cancelFlagSet;
+  final _TallyCancelFlagGetDart _cancelFlagGet;
+  final _TallyQueryAvailableMemoryDart _queryAvailableMemory;
   final _TallyEngineCreateDart _engineCreate;
   final _TallyEngineSetPrefixDart _engineSetPrefix;
   final _TallyEngineGenerateDart _engineGenerate;
@@ -341,11 +415,48 @@ class DynamicLibraryTallyNativeApi implements TallyNativeApi {
     }
   }
 
+  (Pointer<Uint8>, int) _allocUtf8Bytes(String input, String fieldName) {
+    if (input.codeUnits.contains(0)) {
+      throw TallyNativeException(
+        TallyErrorCode.invalidArg,
+        '$fieldName must not contain embedded NUL characters',
+      );
+    }
+    final bytes = utf8.encode(input);
+    if (bytes.isEmpty) return (nullptr, 0);
+    final ptr = calloc<Uint8>(bytes.length);
+    ptr.asTypedList(bytes.length).setAll(0, bytes);
+    return (ptr, bytes.length);
+  }
+
   @override
   int abiVersion() => _abiVersion();
 
   @override
   int lastErrorCode() => _lastErrorCode();
+
+  @override
+  void setCancelFlag(int address, int value) {
+    if (address == 0) return;
+    _cancelFlagSet(Pointer<Int32>.fromAddress(address), value);
+  }
+
+  @override
+  int getCancelFlag(int address) {
+    if (address == 0) return 0;
+    return _cancelFlagGet(Pointer<Int32>.fromAddress(address));
+  }
+
+  @override
+  TallyMemoryQueryResult queryAvailableMemory() {
+    final outPtr = calloc<Uint64>();
+    try {
+      final known = _queryAvailableMemory(outPtr) != 0;
+      return TallyMemoryQueryResult(known: known, bytes: outPtr.value);
+    } finally {
+      calloc.free(outPtr);
+    }
+  }
 
   @override
   int availableMemoryBytes() => _availableMemoryBytes();
@@ -386,6 +497,12 @@ class DynamicLibraryTallyNativeApi implements TallyNativeApi {
 
   @override
   int createEngine(TallyEngineConfig config) {
+    if (config.modelPath.codeUnits.contains(0)) {
+      throw const TallyNativeException(
+        TallyErrorCode.invalidArg,
+        'modelPath must not contain embedded NUL characters',
+      );
+    }
     final cfgPtr = calloc<TallyConfigStruct>();
     final pathPtr = config.modelPath.toNativeUtf8();
     final errOut = calloc<Pointer<Utf8>>();
@@ -423,20 +540,45 @@ class DynamicLibraryTallyNativeApi implements TallyNativeApi {
   TallyPrefixStats setPrefix(
     int handle,
     String systemPrefix,
-    String prefixHash,
-  ) {
-    final prefixPtr = systemPrefix.toNativeUtf8();
-    final hashPtr = prefixHash.toNativeUtf8();
+    String prefixHash, {
+    int cancelFlagAddress = 0,
+  }) {
+    final (prefixPtr, prefixLen) = _allocUtf8Bytes(
+      systemPrefix,
+      'systemPrefix',
+    );
+    Pointer<Uint8> hashPtr = nullptr;
+    var hashLen = 0;
     final statsPtr = calloc<TallyPrefixStatsStruct>();
     final errOut = calloc<Pointer<Utf8>>();
     try {
+      final hashAlloc = _allocUtf8Bytes(prefixHash, 'prefixHash');
+      hashPtr = hashAlloc.$1;
+      hashLen = hashAlloc.$2;
+
+      final cancelPtr = cancelFlagAddress != 0
+          ? Pointer<Int32>.fromAddress(cancelFlagAddress)
+          : nullptr;
+
       final rc = _engineSetPrefix(
         Pointer<TallyEngineOpaque>.fromAddress(handle),
         prefixPtr,
+        prefixLen,
         hashPtr,
+        hashLen,
+        cancelPtr,
         statsPtr,
         errOut,
       );
+      if (rc == TallyErrorCode.cancelled.code) {
+        _consumeError(errOut, '');
+        return TallyPrefixStats(
+          promptTokens: statsPtr.ref.promptTokens,
+          cacheHit: false,
+          prefillMs: statsPtr.ref.prefillMs,
+          cancelled: true,
+        );
+      }
       if (rc != TallyErrorCode.ok.code) {
         final msg = _consumeError(errOut, 'tally_engine_set_prefix failed');
         throw TallyNativeException(TallyErrorCode.fromCode(rc), msg);
@@ -446,10 +588,11 @@ class DynamicLibraryTallyNativeApi implements TallyNativeApi {
         promptTokens: statsPtr.ref.promptTokens,
         cacheHit: statsPtr.ref.cacheHit != 0,
         prefillMs: statsPtr.ref.prefillMs,
+        cancelled: statsPtr.ref.cancelled != 0,
       );
     } finally {
-      calloc.free(prefixPtr);
-      calloc.free(hashPtr);
+      if (prefixPtr != nullptr) calloc.free(prefixPtr);
+      if (hashPtr != nullptr) calloc.free(hashPtr);
       calloc.free(statsPtr);
       calloc.free(errOut);
     }
@@ -464,22 +607,32 @@ class DynamicLibraryTallyNativeApi implements TallyNativeApi {
     required int cancelFlagAddress,
     void Function(String chunk)? onToken,
   }) {
-    final suffixPtr = userSuffix.toNativeUtf8();
-    final grammarPtr = (gbnfGrammar != null && gbnfGrammar.isNotEmpty)
-        ? gbnfGrammar.toNativeUtf8()
-        : nullptr;
+    final (suffixPtr, suffixLen) = _allocUtf8Bytes(userSuffix, 'userSuffix');
+    Pointer<Uint8> grammarPtr = nullptr;
+    var grammarLen = 0;
     final resultPtr = calloc<TallyGenerateResultStruct>();
     final errOut = calloc<Pointer<Utf8>>();
     NativeCallable<TallyTokenCallbackNative>? callable;
     try {
+      if (gbnfGrammar != null && gbnfGrammar.isNotEmpty) {
+        final grammarAlloc = _allocUtf8Bytes(gbnfGrammar, 'gbnfGrammar');
+        grammarPtr = grammarAlloc.$1;
+        grammarLen = grammarAlloc.$2;
+      }
+
       Pointer<NativeFunction<TallyTokenCallbackNative>> cbPtr = nullptr;
       if (onToken != null) {
         callable = NativeCallable<TallyTokenCallbackNative>.isolateLocal((
-          Pointer<Utf8> chunkPtr,
+          Pointer<Uint8> chunkPtr,
+          int chunkLen,
           Pointer<Void> _,
         ) {
-          if (chunkPtr != nullptr) {
-            onToken(chunkPtr.toDartString());
+          if (chunkPtr != nullptr && chunkLen > 0) {
+            final text = utf8.decode(
+              chunkPtr.asTypedList(chunkLen),
+              allowMalformed: true,
+            );
+            onToken(text);
           }
         });
         cbPtr = callable.nativeFunction;
@@ -492,7 +645,9 @@ class DynamicLibraryTallyNativeApi implements TallyNativeApi {
       final rc = _engineGenerate(
         Pointer<TallyEngineOpaque>.fromAddress(handle),
         suffixPtr,
+        suffixLen,
         grammarPtr,
+        grammarLen,
         maxTokens,
         cancelPtr,
         cbPtr,
@@ -506,8 +661,12 @@ class DynamicLibraryTallyNativeApi implements TallyNativeApi {
       }
       _consumeError(errOut, '');
 
-      final text = resultPtr.ref.text != nullptr
-          ? resultPtr.ref.text.toDartString()
+      final textLen = resultPtr.ref.textLen;
+      final text = (resultPtr.ref.text != nullptr && textLen > 0)
+          ? utf8.decode(
+              resultPtr.ref.text.cast<Uint8>().asTypedList(textLen),
+              allowMalformed: true,
+            )
           : '';
       final backendName = resultPtr.ref.backendName != nullptr
           ? resultPtr.ref.backendName.toDartString()
@@ -524,15 +683,14 @@ class DynamicLibraryTallyNativeApi implements TallyNativeApi {
         generatedTokens: resultPtr.ref.generatedTokens,
         cancelled: resultPtr.ref.cancelled != 0,
         peakRssBytes: resultPtr.ref.peakRssBytes,
+        stopReason: TallyStopReason.fromCode(resultPtr.ref.stopReason),
       );
     } finally {
       callable?.close();
       _resultFree(resultPtr);
       calloc.free(resultPtr);
-      calloc.free(suffixPtr);
-      if (grammarPtr != nullptr) {
-        calloc.free(grammarPtr);
-      }
+      if (suffixPtr != nullptr) calloc.free(suffixPtr);
+      if (grammarPtr != nullptr) calloc.free(grammarPtr);
       calloc.free(errOut);
     }
   }

@@ -2,8 +2,8 @@
 set -euo pipefail
 
 # Builds tally_llm_native.xcframework (iOS 15.0+, arm64 device with Metal GPU +
-# embedded shaders + Accelerate, plus optional iOS Simulator CPU fallback) for
-# SwiftPM consumption with zero CocoaPods.
+# precompiled default.metallib + Accelerate, plus optional iOS Simulator CPU
+# fallback) for SwiftPM consumption with zero CocoaPods.
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PKG_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
@@ -28,8 +28,8 @@ OUT_XCFW="${PKG_DIR}/ios/tally_llm/Frameworks/tally_llm_native.xcframework"
 
 JOBS="$(sysctl -n hw.ncpu 2>/dev/null || echo 4)"
 # Use -Os with line-table debug info on host C++ control/model-loading code so
-# the iOS IPA delta stays compact (< 4 MB) while Metal GPU shaders and Apple
-# Accelerate BLAS kernels run at full speed.
+# the iOS IPA delta stays compact (< 4 MB) while precompiled Metal GPU shaders
+# and Apple Accelerate BLAS kernels run at full speed.
 COMMON_FLAGS="-Os -gline-tables-only -Wno-macro-redefined -Wno-shorten-64-to-32 -Wno-unused-command-line-argument"
 
 mkdir -p "${WORK_DIR}"
@@ -38,12 +38,15 @@ cat > "${EXPORTS_FILE}" <<'EOF'
 _tally_abi_version
 _tally_last_error_code
 _tally_config_default
+_tally_cancel_flag_set
+_tally_cancel_flag_get
+_tally_query_available_memory
+_tally_available_memory_bytes
 _tally_engine_create
 _tally_engine_set_prefix
 _tally_engine_generate
 _tally_engine_clear_kv
 _tally_engine_destroy
-_tally_available_memory_bytes
 _tally_runtime_info
 _tally_free_string
 _tally_result_free
@@ -77,17 +80,22 @@ build_slice() {
     -DCMAKE_XCODE_ATTRIBUTE_COPY_PHASE_STRIP=NO \
     -DCMAKE_XCODE_ATTRIBUTE_STRIP_INSTALLED_PRODUCT=NO \
     -DGGML_METAL="${metal_on}" \
-    -DGGML_METAL_EMBED_LIBRARY="${metal_on}" \
+    -DGGML_METAL_EMBED_LIBRARY=OFF \
     -DGGML_METAL_TARGET_OS=ios \
     -DGGML_ACCELERATE=ON \
     -DGGML_BLAS=ON \
     -DGGML_BLAS_VENDOR=Apple \
+    -DGGML_LLAMAFILE=OFF \
     -DCMAKE_C_FLAGS="${COMMON_FLAGS}" \
     -DCMAKE_CXX_FLAGS="${COMMON_FLAGS}" \
     -S "${NATIVE_DIR}"
 
   echo "==> Building ${slice}..."
-  cmake --build "${bdir}" --config Release --target tally_llm -j "${JOBS}" -- -quiet
+  if [[ "${metal_on}" == "ON" ]]; then
+    cmake --build "${bdir}" --config Release --target tally_llm --target ggml-metal-lib -j "${JOBS}" -- -quiet
+  else
+    cmake --build "${bdir}" --config Release --target tally_llm -j "${JOBS}" -- -quiet
+  fi
 
   # Collect all built static archives (libtally_llm, libllama, libggml*, etc.)
   local -a archives=()
@@ -103,6 +111,27 @@ build_slice() {
   local fw_dir="${bdir}/framework/tally_llm_native.framework"
   mkdir -p "${fw_dir}/Headers" "${fw_dir}/Modules" "${bdir}/temp" "${bdir}/dSYMs"
   cp "${NATIVE_DIR}/tally_bridge.h" "${fw_dir}/Headers/tally_bridge.h"
+
+  # Package precompiled Metal shader library (default.metallib + optional
+  # ggml-tensor.metallib on SDK >= 26) directly inside tally_llm_native.framework
+  # where ggml-metal locates it via [NSBundle bundleForClass:[GGMLMetalClass class]].
+  if [[ "${metal_on}" == "ON" ]]; then
+    local default_metallib
+    default_metallib="$(find "${bdir}" -name 'default.metallib' -type f | head -n1)"
+    if [[ -z "${default_metallib}" || ! -s "${default_metallib}" ]]; then
+      echo "Error: precompiled default.metallib was not generated for ${slice}" >&2
+      exit 1
+    fi
+    cp "${default_metallib}" "${fw_dir}/default.metallib"
+    ls -lh "${fw_dir}/default.metallib"
+
+    local tensor_metallib
+    tensor_metallib="$(find "${bdir}" -name 'ggml-tensor.metallib' -type f | head -n1)"
+    if [[ -n "${tensor_metallib}" && -s "${tensor_metallib}" ]]; then
+      cp "${tensor_metallib}" "${fw_dir}/ggml-tensor.metallib"
+      ls -lh "${fw_dir}/ggml-tensor.metallib"
+    fi
+  fi
 
   local metal_link=""
   if [[ "${metal_on}" == "ON" ]]; then

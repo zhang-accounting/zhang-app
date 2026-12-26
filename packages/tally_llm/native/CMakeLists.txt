@@ -12,7 +12,7 @@ include("${CMAKE_CURRENT_SOURCE_DIR}/llama_cpp_version.cmake")
 option(TALLY_BUILD_STATIC "Build tally_llm as a static library (for Apple XCFramework)" OFF)
 option(TALLY_BUILD_TESTS "Build native C-ABI unit tests" OFF)
 
-# Optional pre-fetched llama.cpp source tree (e.g. restored from CI cache).
+# Optional pre-fetched llama.cpp source tree (e.g. verified by fetch_llama_cpp.sh).
 set(TALLY_LLAMA_CPP_DIR "" CACHE PATH "Path to pre-fetched llama.cpp source tree")
 if (NOT TALLY_LLAMA_CPP_DIR AND DEFINED ENV{TALLY_LLAMA_CPP_DIR})
   set(TALLY_LLAMA_CPP_DIR "$ENV{TALLY_LLAMA_CPP_DIR}")
@@ -43,16 +43,15 @@ set(GGML_RPC OFF CACHE BOOL "" FORCE)
 set(GGML_BACKEND_DL OFF CACHE BOOL "" FORCE)
 
 if (APPLE)
-  # iOS device enables Metal + embedded shaders + Accelerate; iOS Simulator
-  # callers override GGML_METAL=OFF for clean CPU fallback.
+  # iOS device enables Metal + precompiled default.metallib (GGML_METAL_EMBED_LIBRARY=OFF
+  # avoids embedding raw .metal source and eliminates first-launch shader compile
+  # stutter) + Accelerate; iOS Simulator callers override GGML_METAL=OFF for CPU.
   if (NOT DEFINED GGML_METAL)
     set(GGML_METAL ON CACHE BOOL "" FORCE)
   endif()
+  set(GGML_METAL_EMBED_LIBRARY OFF CACHE BOOL "" FORCE)
   if (GGML_METAL)
-    set(GGML_METAL_EMBED_LIBRARY ON CACHE BOOL "" FORCE)
     set(GGML_METAL_NDEBUG ON CACHE BOOL "" FORCE)
-  else()
-    set(GGML_METAL_EMBED_LIBRARY OFF CACHE BOOL "" FORCE)
   endif()
   set(GGML_ACCELERATE ON CACHE BOOL "" FORCE)
   set(GGML_BLAS ON CACHE BOOL "" FORCE)
@@ -62,12 +61,14 @@ if (APPLE)
   set(GGML_LLAMAFILE OFF CACHE BOOL "" FORCE)
 else()
   set(GGML_METAL OFF CACHE BOOL "" FORCE)
+  set(GGML_METAL_EMBED_LIBRARY OFF CACHE BOOL "" FORCE)
   set(GGML_ACCELERATE OFF CACHE BOOL "" FORCE)
   set(GGML_BLAS OFF CACHE BOOL "" FORCE)
+  # Android arm64-v8a guarantees Armv8.0 only (no mandatory dotprod/i8mm).
+  # Keep GGML_NATIVE=OFF and baseline armv8-a so older arm64-v8a SoCs never
+  # crash with SIGILL.
   if (ANDROID AND CMAKE_ANDROID_ARCH_ABI STREQUAL "arm64-v8a")
-    # Safe ARMv8.2 dotprod acceleration without i8mm (avoids SIGILL on older
-    # arm64-v8a SoCs).
-    set(GGML_CPU_ARM_ARCH "armv8.2-a+dotprod" CACHE STRING "" FORCE)
+    set(GGML_CPU_ARM_ARCH "armv8-a" CACHE STRING "" FORCE)
   endif()
 endif()
 
@@ -106,9 +107,20 @@ target_include_directories(tally_llm
     "${TALLY_LLAMA_SOURCE_DIR}/ggml/include"
 )
 
+if (APPLE AND GGML_METAL)
+  set(TALLY_HAS_METAL_VALUE 1)
+else()
+  set(TALLY_HAS_METAL_VALUE 0)
+endif()
+
 target_compile_definitions(tally_llm PRIVATE
   TALLY_LLAMA_CPP_TAG="${TALLY_LLAMA_CPP_TAG}"
+  TALLY_HAS_METAL=${TALLY_HAS_METAL_VALUE}
 )
+
+if (TALLY_BUILD_TESTS)
+  target_compile_definitions(tally_llm PRIVATE TALLY_ENABLE_TEST_HOOKS=1)
+endif()
 
 target_link_libraries(tally_llm PRIVATE llama ggml)
 
