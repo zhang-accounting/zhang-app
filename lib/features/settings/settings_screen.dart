@@ -12,6 +12,7 @@ import '../../data/profiles/server_profile.dart';
 import '../../data/repositories/ledger_data_providers.dart';
 import '../../l10n/l10n.dart';
 import '../../router.dart';
+import '../tally/tally_settings_section.dart';
 import 'session_actions.dart';
 
 /// Installed app version (`1.0.0 (1)`).
@@ -43,6 +44,8 @@ class SettingsScreen extends ConsumerWidget {
             title: Text(l10n.addServer),
             onTap: () => context.push(AppRoutes.addProfile),
           ),
+          const Divider(),
+          const TallySettingsSection(),
           const Divider(),
           _SectionHeader(l10n.aboutSection),
           const _AboutTiles(),

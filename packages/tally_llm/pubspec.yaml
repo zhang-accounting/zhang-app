@@ -21,6 +21,8 @@ flutter:
   plugin:
     platforms:
       android:
+        package: com.zhangaccounting.tally_llm
+        pluginClass: TallyLlmPlugin
         ffiPlugin: true
       ios:
         pluginClass: TallyLlmPlugin

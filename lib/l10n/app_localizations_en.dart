@@ -1650,4 +1650,174 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get setupUnreachable => 'Cannot reach the server';
+
+  @override
+  String get tallySectionTitle => 'On-device AI';
+
+  @override
+  String tallyModelSubtitle(String revision, String size) {
+    return '$revision · $size · 100% offline';
+  }
+
+  @override
+  String get tallyStatusNotDownloaded => 'Not downloaded';
+
+  @override
+  String get tallyStatusDownloading => 'Downloading';
+
+  @override
+  String get tallyStatusPaused => 'Paused';
+
+  @override
+  String get tallyStatusVerifying => 'Verifying';
+
+  @override
+  String get tallyStatusReady => 'Ready';
+
+  @override
+  String get tallyStatusError => 'Error';
+
+  @override
+  String get tallyStatusUnsupported => 'Unsupported';
+
+  @override
+  String get tallySourceLabel => 'Download source';
+
+  @override
+  String get tallySourceHuggingFace => 'Hugging Face';
+
+  @override
+  String get tallySourceMirror => 'Mirror';
+
+  @override
+  String get tallySourceCustom => 'Custom';
+
+  @override
+  String get tallySourceLocalImport => 'Local file';
+
+  @override
+  String get tallyCustomUrlLabel => 'Custom model URL';
+
+  @override
+  String get tallyCustomUrlHint =>
+      'https://example.com/tally-1-0.6b-v1.0.0-Q4_K_M.gguf';
+
+  @override
+  String get tallyCustomUrlErrorEmpty => 'Enter a model download URL.';
+
+  @override
+  String get tallyCustomUrlErrorInvalid => 'Enter a valid HTTP or HTTPS URL.';
+
+  @override
+  String get tallyCustomUrlErrorScheme =>
+      'Only http:// and https:// URLs are supported.';
+
+  @override
+  String get tallyCustomUrlErrorHost => 'Enter a URL with a valid host name.';
+
+  @override
+  String get tallyDownloadButton => 'Download model';
+
+  @override
+  String get tallyResumeDownloadButton => 'Resume download';
+
+  @override
+  String get tallyRetryDownloadButton => 'Retry download';
+
+  @override
+  String get tallyImportButton => 'Import local GGUF';
+
+  @override
+  String get tallyPauseButton => 'Pause';
+
+  @override
+  String get tallyResumeButton => 'Resume';
+
+  @override
+  String get tallyCancelButton => 'Cancel';
+
+  @override
+  String tallyProgressSummary(int percent, String downloaded, String total) {
+    return '$percent% · $downloaded / $total';
+  }
+
+  @override
+  String get tallyVerifyingMessage => 'Verifying SHA-256 checksum…';
+
+  @override
+  String get tallyEnableSmartFillTitle => 'Enable on-device smart fill';
+
+  @override
+  String get tallyEnableSmartFillSubtitle =>
+      'Parse natural language into draft entries locally. Data never leaves this device.';
+
+  @override
+  String tallyInstalledSourceInfo(String source, String size) {
+    return 'Source: $source · $size';
+  }
+
+  @override
+  String tallyDeleteModelButton(String size) {
+    return 'Delete model ($size)';
+  }
+
+  @override
+  String get tallyDeleteDialogTitle => 'Delete on-device model?';
+
+  @override
+  String tallyDeleteDialogMessage(String size) {
+    return 'This removes the $size model file from this device. You can download or import it again at any time.';
+  }
+
+  @override
+  String get tallyModelDeletedSnack => 'Model deleted';
+
+  @override
+  String get tallyUnsupportedTitle => 'Not available on this device';
+
+  @override
+  String get tallyUnsupportedBody =>
+      'On-device parsing requires a 64-bit device with sufficient memory. Manual transaction entry continues to work as usual.';
+
+  @override
+  String get tallyErrorTitle => 'Model setup failed';
+
+  @override
+  String get tallyErrorInvalidUrl =>
+      'Check the custom model URL and try again.';
+
+  @override
+  String get tallyErrorNetwork =>
+      'Could not download the model. Check your network or switch to a mirror.';
+
+  @override
+  String tallyErrorHttp(String detail) {
+    return 'The download server returned an error ($detail).';
+  }
+
+  @override
+  String get tallyErrorResponseTooLarge =>
+      'The server sent more data than expected for this model. The partial file was discarded.';
+
+  @override
+  String get tallyErrorInvalidGguf => 'The file is not a valid GGUF model.';
+
+  @override
+  String tallyErrorSizeMismatch(String size) {
+    return 'File size does not match Tally-1 0.6B v1.0.0 ($size).';
+  }
+
+  @override
+  String get tallyErrorChecksumMismatch =>
+      'SHA-256 verification failed. The file may be corrupted or modified and was discarded.';
+
+  @override
+  String get tallyErrorStorage => 'Could not save the model to device storage.';
+
+  @override
+  String get tallyErrorBackupExclusion =>
+      'Could not exclude the model from device backups. Tap retry to apply backup settings.';
+
+  @override
+  String get tallyErrorFilePick => 'Could not read the selected file.';
 }

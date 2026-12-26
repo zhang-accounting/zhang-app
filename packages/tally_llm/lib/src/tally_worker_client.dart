@@ -862,6 +862,7 @@ void _workerEntryPoint(_WorkerInitMessage init) {
           // Atomic prefix reconciliation inside the same FIFO worker command:
           // C++ prefix_hash is the single source of truth; empty prefix
           // explicitly clears KV so no prior ledger's accounts can remain.
+          TallyPrefixStats? prefixStats;
           if (systemPrefix.isNotEmpty) {
             final pStats = native.setPrefix(
               engineHandle,
@@ -888,11 +889,12 @@ void _workerEntryPoint(_WorkerInitMessage init) {
               );
               break;
             }
+            prefixStats = pStats;
           } else {
             native.clearKv(engineHandle);
           }
 
-          final result = native.generate(
+          final generated = native.generate(
             handle: engineHandle,
             userSuffix: raw['userSuffix'] as String? ?? '',
             gbnfGrammar: raw['gbnfGrammar'] as String?,
@@ -906,6 +908,21 @@ void _workerEntryPoint(_WorkerInitMessage init) {
               });
             },
           );
+          final result = (prefixStats != null && !prefixStats.cacheHit)
+              ? TallyGenerationResult(
+                  text: generated.text,
+                  backendName: generated.backendName,
+                  ttftMs: generated.ttftMs + prefixStats.prefillMs,
+                  prefillMs: generated.prefillMs + prefixStats.prefillMs,
+                  decodeMs: generated.decodeMs,
+                  promptTokens: generated.promptTokens,
+                  cachedPrefixTokens: 0,
+                  generatedTokens: generated.generatedTokens,
+                  cancelled: generated.cancelled,
+                  peakRssBytes: generated.peakRssBytes,
+                  stopReason: generated.stopReason,
+                )
+              : generated;
           sendOk(id, result.toMap());
           break;
 

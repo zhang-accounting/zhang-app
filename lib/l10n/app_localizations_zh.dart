@@ -1582,4 +1582,166 @@ class AppLocalizationsZh extends AppLocalizations {
 
   @override
   String get setupUnreachable => '无法连接到服务器';
+
+  @override
+  String get tallySectionTitle => '本地 AI 记账';
+
+  @override
+  String tallyModelSubtitle(String revision, String size) {
+    return '$revision · $size · 100% 离线运行';
+  }
+
+  @override
+  String get tallyStatusNotDownloaded => '未下载';
+
+  @override
+  String get tallyStatusDownloading => '下载中';
+
+  @override
+  String get tallyStatusPaused => '已暂停';
+
+  @override
+  String get tallyStatusVerifying => '校验中';
+
+  @override
+  String get tallyStatusReady => '已就绪';
+
+  @override
+  String get tallyStatusError => '出错';
+
+  @override
+  String get tallyStatusUnsupported => '不支持';
+
+  @override
+  String get tallySourceLabel => '下载源';
+
+  @override
+  String get tallySourceHuggingFace => 'Hugging Face';
+
+  @override
+  String get tallySourceMirror => '镜像源';
+
+  @override
+  String get tallySourceCustom => '自定义';
+
+  @override
+  String get tallySourceLocalImport => '本地文件';
+
+  @override
+  String get tallyCustomUrlLabel => '自定义模型地址';
+
+  @override
+  String get tallyCustomUrlHint =>
+      'https://example.com/tally-1-0.6b-v1.0.0-Q4_K_M.gguf';
+
+  @override
+  String get tallyCustomUrlErrorEmpty => '请输入模型下载地址。';
+
+  @override
+  String get tallyCustomUrlErrorInvalid => '请输入有效的 HTTP 或 HTTPS 地址。';
+
+  @override
+  String get tallyCustomUrlErrorScheme => '仅支持 http:// 或 https:// 协议地址。';
+
+  @override
+  String get tallyCustomUrlErrorHost => '请输入包含有效主机名的地址。';
+
+  @override
+  String get tallyDownloadButton => '下载模型';
+
+  @override
+  String get tallyResumeDownloadButton => '继续下载';
+
+  @override
+  String get tallyRetryDownloadButton => '重试下载';
+
+  @override
+  String get tallyImportButton => '导入本地 GGUF';
+
+  @override
+  String get tallyPauseButton => '暂停';
+
+  @override
+  String get tallyResumeButton => '继续';
+
+  @override
+  String get tallyCancelButton => '取消';
+
+  @override
+  String tallyProgressSummary(int percent, String downloaded, String total) {
+    return '$percent% · $downloaded / $total';
+  }
+
+  @override
+  String get tallyVerifyingMessage => '正在校验 SHA-256 完整性…';
+
+  @override
+  String get tallyEnableSmartFillTitle => '启用本地 AI 智能填表';
+
+  @override
+  String get tallyEnableSmartFillSubtitle => '在设备端解析自然语言并预填记账草稿，数据不离开本机。';
+
+  @override
+  String tallyInstalledSourceInfo(String source, String size) {
+    return '来源：$source · $size';
+  }
+
+  @override
+  String tallyDeleteModelButton(String size) {
+    return '删除模型（释放 $size）';
+  }
+
+  @override
+  String get tallyDeleteDialogTitle => '删除本地模型？';
+
+  @override
+  String tallyDeleteDialogMessage(String size) {
+    return '将从本机删除 $size 的模型文件并释放存储空间。之后随时可以重新下载或导入。';
+  }
+
+  @override
+  String get tallyModelDeletedSnack => '已删除本地模型';
+
+  @override
+  String get tallyUnsupportedTitle => '当前设备不支持本地 AI';
+
+  @override
+  String get tallyUnsupportedBody => '本地 AI 记账需要 64 位设备及足够可用内存。手动记账功能不受影响。';
+
+  @override
+  String get tallyErrorTitle => '模型获取失败';
+
+  @override
+  String get tallyErrorInvalidUrl => '请检查自定义模型地址后重试。';
+
+  @override
+  String get tallyErrorNetwork => '下载失败，请检查网络连接或切换至镜像源。';
+
+  @override
+  String tallyErrorHttp(String detail) {
+    return '下载服务器返回错误（$detail）。';
+  }
+
+  @override
+  String get tallyErrorResponseTooLarge => '服务器返回的数据超出模型预期大小，已自动清理临时文件。';
+
+  @override
+  String get tallyErrorInvalidGguf => '所选文件不是有效的 GGUF 模型文件。';
+
+  @override
+  String tallyErrorSizeMismatch(String size) {
+    return '文件大小与 Tally-1 0.6B v1.0.0（$size）不匹配。';
+  }
+
+  @override
+  String get tallyErrorChecksumMismatch => 'SHA-256 校验未通过，文件可能已损坏或被篡改，已自动清理。';
+
+  @override
+  String get tallyErrorStorage => '无法将模型写入本机存储空间。';
+
+  @override
+  String get tallyErrorBackupExclusion => '无法将模型排除出设备备份，请点击重试以应用备份设置。';
+
+  @override
+  String get tallyErrorFilePick => '无法读取所选本地文件。';
 }

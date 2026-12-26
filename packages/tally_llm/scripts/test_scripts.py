@@ -20,6 +20,7 @@ from __future__ import annotations
 import hashlib
 import os
 import plistlib
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -247,6 +248,56 @@ def test_fetch_archive_verification_and_zero_gap_publication() -> None:
     print("PASS: fetch_llama_cpp.sh archive-derived verification & zero-gap publication tests")
 
 
+def test_android_copy_helper_java() -> None:
+    javac = shutil.which("javac")
+    java = shutil.which("java")
+    has_jdk = False
+    if javac and java:
+        probe = subprocess.run(
+            [javac, "-version"],
+            capture_output=True,
+            text=True,
+        )
+        has_jdk = probe.returncode == 0
+    if not has_jdk:
+        if os.environ.get("CI") == "true":
+            raise AssertionError(
+                "Working javac/java JDK must be available in CI to run TallyFileCopyHelperTest"
+            )
+        print("SKIP: JDK unavailable locally; skipping TallyFileCopyHelperTest")
+        return
+
+    pkg_root = SCRIPTS_DIR.parent
+    helper_src = (
+        pkg_root
+        / "android"
+        / "src"
+        / "main"
+        / "java"
+        / "com"
+        / "zhangaccounting"
+        / "tally_llm"
+        / "TallyFileCopyHelper.java"
+    )
+    test_src = pkg_root / "android" / "test_java" / "TallyFileCopyHelperTest.java"
+    assert helper_src.is_file(), f"Missing {helper_src}"
+    assert test_src.is_file(), f"Missing {test_src}"
+
+    with tempfile.TemporaryDirectory() as td:
+        subprocess.run(
+            [javac, "-d", td, str(helper_src), str(test_src)],
+            check=True,
+        )
+        proc = subprocess.run(
+            [java, "-cp", td, "com.zhangaccounting.tally_llm.TallyFileCopyHelperTest"],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        print(proc.stdout.strip())
+
+
 if __name__ == "__main__":
     test_strict_boolean_entitlement()
     test_fetch_archive_verification_and_zero_gap_publication()
+    test_android_copy_helper_java()
