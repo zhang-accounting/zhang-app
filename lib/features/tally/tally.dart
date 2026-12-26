@@ -1,0 +1,14 @@
+/// Pure-Dart contract core for on-device Tally transaction parsing:
+/// models, account/few-shot retrieval, prompt/ChatML formatting, dynamic GBNF
+/// compilation, Gates 1–4 validation, lossless form mapping, and backend
+/// abstraction.
+library;
+
+export 'tally_backend.dart';
+export 'tally_form_mapper.dart';
+export 'tally_gbnf.dart';
+export 'tally_models.dart';
+export 'tally_pipeline.dart';
+export 'tally_prompt.dart';
+export 'tally_retrieval.dart';
+export 'tally_validator.dart';
