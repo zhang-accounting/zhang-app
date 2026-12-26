@@ -46,8 +46,10 @@ def main() -> int:
     token_types.append(gguf.TokenType.NORMAL)
 
     vocab_size = len(tokens)
-    n_embd = 32
-    n_ff = 64
+    # head_dim = n_embd / n_head = 64 / 2 = 32, divisible by GGML_TYPE_Q8_0
+    # block size (32) so Q8_0 KV cache + Flash Attention are exercised for real.
+    n_embd = 64
+    n_ff = 128
     n_head = 2
     n_head_kv = 2
     n_ctx = 128
