@@ -1740,5 +1740,8 @@ class AppLocalizationsZh extends AppLocalizations {
   String get tallyErrorStorage => '无法将模型写入本机存储空间。';
 
   @override
+  String get tallyErrorBackupExclusion => '无法将模型排除出设备备份，请点击重试以应用备份设置。';
+
+  @override
   String get tallyErrorFilePick => '无法读取所选本地文件。';
 }

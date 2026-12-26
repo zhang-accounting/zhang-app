@@ -17,12 +17,14 @@ import 'package:zhang_app/ledger_session.dart';
 class _TestTallyModelManager extends TallyModelManager {
   _TestTallyModelManager({
     required super.prefs,
+    super.prefsStore,
     required TallyModelState initialState,
     this.onStartDownload,
     this.onPause,
     this.onCancel,
     this.onImport,
     this.onDelete,
+    this.deleteSucceeds = true,
   }) : super(autoInitialize: false) {
     value = initialState;
   }
@@ -32,6 +34,7 @@ class _TestTallyModelManager extends TallyModelManager {
   final VoidCallback? onCancel;
   final VoidCallback? onImport;
   final VoidCallback? onDelete;
+  final bool deleteSucceeds;
 
   void setTestState(TallyModelState next) => value = next;
 
@@ -64,14 +67,22 @@ class _TestTallyModelManager extends TallyModelManager {
   }
 
   @override
-  Future<void> deleteModel() async {
+  Future<bool> deleteModel() async {
     onDelete?.call();
+    if (!deleteSucceeds) {
+      value = value.copyWith(
+        stage: TallyModelStage.error,
+        errorKind: TallyModelErrorKind.storageError,
+      );
+      return false;
+    }
     value = value.copyWith(
       stage: TallyModelStage.notDownloaded,
       downloadedBytes: 0,
       installedFilePath: null,
       preferences: value.preferences.copyWith(installedSource: null),
     );
+    return true;
   }
 }
 
@@ -86,11 +97,14 @@ Future<_TestTallyModelManager> _pumpSettings(
   required TallyModelState initialState,
   Locale locale = const Locale('en'),
   ThemeData? theme,
+  TallyModelPreferencesStore Function(SharedPreferences prefs)?
+  prefsStoreBuilder,
   VoidCallback? onStartDownload,
   VoidCallback? onPause,
   VoidCallback? onCancel,
   VoidCallback? onImport,
   VoidCallback? onDelete,
+  bool deleteSucceeds = true,
 }) async {
   tester.view.physicalSize = const Size(780, 1688);
   tester.view.devicePixelRatio = 2.0;
@@ -100,12 +114,14 @@ Future<_TestTallyModelManager> _pumpSettings(
   final prefs = await SharedPreferences.getInstance();
   final manager = _TestTallyModelManager(
     prefs: prefs,
+    prefsStore: prefsStoreBuilder?.call(prefs),
     initialState: initialState,
     onStartDownload: onStartDownload,
     onPause: onPause,
     onCancel: onCancel,
     onImport: onImport,
     onDelete: onDelete,
+    deleteSucceeds: deleteSucceeds,
   );
   addTearDown(manager.dispose);
 
@@ -446,6 +462,80 @@ void main() {
           managerAfter.state.preferences.sourceMode,
           TallyDownloadSource.mirror,
         );
+      },
+    );
+
+    testWidgets(
+      'M2: does not show Model deleted snackbar when deleteModel returns false',
+      (tester) async {
+        await _pumpSettings(
+          tester,
+          deleteSucceeds: false,
+          initialState: TallyModelState(
+            spec: TallyModelRegistry.defaultModel,
+            stage: TallyModelStage.ready,
+            preferences: const TallyModelPreferences(enabled: true),
+            downloadedBytes: TallyModelRegistry.defaultModel.expectedBytes,
+            installedFilePath: '/tmp/tally.gguf',
+          ),
+        );
+
+        await tester.tap(find.byKey(const Key('settings.tally.deleteButton')));
+        await tester.pumpAndSettle();
+        await tester.tap(
+          find.byKey(const Key('settings.tally.deleteConfirmButton')),
+        );
+        await tester.pumpAndSettle();
+
+        expect(find.text('Model deleted'), findsNothing);
+        expect(
+          find.byKey(const Key('settings.tally.errorBanner')),
+          findsOneWidget,
+        );
+      },
+    );
+
+    testWidgets(
+      'L1: editing custom URL while focused keeps local text and cursor intact during state updates',
+      (tester) async {
+        final manager = await _pumpSettings(
+          tester,
+          initialState: TallyModelState(
+            spec: TallyModelRegistry.defaultModel,
+            stage: TallyModelStage.notDownloaded,
+            preferences: const TallyModelPreferences(
+              sourceMode: TallyDownloadSource.custom,
+            ),
+          ),
+        );
+
+        final fieldFinder = find.byKey(
+          const Key('settings.tally.customUrlField'),
+        );
+        await tester.tap(fieldFinder);
+        await tester.pump();
+        await tester.enterText(fieldFinder, 'https://example.com/a.gguf');
+        await tester.pump();
+
+        final editable = tester.widget<TextField>(fieldFinder);
+        // Place cursor in the middle of the URL.
+        editable.controller!.selection = const TextSelection.collapsed(
+          offset: 12,
+        );
+        await tester.pump();
+
+        // Simulate an older persisted state re-emission while user is still focused.
+        manager.setTestState(
+          manager.state.copyWith(
+            preferences: manager.state.preferences.copyWith(
+              customUrl: 'https://old',
+            ),
+          ),
+        );
+        await tester.pump();
+
+        expect(editable.controller!.text, 'https://example.com/a.gguf');
+        expect(editable.controller!.selection.baseOffset, 12);
       },
     );
   });

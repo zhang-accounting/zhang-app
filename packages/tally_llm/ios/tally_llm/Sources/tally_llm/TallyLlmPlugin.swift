@@ -147,6 +147,7 @@ private final class TallyStorageChannelHandler: NSObject,
 {
   private var pendingPickResult: FlutterResult?
   private var pendingPickMaxBytes: Int64?
+  private weak var activePicker: UIDocumentPickerViewController?
 
   static func register(with registrar: FlutterPluginRegistrar) {
     // Registered via TallyLlmPlugin.register(with:).
@@ -202,20 +203,29 @@ private final class TallyStorageChannelHandler: NSObject,
         return
       }
       if self.pendingPickResult != nil {
-        result(
-          FlutterError(
-            code: "PENDING_PICK",
-            message: "A file picker session is already active",
-            details: nil
+        // Recover cleanly if a previously tracked picker was already dismissed
+        // without triggering a delegate callback.
+        if let existing = self.activePicker,
+          existing.presentingViewController == nil && !existing.isBeingPresented
+        {
+          self.finishPendingPick(for: existing, value: nil)
+        } else {
+          result(
+            FlutterError(
+              code: "PENDING_PICK",
+              message: "A file picker session is already active",
+              details: nil
+            )
           )
-        )
-        return
+          return
+        }
       }
-      guard let presenter = self.topViewController() else {
+
+      guard let presenter = self.activeForegroundPresenter() else {
         result(
           FlutterError(
             code: "NO_VIEW_CONTROLLER",
-            message: "Unable to locate an active view controller for document picker",
+            message: "No foreground-active view controller available to present document picker",
             details: nil
           )
         )
@@ -230,9 +240,6 @@ private final class TallyStorageChannelHandler: NSObject,
         }
       }
 
-      self.pendingPickResult = result
-      self.pendingPickMaxBytes = maxBytes
-
       let picker = UIDocumentPickerViewController(
         forOpeningContentTypes: [UTType.data, UTType.item],
         asCopy: false
@@ -240,7 +247,37 @@ private final class TallyStorageChannelHandler: NSObject,
       picker.delegate = self
       picker.allowsMultipleSelection = false
       picker.presentationController?.delegate = self
-      presenter.present(picker, animated: true)
+
+      self.pendingPickResult = result
+      self.pendingPickMaxBytes = maxBytes
+      self.activePicker = picker
+
+      presenter.present(picker, animated: true) { [weak self, weak picker] in
+        guard let self = self, let picker = picker else { return }
+        if picker.presentingViewController == nil && self.activePicker === picker {
+          self.finishPendingPick(
+            for: picker,
+            value: FlutterError(
+              code: "PICKER_PRESENTATION_FAILED",
+              message: "Document picker failed to present",
+              details: nil
+            )
+          )
+        }
+      }
+
+      // If UIKit rejected presentation synchronously (e.g. concurrent transition),
+      // immediately release pending state so future imports are never blocked.
+      if picker.presentingViewController == nil && !picker.isBeingPresented {
+        self.finishPendingPick(
+          for: picker,
+          value: FlutterError(
+            code: "PICKER_PRESENTATION_FAILED",
+            message: "Document picker could not be presented",
+            details: nil
+          )
+        )
+      }
     }
   }
 
@@ -248,9 +285,8 @@ private final class TallyStorageChannelHandler: NSObject,
     _ controller: UIDocumentPickerViewController,
     didPickDocumentsAt urls: [URL]
   ) {
-    guard let callback = consumePendingResult() else { return }
     let maxBytes = pendingPickMaxBytes
-    pendingPickMaxBytes = nil
+    guard let callback = consumePendingResult(for: controller) else { return }
 
     guard let sourceUrl = urls.first else {
       callback(nil)
@@ -357,30 +393,61 @@ private final class TallyStorageChannelHandler: NSObject,
   }
 
   func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
-    pendingPickMaxBytes = nil
-    consumePendingResult()?(nil)
+    finishPendingPick(for: controller, value: nil)
   }
 
   func presentationControllerDidDismiss(_ presentationController: UIPresentationController) {
-    pendingPickMaxBytes = nil
-    consumePendingResult()?(nil)
+    guard let picker = presentationController.presentedViewController as? UIDocumentPickerViewController
+    else {
+      return
+    }
+    finishPendingPick(for: picker, value: nil)
   }
 
-  private func consumePendingResult() -> FlutterResult? {
+  private func finishPendingPick(for picker: UIDocumentPickerViewController, value: Any?) {
+    guard let callback = consumePendingResult(for: picker) else { return }
+    callback(value)
+  }
+
+  private func consumePendingResult(for picker: UIDocumentPickerViewController) -> FlutterResult? {
+    guard activePicker === picker else { return nil }
     let callback = pendingPickResult
     pendingPickResult = nil
+    pendingPickMaxBytes = nil
+    activePicker = nil
     return callback
   }
 
-  private func topViewController() -> UIViewController? {
-    let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
-    let activeScene =
-      scenes.first { $0.activationState == .foregroundActive } ?? scenes.first
-    let window =
-      activeScene?.windows.first { $0.isKeyWindow } ?? activeScene?.windows.first
-    var controller = window?.rootViewController
-    while let presented = controller?.presentedViewController {
+  /// Returns the top-most presentable view controller strictly from a
+  /// `.foregroundActive` `UIWindowScene`, rejecting controllers mid-transition.
+  private func activeForegroundPresenter() -> UIViewController? {
+    let activeScenes = UIApplication.shared.connectedScenes
+      .compactMap { $0 as? UIWindowScene }
+      .filter { $0.activationState == .foregroundActive }
+
+    guard let scene = activeScenes.first else {
+      return nil
+    }
+
+    let visibleWindows = scene.windows.filter { !$0.isHidden }
+    guard let window = visibleWindows.first(where: { $0.isKeyWindow }) ?? visibleWindows.first,
+      var controller = window.rootViewController
+    else {
+      return nil
+    }
+
+    while let presented = controller.presentedViewController {
+      if presented.isBeingDismissed || presented.isBeingPresented {
+        return nil
+      }
       controller = presented
+    }
+
+    if controller.isBeingDismissed || controller.isBeingPresented {
+      return nil
+    }
+    guard controller.presentedViewController == nil, controller.viewIfLoaded?.window != nil else {
+      return nil
     }
     return controller
   }

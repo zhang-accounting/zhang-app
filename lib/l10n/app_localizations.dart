@@ -3170,6 +3170,12 @@ abstract class AppLocalizations {
   /// **'Could not save the model to device storage.'**
   String get tallyErrorStorage;
 
+  /// No description provided for @tallyErrorBackupExclusion.
+  ///
+  /// In en, this message translates to:
+  /// **'Could not exclude the model from device backups. Tap retry to apply backup settings.'**
+  String get tallyErrorBackupExclusion;
+
   /// No description provided for @tallyErrorFilePick.
   ///
   /// In en, this message translates to:

@@ -512,5 +512,6 @@
   "tallyErrorSizeMismatch": "文件大小与 Tally-1 0.6B v1.0.0（{size}）不匹配。",
   "tallyErrorChecksumMismatch": "SHA-256 校验未通过，文件可能已损坏或被篡改，已自动清理。",
   "tallyErrorStorage": "无法将模型写入本机存储空间。",
+  "tallyErrorBackupExclusion": "无法将模型排除出设备备份，请点击重试以应用备份设置。",
   "tallyErrorFilePick": "无法读取所选本地文件。"
 }

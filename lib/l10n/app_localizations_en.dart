@@ -1815,5 +1815,9 @@ class AppLocalizationsEn extends AppLocalizations {
   String get tallyErrorStorage => 'Could not save the model to device storage.';
 
   @override
+  String get tallyErrorBackupExclusion =>
+      'Could not exclude the model from device backups. Tap retry to apply backup settings.';
+
+  @override
   String get tallyErrorFilePick => 'Could not read the selected file.';
 }

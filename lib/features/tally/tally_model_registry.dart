@@ -1,3 +1,5 @@
+import 'dart:convert';
+
 import 'package:flutter/foundation.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -180,6 +182,94 @@ String formatTallyTransferSpeed(double bytesPerSecond) {
   return '${bytesPerSecond.round()} B/s';
 }
 
+/// Trusted verification receipt persisted after a full streaming SHA-256 pass.
+///
+/// On app restart, `initialize()` checks the file's `GGUF` magic, exact size,
+/// and `lastModified` timestamp against this receipt. If the receipt is missing
+/// or does not match (for example if the file was modified externally with the
+/// same length), `initialize()` re-runs full Isolate SHA-256 verification.
+@immutable
+class TallyVerifiedFileReceipt {
+  const TallyVerifiedFileReceipt({
+    required this.modelId,
+    required this.fileName,
+    required this.sizeBytes,
+    required this.modifiedMillis,
+    required this.sha256,
+  });
+
+  final String modelId;
+  final String fileName;
+  final int sizeBytes;
+  final int modifiedMillis;
+  final String sha256;
+
+  bool matches({
+    required TallyModelSpec spec,
+    required int actualSizeBytes,
+    required int actualModifiedMillis,
+  }) {
+    return modelId == spec.id &&
+        fileName == spec.fileName &&
+        sizeBytes == spec.expectedBytes &&
+        actualSizeBytes == spec.expectedBytes &&
+        modifiedMillis == actualModifiedMillis &&
+        sha256.toLowerCase() == spec.expectedSha256.toLowerCase();
+  }
+
+  String toJsonString() => jsonEncode(<String, Object?>{
+    'modelId': modelId,
+    'fileName': fileName,
+    'sizeBytes': sizeBytes,
+    'modifiedMillis': modifiedMillis,
+    'sha256': sha256,
+  });
+
+  static TallyVerifiedFileReceipt? tryParse(String? raw) {
+    if (raw == null || raw.isEmpty) return null;
+    try {
+      final decoded = jsonDecode(raw);
+      if (decoded is! Map<Object?, Object?>) return null;
+      final modelId = decoded['modelId'];
+      final fileName = decoded['fileName'];
+      final sizeBytes = decoded['sizeBytes'];
+      final modifiedMillis = decoded['modifiedMillis'];
+      final sha256 = decoded['sha256'];
+      if (modelId is! String ||
+          fileName is! String ||
+          sizeBytes is! int ||
+          modifiedMillis is! int ||
+          sha256 is! String) {
+        return null;
+      }
+      return TallyVerifiedFileReceipt(
+        modelId: modelId,
+        fileName: fileName,
+        sizeBytes: sizeBytes,
+        modifiedMillis: modifiedMillis,
+        sha256: sha256,
+      );
+    } catch (_) {
+      return null;
+    }
+  }
+
+  @override
+  bool operator ==(Object other) {
+    if (identical(this, other)) return true;
+    return other is TallyVerifiedFileReceipt &&
+        other.modelId == modelId &&
+        other.fileName == fileName &&
+        other.sizeBytes == sizeBytes &&
+        other.modifiedMillis == modifiedMillis &&
+        other.sha256 == sha256;
+  }
+
+  @override
+  int get hashCode =>
+      Object.hash(modelId, fileName, sizeBytes, modifiedMillis, sha256);
+}
+
 /// Persisted user preferences for on-device Tally model distribution and usage.
 @immutable
 class TallyModelPreferences {
@@ -239,7 +329,8 @@ class TallyModelPreferences {
 
 const Object _sentinel = Object();
 
-/// [SharedPreferences]-backed persistence store for [TallyModelPreferences].
+/// [SharedPreferences]-backed persistence store for [TallyModelPreferences]
+/// and [TallyVerifiedFileReceipt].
 class TallyModelPreferencesStore {
   TallyModelPreferencesStore(this._prefs);
 
@@ -249,6 +340,7 @@ class TallyModelPreferencesStore {
   static const String keyDismissedOnboardingBanner =
       'tally.model.dismissed_onboarding_banner';
   static const String keyInstalledSource = 'tally.model.installed_source';
+  static const String keyVerifiedReceipt = 'tally.model.verified_receipt';
 
   final SharedPreferences _prefs;
 
@@ -267,6 +359,9 @@ class TallyModelPreferencesStore {
     );
   }
 
+  TallyVerifiedFileReceipt? loadVerifiedReceipt() =>
+      TallyVerifiedFileReceipt.tryParse(_prefs.getString(keyVerifiedReceipt));
+
   Future<void> setEnabled(bool value) => _prefs.setBool(keyEnabled, value);
 
   Future<void> setSourceMode(TallyDownloadSource mode) =>
@@ -282,5 +377,12 @@ class TallyModelPreferencesStore {
       return _prefs.remove(keyInstalledSource);
     }
     return _prefs.setString(keyInstalledSource, source.storageKey);
+  }
+
+  Future<void> setVerifiedReceipt(TallyVerifiedFileReceipt? receipt) {
+    if (receipt == null) {
+      return _prefs.remove(keyVerifiedReceipt);
+    }
+    return _prefs.setString(keyVerifiedReceipt, receipt.toJsonString());
   }
 }

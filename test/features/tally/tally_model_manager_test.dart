@@ -12,11 +12,64 @@ import 'package:zhang_app/features/tally/tally_model_registry.dart';
 import 'package:zhang_app/features/tally/tally_native_backend.dart';
 
 class _RecordingBackupExcluder implements TallyBackupExcluder {
+  _RecordingBackupExcluder({this.failOnPath});
+
   final List<String> excludedPaths = <String>[];
+  bool Function(String path)? failOnPath;
+  bool throwError = false;
 
   @override
-  Future<void> excludeFromBackup(String path) async {
+  Future<bool> excludeFromBackup(String path) async {
     excludedPaths.add(path);
+    if (throwError) {
+      throw const TallyStorageException(
+        'EXCLUDE_BACKUP_FAILED',
+        'Simulated error',
+      );
+    }
+    if (failOnPath != null && failOnPath!(path)) {
+      return false;
+    }
+    return true;
+  }
+}
+
+class _FailingPartFileWriter implements TallyPartFileWriter {
+  _FailingPartFileWriter(this._inner, {required this.failOnChunkIndex});
+
+  final TallyPartFileWriter _inner;
+  final int failOnChunkIndex;
+  int _chunksWritten = 0;
+
+  @override
+  Future<void> writeChunk(Uint8List chunk) async {
+    _chunksWritten++;
+    if (_chunksWritten == failOnChunkIndex) {
+      throw const FileSystemException('No space left on device');
+    }
+    await _inner.writeChunk(chunk);
+  }
+
+  @override
+  Future<void> flush() => _inner.flush();
+
+  @override
+  Future<void> close() => _inner.close();
+}
+
+class _DelayedCustomUrlPrefsStore extends TallyModelPreferencesStore {
+  _DelayedCustomUrlPrefsStore(super.prefs);
+
+  final List<String> writtenUrls = <String>[];
+  final List<Completer<void>> pendingGates = <Completer<void>>[];
+
+  @override
+  Future<void> setCustomUrl(String url) async {
+    final gate = Completer<void>();
+    pendingGates.add(gate);
+    await gate.future;
+    writtenUrls.add(url);
+    await super.setCustomUrl(url);
   }
 }
 
@@ -783,5 +836,581 @@ void main() {
         expect(manager.state.unsupportedReason, '32-bit device');
       },
     );
+
+    test('H1: coalesces double-tap startDownload before directory resolves and preserves single writer SHA-256', () async {
+      final payload = _makeSyntheticGguf(256 * 1024);
+      var httpRequests = 0;
+      var writersOpened = 0;
+
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(server.close);
+      server.listen((HttpRequest req) async {
+        httpRequests++;
+        req.response.statusCode = HttpStatus.ok;
+        req.response.headers.set(
+          HttpHeaders.contentLengthHeader,
+          payload.length.toString(),
+        );
+        req.response.add(payload);
+        await req.response.close();
+      });
+
+      final dirGate = Completer<Directory>();
+      final url = 'http://${server.address.address}:${server.port}/model.gguf';
+      final spec = _specForPayload(payload, hfUrl: url);
+
+      final manager = TallyModelManager(
+        prefs: prefs,
+        spec: spec,
+        supportDirectoryProvider: () => dirGate.future,
+        backupExcluder: _RecordingBackupExcluder(),
+        partFileWriterFactory: (file, mode) {
+          writersOpened++;
+          return RandomAccessPartFileWriter.open(file, mode);
+        },
+      );
+      addTearDown(manager.dispose);
+
+      // Double-tap before directory lookup resolves.
+      final f1 = manager.startDownload();
+      final f2 = manager.startDownload();
+      dirGate.complete(tempRoot);
+      await Future.wait([f1, f2]);
+
+      expect(httpRequests, 1);
+      expect(writersOpened, 1);
+      expect(manager.state.stage, TallyModelStage.ready);
+      expect(
+        sha256
+            .convert(await File(manager.state.installedFilePath!).readAsBytes())
+            .toString(),
+        spec.expectedSha256,
+      );
+    });
+
+    test('H1: rejects startDownload while importLocalFile is awaiting delayed picker', () async {
+      final payload = _makeSyntheticGguf(128 * 1024);
+      var httpRequests = 0;
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(server.close);
+      server.listen((HttpRequest req) async {
+        httpRequests++;
+        req.response.statusCode = HttpStatus.ok;
+        req.response.add(payload);
+        await req.response.close();
+      });
+
+      final pickedFile = File(
+        '${tempRoot.path}${Platform.pathSeparator}picked_delayed.gguf',
+      );
+      await pickedFile.writeAsBytes(payload);
+      final pickGate = Completer<TallyPickedFile?>();
+
+      final url = 'http://${server.address.address}:${server.port}/model.gguf';
+      final spec = _specForPayload(payload, hfUrl: url);
+
+      final manager = TallyModelManager(
+        prefs: prefs,
+        spec: spec,
+        supportDirectoryProvider: () async => tempRoot,
+        backupExcluder: _RecordingBackupExcluder(),
+        filePicker: _FakeFilePicker((_) => pickGate.future),
+      );
+      addTearDown(manager.dispose);
+
+      final importFuture = manager.importLocalFile();
+      // Attempt concurrent download while OS picker is still open.
+      await manager.startDownload();
+      expect(httpRequests, 0);
+
+      pickGate.complete(
+        TallyPickedFile(
+          path: pickedFile.path,
+          displayName: 'picked.gguf',
+          isTemporaryCopy: true,
+        ),
+      );
+      await importFuture;
+
+      expect(httpRequests, 0);
+      expect(manager.state.stage, TallyModelStage.ready);
+      expect(
+        manager.state.preferences.installedSource,
+        TallyInstalledSource.localImport,
+      );
+    });
+
+    test('H1: deleteModel during verification barrier waits and prevents stale ready commit', () async {
+      final payload = _makeSyntheticGguf(128 * 1024);
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(server.close);
+      server.listen((HttpRequest req) async {
+        req.response.statusCode = HttpStatus.ok;
+        req.response.add(payload);
+        await req.response.close();
+      });
+
+      final verifyEntered = Completer<void>();
+      final releaseVerify = Completer<void>();
+      final url = 'http://${server.address.address}:${server.port}/model.gguf';
+      final spec = _specForPayload(payload, hfUrl: url);
+
+      final manager = TallyModelManager(
+        prefs: prefs,
+        spec: spec,
+        supportDirectoryProvider: () async => tempRoot,
+        backupExcluder: _RecordingBackupExcluder(),
+        verifier: (req) async {
+          if (!verifyEntered.isCompleted) verifyEntered.complete();
+          await releaseVerify.future;
+          return verifyGgufFileInIsolate(req);
+        },
+      );
+      addTearDown(manager.dispose);
+
+      final dlFuture = manager.startDownload();
+      await verifyEntered.future;
+
+      // Request delete while download is paused inside verification.
+      final deleteFuture = manager.deleteModel();
+      releaseVerify.complete();
+
+      final deleted = await deleteFuture;
+      await dlFuture;
+
+      expect(deleted, isTrue);
+      expect(manager.state.stage, TallyModelStage.notDownloaded);
+      expect(manager.state.installedFilePath, isNull);
+      final modelDir = Directory(
+        '${tempRoot.path}${Platform.pathSeparator}${TallyModelRegistry.relativeModelDir}',
+      );
+      expect(
+        await File('${modelDir.path}${Platform.pathSeparator}${spec.fileName}')
+            .exists(),
+        isFalse,
+      );
+      expect(
+        await File(
+          '${modelDir.path}${Platform.pathSeparator}${spec.fileName}.part',
+        ).exists(),
+        isFalse,
+      );
+    });
+
+    test('H2: cancels upstream stream promptly on continuous 500 error, oversized 200, and wrong-offset 206', () async {
+      final expectedPayload = _makeSyntheticGguf(32 * 1024);
+
+      Future<({int chunksSent, bool clientDisconnected})> runScenario(
+        Future<void> Function(
+          HttpRequest req,
+          void Function() onChunkSent,
+          bool Function() isDisconnected,
+        )
+        handler, {
+        bool seedPart = false,
+        required TallyModelErrorKind expectedError,
+      }) async {
+        var chunksSent = 0;
+        var disconnected = false;
+        final serverDone = Completer<void>();
+        final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+        addTearDown(() => server.close(force: true));
+
+        server.listen((HttpRequest req) async {
+          unawaited(
+            req.response.done.then(
+              (_) {
+                disconnected = true;
+                if (!serverDone.isCompleted) serverDone.complete();
+              },
+              onError: (Object _) {
+                disconnected = true;
+                if (!serverDone.isCompleted) serverDone.complete();
+              },
+            ),
+          );
+          try {
+            await handler(req, () => chunksSent++, () => disconnected);
+          } catch (_) {
+            disconnected = true;
+          } finally {
+            if (!serverDone.isCompleted) serverDone.complete();
+          }
+        });
+
+        final subRoot = await tempRoot.createTemp('h2_');
+        final url =
+            'http://${server.address.address}:${server.port}/model.gguf';
+        final spec = _specForPayload(expectedPayload, hfUrl: url);
+
+        if (seedPart) {
+          final modelDir = Directory(
+            '${subRoot.path}${Platform.pathSeparator}${TallyModelRegistry.relativeModelDir}',
+          );
+          await modelDir.create(recursive: true);
+          await File(
+            '${modelDir.path}${Platform.pathSeparator}${spec.fileName}.part',
+          ).writeAsBytes(expectedPayload.sublist(0, 8 * 1024));
+        }
+
+        final manager = TallyModelManager(
+          prefs: prefs,
+          spec: spec,
+          supportDirectoryProvider: () async => subRoot,
+          backupExcluder: _RecordingBackupExcluder(),
+        );
+        addTearDown(manager.dispose);
+
+        await manager.startDownload();
+        expect(manager.state.stage, TallyModelStage.error);
+        expect(manager.state.errorKind, expectedError);
+        await serverDone.future.timeout(const Duration(seconds: 5));
+        return (chunksSent: chunksSent, clientDisconnected: disconnected);
+      }
+
+      // 1. Continuous chunked 500 error body.
+      final res500 = await runScenario((req, onChunk, isDisconnected) async {
+        req.response.statusCode = HttpStatus.internalServerError;
+        final block = Uint8List(64 * 1024);
+        for (var i = 0; i < 200 && !isDisconnected(); i++) {
+          req.response.add(block);
+          onChunk();
+          await Future<void>.delayed(const Duration(milliseconds: 5));
+        }
+        if (!isDisconnected()) {
+          await req.response.close();
+        }
+      }, expectedError: TallyModelErrorKind.httpError);
+      expect(res500.clientDisconnected, isTrue);
+      expect(res500.chunksSent, lessThan(40));
+
+      // 2. Oversized 200 announcing Content-Length > expectedBytes.
+      final res200 = await runScenario((req, onChunk, isDisconnected) async {
+        req.response.statusCode = HttpStatus.ok;
+        req.response.headers.set(
+          HttpHeaders.contentLengthHeader,
+          (expectedPayload.length * 100).toString(),
+        );
+        final block = Uint8List(64 * 1024);
+        for (var i = 0; i < 200 && !isDisconnected(); i++) {
+          req.response.add(block);
+          onChunk();
+          await Future<void>.delayed(const Duration(milliseconds: 5));
+        }
+        if (!isDisconnected()) {
+          await req.response.close();
+        }
+      }, expectedError: TallyModelErrorKind.responseTooLarge);
+      expect(res200.clientDisconnected, isTrue);
+      expect(res200.chunksSent, lessThan(40));
+
+      // 3. Wrong-offset 206 Content-Range.
+      final res206 = await runScenario(
+        (req, onChunk, isDisconnected) async {
+          req.response.statusCode = HttpStatus.partialContent;
+          req.response.headers.set(
+            HttpHeaders.contentRangeHeader,
+            'bytes 0-${expectedPayload.length - 1}/${expectedPayload.length}',
+          );
+          final block = Uint8List(8 * 1024);
+          for (var i = 0; i < 200 && !isDisconnected(); i++) {
+            req.response.add(block);
+            onChunk();
+            await Future<void>.delayed(const Duration(milliseconds: 5));
+          }
+          if (!isDisconnected()) {
+            await req.response.close();
+          }
+        },
+        seedPart: true,
+        expectedError: TallyModelErrorKind.networkError,
+      );
+      expect(res206.clientDisconnected, isTrue);
+      expect(res206.chunksSent, lessThan(40));
+    });
+
+    test('H3: disk write failure on first chunk and mid-stream reports storageError, never hangs, and retry succeeds', () async {
+      final payload = _makeSyntheticGguf(128 * 1024);
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(server.close);
+      server.listen((HttpRequest req) async {
+        req.response.statusCode = HttpStatus.ok;
+        final half = payload.length ~/ 2;
+        req.response.add(payload.sublist(0, half));
+        await req.response.flush();
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+        req.response.add(payload.sublist(half));
+        await req.response.close();
+      });
+
+      final url = 'http://${server.address.address}:${server.port}/model.gguf';
+      final spec = _specForPayload(payload, hfUrl: url);
+      var failOnChunk = 1;
+      var verifierCalls = 0;
+
+      final manager = TallyModelManager(
+        prefs: prefs,
+        spec: spec,
+        supportDirectoryProvider: () async => tempRoot,
+        backupExcluder: _RecordingBackupExcluder(),
+        partFileWriterFactory: (file, mode) async {
+          final real = await RandomAccessPartFileWriter.open(file, mode);
+          if (failOnChunk > 0) {
+            return _FailingPartFileWriter(real, failOnChunkIndex: failOnChunk);
+          }
+          return real;
+        },
+        verifier: (req) {
+          verifierCalls++;
+          return verifyGgufFileInIsolate(req);
+        },
+      );
+      addTearDown(manager.dispose);
+
+      // 1. First-chunk write failure.
+      await manager.startDownload();
+      expect(manager.state.stage, TallyModelStage.error);
+      expect(manager.state.errorKind, TallyModelErrorKind.storageError);
+      expect(verifierCalls, 0);
+      await manager.cancelAndDiscard();
+      expect(manager.state.stage, TallyModelStage.notDownloaded);
+
+      // 2. Mid-stream disk-full failure (chunk 2).
+      failOnChunk = 2;
+      await manager.startDownload();
+      expect(manager.state.stage, TallyModelStage.error);
+      expect(manager.state.errorKind, TallyModelErrorKind.storageError);
+      expect(verifierCalls, 0);
+
+      // 3. Disk space freed -> retry completes cleanly.
+      failOnChunk = 0;
+      await manager.cancelAndDiscard();
+      await manager.startDownload();
+      expect(manager.state.stage, TallyModelStage.ready);
+      expect(verifierCalls, 1);
+    });
+
+    test('M1: surfaces backup exclusion failure instead of silent ready and retries without re-downloading', () async {
+      final payload = _makeSyntheticGguf(96 * 1024);
+      var httpRequests = 0;
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(server.close);
+      server.listen((HttpRequest req) async {
+        httpRequests++;
+        req.response.statusCode = HttpStatus.ok;
+        req.response.add(payload);
+        await req.response.close();
+      });
+
+      final url = 'http://${server.address.address}:${server.port}/model.gguf';
+      final spec = _specForPayload(payload, hfUrl: url);
+      final excluder = _RecordingBackupExcluder(
+        failOnPath: (path) => path.endsWith('.gguf'),
+      );
+
+      final manager = TallyModelManager(
+        prefs: prefs,
+        spec: spec,
+        supportDirectoryProvider: () async => tempRoot,
+        backupExcluder: excluder,
+      );
+      addTearDown(manager.dispose);
+
+      await manager.startDownload();
+
+      expect(httpRequests, 1);
+      expect(manager.state.stage, TallyModelStage.error);
+      expect(
+        manager.state.errorKind,
+        TallyModelErrorKind.backupExclusionFailed,
+      );
+      expect(manager.state.isReady, isFalse);
+
+      // Retry when excluder throws an exception still surfaces failure cleanly.
+      excluder.failOnPath = null;
+      excluder.throwError = true;
+      final retryFailed = await manager.retryBackupExclusion();
+      expect(retryFailed, isFalse);
+      expect(
+        manager.state.errorKind,
+        TallyModelErrorKind.backupExclusionFailed,
+      );
+
+      // Retry after backup exclusion becomes healthy: zero extra HTTP downloads.
+      excluder.throwError = false;
+      await manager.startDownload();
+
+      expect(httpRequests, 1);
+      expect(manager.state.stage, TallyModelStage.ready);
+      expect(manager.state.isReady, isTrue);
+    });
+
+    test('M2: unified safe delete runs beforeDeleteHooks on init cleanup and returns false without throwing on unlink error', () async {
+      final payload = _makeSyntheticGguf(64 * 1024);
+      final spec = _specForPayload(
+        payload,
+        hfUrl: 'https://example.com/a.gguf',
+      );
+      final modelDir = Directory(
+        '${tempRoot.path}${Platform.pathSeparator}${TallyModelRegistry.relativeModelDir}',
+      );
+      await modelDir.create(recursive: true);
+      final installed = File(
+        '${modelDir.path}${Platform.pathSeparator}${spec.fileName}',
+      );
+
+      // 1. Abnormal-length official file cleaned during initialize() MUST run
+      //    beforeDeleteHooks before unlinking.
+      await installed.writeAsBytes(payload.sublist(0, 1024));
+      var hookCalls = 0;
+      final initManager = TallyModelManager(
+        prefs: prefs,
+        spec: spec,
+        supportDirectoryProvider: () async => tempRoot,
+        backupExcluder: _RecordingBackupExcluder(),
+        onBeforeDeleteModel: () async {
+          hookCalls++;
+          expect(await installed.exists(), isTrue);
+        },
+      );
+      addTearDown(initManager.dispose);
+
+      await initManager.initialize();
+      expect(hookCalls, 1);
+      expect(await installed.exists(), isFalse);
+      expect(initManager.state.stage, TallyModelStage.notDownloaded);
+
+      // 2. Failing unlink in deleteModel() returns false without throwing.
+      await installed.writeAsBytes(payload);
+      final failDeleteManager = TallyModelManager(
+        prefs: prefs,
+        spec: spec,
+        supportDirectoryProvider: () async => tempRoot,
+        backupExcluder: _RecordingBackupExcluder(),
+        fileUnlinker: (_) async => throw const FileSystemException('EACCES'),
+      );
+      addTearDown(failDeleteManager.dispose);
+      await failDeleteManager.initialize();
+      expect(failDeleteManager.state.stage, TallyModelStage.ready);
+
+      final deleted = await failDeleteManager.deleteModel();
+      expect(deleted, isFalse);
+      expect(failDeleteManager.state.stage, TallyModelStage.error);
+      expect(
+        failDeleteManager.state.errorKind,
+        TallyModelErrorKind.storageError,
+      );
+      expect(await installed.exists(), isTrue);
+    });
+
+    test('M4: deletes late temporary import copy if manager is disposed while picker is open', () async {
+      final payload = _makeSyntheticGguf(64 * 1024);
+      final spec = _specForPayload(
+        payload,
+        hfUrl: 'https://example.com/a.gguf',
+      );
+      final lateTemp = File(
+        '${tempRoot.path}${Platform.pathSeparator}late_import_copy.gguf',
+      );
+      await lateTemp.writeAsBytes(payload);
+
+      final pickGate = Completer<TallyPickedFile?>();
+      final manager = TallyModelManager(
+        prefs: prefs,
+        spec: spec,
+        supportDirectoryProvider: () async => tempRoot,
+        filePicker: _FakeFilePicker((_) => pickGate.future),
+        backupExcluder: _RecordingBackupExcluder(),
+      );
+
+      final importFuture = manager.importLocalFile();
+      manager.dispose();
+
+      pickGate.complete(
+        TallyPickedFile(
+          path: lateTemp.path,
+          displayName: 'late.gguf',
+          isTemporaryCopy: true,
+        ),
+      );
+      await importFuture;
+
+      expect(await lateTemp.exists(), isFalse);
+    });
+
+    test('M5: detects same-length corrupted model on restart, runs unload hook, and deletes it', () async {
+      final validPayload = _makeSyntheticGguf(128 * 1024);
+      final corruptSameLength = Uint8List.fromList(validPayload);
+      corruptSameLength[corruptSameLength.length - 1] ^= 0xFF;
+
+      final spec = _specForPayload(
+        validPayload,
+        hfUrl: 'https://example.com/a.gguf',
+      );
+      final modelDir = Directory(
+        '${tempRoot.path}${Platform.pathSeparator}${TallyModelRegistry.relativeModelDir}',
+      );
+      await modelDir.create(recursive: true);
+      final installed = File(
+        '${modelDir.path}${Platform.pathSeparator}${spec.fileName}',
+      );
+      await installed.writeAsBytes(corruptSameLength);
+
+      var unloadCalls = 0;
+      final manager = TallyModelManager(
+        prefs: prefs,
+        spec: spec,
+        supportDirectoryProvider: () async => tempRoot,
+        backupExcluder: _RecordingBackupExcluder(),
+        onBeforeDeleteModel: () async {
+          unloadCalls++;
+        },
+      );
+      addTearDown(manager.dispose);
+
+      await manager.initialize();
+
+      expect(unloadCalls, 1);
+      expect(await installed.exists(), isFalse);
+      expect(manager.state.stage, TallyModelStage.error);
+      expect(manager.state.errorKind, TallyModelErrorKind.checksumMismatch);
+    });
+
+    test('L1: serializes slow setCustomUrl writes so latest keystroke is preserved', () async {
+      final slowStore = _DelayedCustomUrlPrefsStore(prefs);
+      final manager = TallyModelManager(
+        prefs: prefs,
+        prefsStore: slowStore,
+        supportDirectoryProvider: () async => tempRoot,
+      );
+      addTearDown(manager.dispose);
+
+      final f1 = manager.setCustomUrl('https://a');
+      final f2 = manager.setCustomUrl('https://a.ex');
+      final f3 = manager.setCustomUrl('https://a.example.com/m.gguf');
+
+      // In-memory state immediately reflects latest keystroke.
+      expect(
+        manager.state.preferences.customUrl,
+        'https://a.example.com/m.gguf',
+      );
+
+      // Drain delayed persistence gates.
+      while (slowStore.pendingGates.isNotEmpty) {
+        final next = slowStore.pendingGates.removeAt(0);
+        if (!next.isCompleted) next.complete();
+        await Future<void>.delayed(Duration.zero);
+      }
+      await Future.wait([f1, f2, f3]);
+
+      expect(
+        prefs.getString(TallyModelPreferencesStore.keyCustomUrl),
+        'https://a.example.com/m.gguf',
+      );
+      expect(
+        manager.state.preferences.customUrl,
+        'https://a.example.com/m.gguf',
+      );
+    });
   });
 }

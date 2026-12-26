@@ -11,13 +11,16 @@ import android.os.Looper;
 import android.provider.OpenableColumns;
 
 import java.io.File;
-import java.io.FileOutputStream;
-import java.io.InputStream;
+import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
+import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import io.flutter.embedding.engine.plugins.FlutterPlugin;
 import io.flutter.embedding.engine.plugins.activity.ActivityAware;
@@ -31,7 +34,9 @@ import io.flutter.plugin.common.PluginRegistry;
  *
  * <p>Provides zero-third-party-dependency document picking via
  * {@link Intent#ACTION_OPEN_DOCUMENT} and a no-op {@code excludeFromBackup}
- * matching the iOS storage bridge.
+ * matching the iOS storage bridge. All background copy jobs are tracked to a
+ * single atomic completion point so replies are sent at most once and temporary
+ * files are cleaned up on errors or engine detachment.
  */
 public final class TallyLlmPlugin
     implements FlutterPlugin,
@@ -43,6 +48,9 @@ public final class TallyLlmPlugin
   private static final int REQUEST_CODE_PICK_GGUF = 0x5441;
 
   private final Handler mainHandler = new Handler(Looper.getMainLooper());
+  private final Object jobsLock = new Object();
+  private final Set<TallyFileCopyHelper.ActiveCopyJob> activeCopyJobs = new HashSet<>();
+
   private ExecutorService ioExecutor;
   private Context applicationContext;
   private MethodChannel storageChannel;
@@ -65,10 +73,29 @@ public final class TallyLlmPlugin
       storageChannel.setMethodCallHandler(null);
       storageChannel = null;
     }
-    if (ioExecutor != null) {
-      ioExecutor.shutdownNow();
-      ioExecutor = null;
+
+    if (pendingPickResult != null) {
+      MethodChannel.Result callback = pendingPickResult;
+      pendingPickResult = null;
+      pendingPickMaxBytes = -1L;
+      callback.success(null);
     }
+
+    ExecutorService executor = ioExecutor;
+    ioExecutor = null;
+    if (executor != null) {
+      executor.shutdownNow();
+    }
+
+    List<TallyFileCopyHelper.ActiveCopyJob> jobsToCancel;
+    synchronized (jobsLock) {
+      jobsToCancel = new ArrayList<>(activeCopyJobs);
+      activeCopyJobs.clear();
+    }
+    for (TallyFileCopyHelper.ActiveCopyJob job : jobsToCancel) {
+      job.cancelAndCleanup("DETACHED", "Plugin detached before selected file could be copied");
+    }
+
     applicationContext = null;
   }
 
@@ -185,50 +212,74 @@ public final class TallyLlmPlugin
       return true;
     }
 
-    executor.execute(() -> copyUriToTempFile(ctx, uri, maxBytes, callback));
+    final File tempFile =
+        new File(ctx.getCacheDir(), "tally_import_" + UUID.randomUUID().toString() + ".gguf");
+    final ContentResolver resolver = ctx.getContentResolver();
+    final String displayName = queryDisplayName(resolver, uri);
+    final AtomicBoolean deliveredOnMain = new AtomicBoolean(false);
+
+    final TallyFileCopyHelper.ActiveCopyJob job =
+        new TallyFileCopyHelper.ActiveCopyJob(
+            tempFile,
+            new TallyFileCopyHelper.CopyCallback() {
+              @Override
+              public void onSuccess(File file) {
+                Map<String, Object> response = new HashMap<>();
+                response.put("path", file.getAbsolutePath());
+                response.put("displayName", displayName);
+                response.put("isTemporaryCopy", Boolean.TRUE);
+                mainHandler.post(
+                    () -> {
+                      if (deliveredOnMain.compareAndSet(false, true)) {
+                        callback.success(response);
+                      } else {
+                        TallyFileCopyHelper.deleteQuietly(file);
+                      }
+                    });
+              }
+
+              @Override
+              public void onError(String code, String message) {
+                mainHandler.post(
+                    () -> {
+                      if (deliveredOnMain.compareAndSet(false, true)) {
+                        callback.error(code, message, null);
+                      }
+                    });
+              }
+            });
+
+    synchronized (jobsLock) {
+      activeCopyJobs.add(job);
+    }
+
+    try {
+      executor.execute(() -> runTrackedCopyJob(resolver, uri, maxBytes, job));
+    } catch (Exception e) {
+      synchronized (jobsLock) {
+        activeCopyJobs.remove(job);
+      }
+      job.cancelAndCleanup("DETACHED", e.getMessage());
+    }
     return true;
   }
 
-  private void copyUriToTempFile(
-      Context ctx, Uri uri, long maxBytes, MethodChannel.Result callback) {
-    File tempFile =
-        new File(ctx.getCacheDir(), "tally_import_" + UUID.randomUUID().toString() + ".gguf");
-    ContentResolver resolver = ctx.getContentResolver();
-    String displayName = queryDisplayName(resolver, uri);
+  private void runTrackedCopyJob(
+      ContentResolver resolver,
+      Uri uri,
+      long maxBytes,
+      TallyFileCopyHelper.ActiveCopyJob job) {
+    TallyFileCopyHelper.CopyOutcome outcome =
+        TallyFileCopyHelper.copyStreamToTempFile(
+            () -> resolver.openInputStream(uri),
+            job.tempFile,
+            maxBytes,
+            job.cancelled);
 
-    try (InputStream input = resolver.openInputStream(uri)) {
-      if (input == null) {
-        postError(callback, "IMPORT_OPEN_FAILED", "Unable to open selected document stream");
-        return;
-      }
-      long totalCopied = 0L;
-      byte[] buffer = new byte[256 * 1024];
-      try (FileOutputStream output = new FileOutputStream(tempFile)) {
-        int read;
-        while ((read = input.read(buffer)) != -1) {
-          totalCopied += read;
-          if (maxBytes > 0L && totalCopied > maxBytes) {
-            output.close();
-            //noinspection ResultOfMethodCallIgnored
-            tempFile.delete();
-            postError(callback, "FILE_TOO_LARGE", "Selected file exceeds expected size limit");
-            return;
-          }
-          output.write(buffer, 0, read);
-        }
-        output.getFD().sync();
-      }
-
-      Map<String, Object> response = new HashMap<>();
-      response.put("path", tempFile.getAbsolutePath());
-      response.put("displayName", displayName);
-      response.put("isTemporaryCopy", Boolean.TRUE);
-      mainHandler.post(() -> callback.success(response));
-    } catch (Exception e) {
-      //noinspection ResultOfMethodCallIgnored
-      tempFile.delete();
-      postError(callback, "IMPORT_COPY_FAILED", e.getMessage());
+    synchronized (jobsLock) {
+      activeCopyJobs.remove(job);
     }
+    job.deliverOnce(outcome);
   }
 
   private String queryDisplayName(ContentResolver resolver, Uri uri) {
@@ -248,9 +299,5 @@ public final class TallyLlmPlugin
     }
     String segment = uri.getLastPathSegment();
     return segment != null ? segment : "model.gguf";
-  }
-
-  private void postError(MethodChannel.Result callback, String code, String message) {
-    mainHandler.post(() -> callback.error(code, message, null));
   }
 }

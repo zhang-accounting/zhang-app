@@ -20,6 +20,7 @@ class TallySettingsSection extends ConsumerStatefulWidget {
 
 class _TallySettingsSectionState extends ConsumerState<TallySettingsSection> {
   late final TextEditingController _customUrlController;
+  late final FocusNode _customUrlFocusNode;
   bool _showCustomUrlValidation = false;
 
   @override
@@ -30,15 +31,19 @@ class _TallySettingsSectionState extends ConsumerState<TallySettingsSection> {
         .preferences
         .customUrl;
     _customUrlController = TextEditingController(text: initialUrl);
+    _customUrlFocusNode = FocusNode();
   }
 
   @override
   void dispose() {
+    _customUrlFocusNode.dispose();
     _customUrlController.dispose();
     super.dispose();
   }
 
   void _syncCustomUrlController(String persistedUrl) {
+    // L1: Never clobber local text or jump cursor while editing.
+    if (_customUrlFocusNode.hasFocus) return;
     if (_customUrlController.text != persistedUrl) {
       _customUrlController.value = TextEditingValue(
         text: persistedUrl,
@@ -111,8 +116,10 @@ class _TallySettingsSectionState extends ConsumerState<TallySettingsSection> {
       ),
     );
     if (confirmed == true && mounted) {
-      await ref.read(tallyModelManagerProvider.notifier).deleteModel();
-      if (mounted) {
+      final deleted = await ref
+          .read(tallyModelManagerProvider.notifier)
+          .deleteModel();
+      if (deleted && mounted) {
         ScaffoldMessenger.of(context)
           ..hideCurrentSnackBar()
           ..showSnackBar(SnackBar(content: Text(l10n.tallyModelDeletedSnack)));
@@ -182,6 +189,7 @@ class _TallySettingsSectionState extends ConsumerState<TallySettingsSection> {
       TallyModelStage.error => _DownloadSetupBody(
         state: state,
         customUrlController: _customUrlController,
+        customUrlFocusNode: _customUrlFocusNode,
         customUrlErrorText: _customUrlErrorText(context.l10n, state),
         onSourceChanged: (source) {
           setState(() => _showCustomUrlValidation = false);
@@ -339,6 +347,7 @@ class _DownloadSetupBody extends StatelessWidget {
   const _DownloadSetupBody({
     required this.state,
     required this.customUrlController,
+    required this.customUrlFocusNode,
     required this.customUrlErrorText,
     required this.onSourceChanged,
     required this.onCustomUrlChanged,
@@ -348,6 +357,7 @@ class _DownloadSetupBody extends StatelessWidget {
 
   final TallyModelState state;
   final TextEditingController customUrlController;
+  final FocusNode customUrlFocusNode;
   final String? customUrlErrorText;
   final ValueChanged<TallyDownloadSource> onSourceChanged;
   final ValueChanged<String> onCustomUrlChanged;
@@ -425,6 +435,7 @@ class _DownloadSetupBody extends StatelessWidget {
           TextField(
             key: const Key('settings.tally.customUrlField'),
             controller: customUrlController,
+            focusNode: customUrlFocusNode,
             keyboardType: TextInputType.url,
             autocorrect: false,
             enableSuggestions: false,
@@ -699,6 +710,8 @@ class _ErrorBanner extends StatelessWidget {
       TallyModelErrorKind.sizeMismatch => l10n.tallyErrorSizeMismatch(size),
       TallyModelErrorKind.checksumMismatch => l10n.tallyErrorChecksumMismatch,
       TallyModelErrorKind.storageError => l10n.tallyErrorStorage,
+      TallyModelErrorKind.backupExclusionFailed =>
+        l10n.tallyErrorBackupExclusion,
       TallyModelErrorKind.filePickError => l10n.tallyErrorFilePick,
       TallyModelErrorKind.unsupportedDevice => l10n.tallyUnsupportedBody,
       null => l10n.tallyErrorNetwork,

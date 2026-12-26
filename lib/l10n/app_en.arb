@@ -1091,5 +1091,6 @@
   },
   "tallyErrorChecksumMismatch": "SHA-256 verification failed. The file may be corrupted or modified and was discarded.",
   "tallyErrorStorage": "Could not save the model to device storage.",
+  "tallyErrorBackupExclusion": "Could not exclude the model from device backups. Tap retry to apply backup settings.",
   "tallyErrorFilePick": "Could not read the selected file."
 }
