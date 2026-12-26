@@ -27,7 +27,10 @@ WORK_DIR="${TALLY_IOS_BUILD_DIR:-${PKG_DIR}/build/ios_xcframework}"
 OUT_XCFW="${PKG_DIR}/ios/tally_llm/Frameworks/tally_llm_native.xcframework"
 
 JOBS="$(sysctl -n hw.ncpu 2>/dev/null || echo 4)"
-COMMON_FLAGS="-O3 -Wno-macro-redefined -Wno-shorten-64-to-32 -Wno-unused-command-line-argument -g"
+# Use -Os with line-table debug info on host C++ control/model-loading code so
+# the iOS IPA delta stays compact (< 4 MB) while Metal GPU shaders and Apple
+# Accelerate BLAS kernels run at full speed.
+COMMON_FLAGS="-Os -gline-tables-only -Wno-macro-redefined -Wno-shorten-64-to-32 -Wno-unused-command-line-argument"
 
 mkdir -p "${WORK_DIR}"
 EXPORTS_FILE="${WORK_DIR}/tally_exports_darwin.txt"

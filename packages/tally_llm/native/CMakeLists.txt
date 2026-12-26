@@ -57,6 +57,9 @@ if (APPLE)
   set(GGML_ACCELERATE ON CACHE BOOL "" FORCE)
   set(GGML_BLAS ON CACHE BOOL "" FORCE)
   set(GGML_BLAS_VENDOR "Apple" CACHE STRING "" FORCE)
+  # iOS uses Metal GPU + Apple Accelerate BLAS; disable large CPU llamafile
+  # SGEMM templates to keep the XCFramework and IPA footprint compact.
+  set(GGML_LLAMAFILE OFF CACHE BOOL "" FORCE)
 else()
   set(GGML_METAL OFF CACHE BOOL "" FORCE)
   set(GGML_ACCELERATE OFF CACHE BOOL "" FORCE)

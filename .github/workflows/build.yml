@@ -307,7 +307,7 @@ jobs:
           cp build/ios/ipa/*.ipa zhang-app-ios.ipa
           echo "=== iOS signed IPA sizes ==="
           ls -lh zhang-app-ios.ipa
-          unzip -l zhang-app-ios.ipa | grep tally_llm_native || true
+          unzip -v zhang-app-ios.ipa | grep tally_llm_native || true
       - if: env.SIGN == 'true'
         uses: actions/upload-artifact@v4
         with:
