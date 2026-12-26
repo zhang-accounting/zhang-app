@@ -206,12 +206,46 @@ Future<TallyPipelineOutcome> runTallyContractPipeline({
     activeCurrencies: activeCurrencies,
   );
 
+  // Bind warmUp and infer to the same ledger/session AND operation generation
+  // so either a ledger switch or a plain cancel() occurring during or
+  // immediately after warmUp (including via onActivity in warmUp's finally)
+  // aborts cleanly and never proceeds to infer.
+  final startSessionGen = backend.sessionGeneration;
+  final startOpGen = backend.operationGeneration;
+
   if (!prepared.usedAccountPruning &&
       backend.capabilities.supportsKvPrefixCache) {
-    await backend.warmUp(
+    final warmUpResult = await backend.warmUp(
       prepared.prompt.systemPrefix,
       prefixHash: prepared.prompt.systemPrefixHash,
     );
+    if (warmUpResult.cancelled ||
+        backend.status == TallyBackendStatus.unloaded ||
+        backend.sessionGeneration != startSessionGen ||
+        backend.operationGeneration != startOpGen) {
+      return TallyPipelineOutcome(
+        prepared: prepared,
+        response: TallyInferenceResponse(
+          rawOutput: '',
+          promptTokens: warmUpResult.promptTokens,
+          completionTokens: 0,
+          latencyMs: warmUpResult.latencyMs,
+          prefixCacheHit: warmUpResult.cacheHit,
+          cancelled: true,
+        ),
+        validation: const TallyValidationReport(
+          valid: false,
+          issues: [],
+          gateResults: {
+            'schema': false,
+            'numeric_anchor': false,
+            'balance': false,
+            'accounts': false,
+          },
+        ),
+        mapping: null,
+      );
+    }
   }
 
   final response = await backend.infer(
@@ -219,7 +253,10 @@ Future<TallyPipelineOutcome> runTallyContractPipeline({
     onToken: onToken,
   );
 
-  if (response.cancelled || backend.status == TallyBackendStatus.unloaded) {
+  if (response.cancelled ||
+      backend.status == TallyBackendStatus.unloaded ||
+      backend.sessionGeneration != startSessionGen ||
+      backend.operationGeneration != startOpGen) {
     final cancelledResp = response.cancelled
         ? response
         : TallyInferenceResponse(

@@ -1194,6 +1194,30 @@ some reasoning
               '14.75',
               ['4242'],
             ),
+            // Explicit last-4, masked card, and serial identifiers followed by
+            // ISO currency + date/time must NOT inherit the `Card:` date/time
+            // exception.
+            (
+              'credit card last-4 followed by USD and time with real total',
+              'TOTAL 14.75 USD\n信用卡尾号8821 USD 10:15',
+              'USD',
+              '14.75',
+              ['8821'],
+            ),
+            (
+              'masked VISA card followed by USD and time with real total',
+              'TOTAL 14.75 USD\nVISA **** 4242 USD 10:15',
+              'USD',
+              '14.75',
+              ['4242'],
+            ),
+            (
+              'WeChat serial followed by CNY and date with real total',
+              'TOTAL 62.80 CNY\n微信支付流水号 420000192837 CNY 2026-12-25',
+              'CNY',
+              '62.80',
+              ['420000192837'],
+            ),
             // European decimal amounts with sentence-ending period or ellipsis.
             (
               'European decimal followed by sentence period',
@@ -1314,6 +1338,18 @@ some reasoning
               '1280',
             ),
             (
+              'Card with colon + integer amount with currency unit before time',
+              'Card: 1280 JPY 10:15',
+              'JPY',
+              '1280',
+            ),
+            (
+              'Card with colon + integer amount with currency unit before date',
+              'Card: 1280 JPY 2026-12-25',
+              'JPY',
+              '1280',
+            ),
+            (
               'Card with colon + dollar amount',
               'Card: \$14.75',
               'USD',
@@ -1332,6 +1368,40 @@ some reasoning
           isTrue,
           reason: '$name must preserve $goodAmt: ${report.formatFeedback()}',
         );
+      }
+
+      // Explicit identifier labels followed by ISO currency + date/time must
+      // remain masked even when no other amount is present.
+      final standaloneIdentifierDates =
+          <(String name, String text, String currency, String badAmount)>[
+            (
+              'standalone last-4 followed by USD and time',
+              '信用卡尾号8821 USD 10:15',
+              'USD',
+              '8821',
+            ),
+            (
+              'standalone masked VISA followed by USD and time',
+              'VISA **** 4242 USD 10:15',
+              'USD',
+              '4242',
+            ),
+            (
+              'standalone WeChat serial followed by CNY and date',
+              '微信支付流水号 420000192837 CNY 2026-12-25',
+              'CNY',
+              '420000192837',
+            ),
+          ];
+
+      for (final (name, text, cur, badAmt) in standaloneIdentifierDates) {
+        final report = validateTallyTransaction(
+          makeTwoLeg(badAmt, cur),
+          openAccounts: _sampleAccounts,
+          sourceText: text,
+        );
+        expect(report.valid, isFalse, reason: '$name must reject $badAmt');
+        expect(report.gateResults['numeric_anchor'], isFalse);
       }
     });
   });

@@ -1,0 +1,26 @@
+{
+  global:
+    tally_abi_version;
+    tally_last_error_code;
+    tally_config_default;
+    tally_cancel_flag_set;
+    tally_cancel_flag_get;
+    tally_signal_global_cancel;
+    tally_query_available_memory;
+    tally_available_memory_bytes;
+    tally_alloc_owner_epoch;
+    tally_engine_create;
+    tally_engine_create_with_owner;
+    tally_engine_set_prefix;
+    tally_engine_generate;
+    tally_engine_clear_kv;
+    tally_engine_destroy;
+    tally_engine_bind_owner_epoch;
+    tally_engine_destroy_for_epoch;
+    tally_active_engine_count;
+    tally_runtime_info;
+    tally_free_string;
+    tally_result_free;
+  local:
+    *;
+};

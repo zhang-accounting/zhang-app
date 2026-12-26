@@ -1,0 +1,9 @@
+build/
+.dart_tool/
+pubspec.lock
+native/.llama-cpp-cache/
+native/build*/
+ios/tally_llm/Frameworks/tally_llm_native.xcframework/
+ios/tally_llm/.build/
+android/.cxx/
+android/build/

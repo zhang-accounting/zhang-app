@@ -1,0 +1,72 @@
+group = 'com.zhangaccounting.tally_llm'
+version = '0.1.0'
+
+buildscript {
+    repositories {
+        google()
+        mavenCentral()
+    }
+}
+
+rootProject.allprojects {
+    repositories {
+        google()
+        mavenCentral()
+    }
+}
+
+apply plugin: 'com.android.library'
+
+android {
+    namespace = 'com.zhangaccounting.tally_llm'
+    compileSdk = flutter.compileSdkVersion
+    ndkVersion = flutter.ndkVersion
+
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
+    }
+
+    defaultConfig {
+        minSdk = 24
+
+        // Build native inference library for 64-bit arm64-v8a by default
+        // (excludes 32-bit armeabi-v7a; 32-bit devices degrade gracefully in
+        // Dart). Pass -PtallyAndroidAbis=arm64-v8a,x86_64 for x86_64 emulator
+        // debugging when needed.
+        def requestedAbis = project.hasProperty('tallyAndroidAbis')
+            ? project.property('tallyAndroidAbis').toString().split(',').collect { it.trim() }.findAll { !it.isEmpty() }
+            : ['arm64-v8a']
+        ndk {
+            abiFilters.addAll(requestedAbis)
+        }
+
+        externalNativeBuild {
+            cmake {
+                def cmakeArgs = [
+                    '-DANDROID_STL=c++_static',
+                    '-DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON',
+                    '-DTALLY_BUILD_STATIC=OFF',
+                    '-DTALLY_BUILD_TESTS=OFF',
+                ]
+                def llamaDir = System.getenv('TALLY_LLAMA_CPP_DIR')
+                if (llamaDir != null && !llamaDir.trim().isEmpty()) {
+                    cmakeArgs.add("-DTALLY_LLAMA_CPP_DIR=${llamaDir.trim()}")
+                }
+                arguments.addAll(cmakeArgs)
+            }
+        }
+    }
+
+    externalNativeBuild {
+        cmake {
+            path = '../native/CMakeLists.txt'
+        }
+    }
+
+    buildTypes {
+        release {
+            minifyEnabled = false
+        }
+    }
+}

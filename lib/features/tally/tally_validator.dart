@@ -1043,7 +1043,11 @@ bool _hasThousandsContinuation(String text, int pos) =>
     _isAsciiDigit(text.codeUnitAt(pos + 3)) &&
     (pos + 4 >= text.length || !_isAsciiDigit(text.codeUnitAt(pos + 4)));
 
-bool _hasTrailingCurrencyUnit(String text, int pos) {
+bool _hasTrailingCurrencyUnit(
+  String text,
+  int pos, {
+  List<(int, int)> dateTimeSpans = const [],
+}) {
   if (_trailingCjkCurrencyUnitRe.matchAsPrefix(text, pos) != null) {
     return true;
   }
@@ -1052,7 +1056,26 @@ bool _hasTrailingCurrencyUnit(String text, int pos) {
   // If the ISO code is immediately followed by horizontal space + a number
   // (e.g. `CNY 62.80`, `USD 14.75`), it prefixes the next amount rather than
   // acting as a suffix currency unit on the preceding identifier or card tail.
-  return _followingPrefixedAmountRe.matchAsPrefix(text, isoMatch.end) == null;
+  // For ambiguous payment-method labels (e.g. `Card: 1280 JPY 10:15` or
+  // `Card: 1280 JPY 2026-12-25`), callers pass `dateTimeSpans` so a following
+  // recognized date/time token does not mask the real amount; explicit serial
+  // numbers, last-4 labels, card-number labels, and masked cards omit
+  // `dateTimeSpans` so those identifiers stay masked.
+  final nextAmountMatch = _followingPrefixedAmountRe.matchAsPrefix(
+    text,
+    isoMatch.end,
+  );
+  if (nextAmountMatch == null) return true;
+  if (dateTimeSpans.isEmpty) return false;
+  final nextDigitStart = nextAmountMatch.end - 1;
+  if (_skipHorizontalSpaces(text, isoMatch.end) == nextDigitStart) {
+    for (final (start, end) in dateTimeSpans) {
+      if (nextDigitStart >= start && nextDigitStart < end) {
+        return true;
+      }
+    }
+  }
+  return false;
 }
 
 int _findLineStart(String text, int pos) {
@@ -1064,13 +1087,14 @@ int _findLineStart(String text, int pos) {
 }
 
 List<(int, int)> _collectNonAmountSpansStageB(String text) {
-  final spans = <(int, int)>[];
-  _collectDateTimeSpans(text, spans);
+  final dateTimeSpans = <(int, int)>[];
+  _collectDateTimeSpans(text, dateTimeSpans);
+  final spans = <(int, int)>[...dateTimeSpans];
   _collectRefIdSpans(text, spans);
   _collectLast4LabelSpans(text, spans);
   _collectMaskedCardSpans(text, spans);
   _collectCardNumberSpans(text, spans);
-  _collectTaggedCardTailSpans(text, spans);
+  _collectTaggedCardTailSpans(text, spans, dateTimeSpans);
   return spans;
 }
 
@@ -1165,7 +1189,9 @@ void _collectLast4LabelSpans(String text, List<(int, int)> spans) {
           spans.add((match.start, closePos + 1));
         }
       } else {
-        if (!hadMask && _hasTrailingCurrencyUnit(text, digitEnd)) continue;
+        if (!hadMask && _hasTrailingCurrencyUnit(text, digitEnd)) {
+          continue;
+        }
         spans.add((match.start, digitEnd));
       }
     } else {
@@ -1308,7 +1334,11 @@ void _collectCardNumberSpans(String text, List<(int, int)> spans) {
   }
 }
 
-void _collectTaggedCardTailSpans(String text, List<(int, int)> spans) {
+void _collectTaggedCardTailSpans(
+  String text,
+  List<(int, int)> spans,
+  List<(int, int)> dateTimeSpans,
+) {
   // Explicit parenthesized or colon-separated 4-digit card tails such as
   // `VISA Card (4242)`, `Card: 4242`, `信用卡（8821）`, and `银行卡: 8821`.
   // Bare payment-method amount lines (`Card 1280 JPY`, `Card $14.75`,
@@ -1343,7 +1373,11 @@ void _collectTaggedCardTailSpans(String text, List<(int, int)> spans) {
       final digitEnd = _scanAsciiDigits(text, p);
       if (digitEnd - p != 4) continue;
       if (_hasDecimalContinuation(text, digitEnd) ||
-          _hasTrailingCurrencyUnit(text, digitEnd)) {
+          _hasTrailingCurrencyUnit(
+            text,
+            digitEnd,
+            dateTimeSpans: dateTimeSpans,
+          )) {
         continue;
       }
       spans.add((match.start, digitEnd));
