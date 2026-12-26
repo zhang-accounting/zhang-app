@@ -54,7 +54,7 @@ def main() -> int:
     n_ff = 256
     n_head = 2
     n_head_kv = 2
-    n_ctx = 128
+    n_ctx = 256
 
     writer = gguf.GGUFWriter(out_path, arch="llama")
     writer.add_name("tally-ci-tiny-test")

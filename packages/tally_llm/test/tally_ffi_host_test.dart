@@ -194,9 +194,9 @@ void main() {
             await worker.load(
               TallyEngineConfig(
                 modelPath: testGgufPath,
-                nCtx: 64,
-                nBatch: 32,
-                nUbatch: 16,
+                nCtx: 256,
+                nBatch: 64,
+                nUbatch: 32,
                 nGpuLayers: 0,
                 minAvailableMemoryBytes: 0,
               ),

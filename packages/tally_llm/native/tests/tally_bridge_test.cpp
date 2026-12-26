@@ -173,9 +173,10 @@ void test_real_tiny_gguf(const char* model_path) {
   char* err = nullptr;
   tally_config cfg = tally_config_default();
   cfg.model_path = model_path;
-  cfg.n_ctx = 64;
-  cfg.n_batch = 32;
-  cfg.n_ubatch = 16;
+  // Flash Attention aligns n_ctx to a multiple of 256 in llama.cpp.
+  cfg.n_ctx = 256;
+  cfg.n_batch = 64;
+  cfg.n_ubatch = 32;
   cfg.n_gpu_layers = 0;
   cfg.min_available_memory_bytes = 0;
 
@@ -225,7 +226,7 @@ void test_real_tiny_gguf(const char* model_path) {
   err = nullptr;
 
   // 4. Re-pin prefix A -> overflow prefix B -> re-pin prefix A.
-  const std::string huge_prefix(256, 'X');
+  const std::string huge_prefix(300, 'X');
   rc = tally_engine_set_prefix(
       engine, huge_prefix.data(), huge_prefix.size(), "hash-huge", 9, nullptr,
       &pstats, &err);
@@ -293,17 +294,17 @@ void test_real_tiny_gguf(const char* model_path) {
 
   // 9. Context-full truncation reports TALLY_STOP_CONTEXT_FULL (not EOG).
   tally_engine_clear_kv(engine);
-  const std::string almost_full(62, 'a');  // BOS + 62 tokens = 63 of 64 ctx
+  const std::string almost_full(254, 'a');  // BOS + 254 tokens = 255 of 256 ctx
   rc = tally_engine_generate(
       engine, almost_full.data(), almost_full.size(), strict_grammar.data(),
       strict_grammar.size(), 32, nullptr, nullptr, nullptr, &gres, &err);
-  TALLY_CHECK(rc == TALLY_OK);
+  TALLY_CHECK_OK(rc, err);
   TALLY_CHECK(gres.stop_reason == TALLY_STOP_CONTEXT_FULL);
   TALLY_CHECK(gres.generated_tokens == 1);
   tally_result_free(&gres);
 
   // 10. Exact context overflow (prompt >= n_ctx) returns TALLY_ERR_CONTEXT_OVERFLOW.
-  const std::string exact_full(64, 'a');
+  const std::string exact_full(256, 'a');
   rc = tally_engine_generate(
       engine, exact_full.data(), exact_full.size(), nullptr, 0, 8, nullptr,
       nullptr, nullptr, &gres, &err);
