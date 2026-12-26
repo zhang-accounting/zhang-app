@@ -16,8 +16,11 @@ const testProfile = ServerProfile(id: 'p1', name: 'Family', baseUrl: 'http://127
 /// ledger errors from [errors], …), info / options / commodities fixtures,
 /// and records every request in [adapter].
 class FakeZhangServer {
-  FakeZhangServer({List<Map<String, Object?>>? journals, this.withErrors = false})
-    : journals = journals ?? [] {
+  FakeZhangServer({
+    List<Map<String, Object?>>? journals,
+    this.withErrors = false,
+    this.commodities,
+  }) : journals = journals ?? [] {
     builtins.answers['journals.errors'] = (_) {
       final captured = singleResult('errors.json');
       return withErrors ? captured : {'columns': captured['columns'], 'rows': const <Object?>[], 'total': 0};
@@ -25,6 +28,9 @@ class FakeZhangServer {
   }
 
   final List<Map<String, Object?>> journals;
+
+  /// Optional override for `GET /api/commodities` (`data` list).
+  List<Map<String, Object?>>? commodities;
 
   /// Report the two captured ledger errors (`errors.json`) instead of none.
   bool withErrors;
@@ -109,7 +115,11 @@ class FakeZhangServer {
           : jsonResponse({'message': 'the ledger failed to reload: ${reloadFailure!['message']}'}, status: 409);
     }
     if (path.endsWith('/options')) return jsonResponse(fixture('options.json'));
-    if (path.endsWith('/commodities')) return jsonResponse(fixture('commodities.json'));
+    if (path.endsWith('/commodities')) {
+      return commodities != null
+          ? jsonResponse({'data': commodities})
+          : jsonResponse(fixture('commodities.json'));
+    }
     return jsonResponse({'message': 'not found'}, status: 404);
   }
 }

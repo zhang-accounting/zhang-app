@@ -30,6 +30,40 @@ void main() {
       expect(json, '{"number":"0.00000001","commodity":"BTC"}');
       expect(jsonEncode(Amount(d('-1E+3'), 'CNY').toJson()), '{"number":"-1000","commodity":"CNY"}');
     });
+
+    test('CalculatedAmount tracks unconverted amounts and includes them in equality', () {
+      final a = CalculatedAmount(
+        calculated: Amount(Decimal.zero, 'CNY'),
+        detail: {'JPY': d('2480')},
+        unconverted: {'JPY': d('2480'), 'EUR': Decimal.zero},
+      );
+      expect(a.hasUnconverted, isTrue);
+      expect(a.nonZeroUnconverted, [Amount(d('2480'), 'JPY')]);
+
+      final b = CalculatedAmount(
+        calculated: Amount(Decimal.zero, 'CNY'),
+        detail: {'JPY': d('2480')},
+        unconverted: {'JPY': d('2480'), 'EUR': Decimal.zero},
+      );
+      final c = CalculatedAmount(
+        calculated: Amount(Decimal.zero, 'CNY'),
+        detail: {'JPY': d('2480')},
+      );
+      expect(a, equals(b));
+      expect(a.hashCode, equals(b.hashCode));
+      expect(a, isNot(equals(c)));
+      expect(c.hasUnconverted, isFalse);
+      expect(c.nonZeroUnconverted, isEmpty);
+    });
+
+    test('Commodity.formatWithCode always includes commodity code and respects precision', () {
+      final jpy = Commodity(name: 'JPY', precision: 0, prefix: '¥', totalAmount: Decimal.zero);
+      final cny = Commodity(name: 'CNY', precision: 2, prefix: '¥', totalAmount: Decimal.zero);
+      expect(jpy.format(d('2480')), '¥2,480');
+      expect(jpy.formatWithCode(d('2480')), '2,480 JPY');
+      expect(jpy.formatWithCode(d('-50')), '−50 JPY');
+      expect(cny.formatWithCode(d('12.5')), '12.50 CNY');
+    });
   });
 
   group('info', () {

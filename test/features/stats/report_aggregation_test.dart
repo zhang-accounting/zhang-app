@@ -88,6 +88,57 @@ void main() {
       expect(breadcrumbOf('Expenses'), ['Expenses']);
       expect(breadcrumbOf('Expenses:Food:Lunch'), ['Expenses', 'Expenses:Food', 'Expenses:Food:Lunch']);
     });
+
+    test('aggregates unconverted currencies across sub-accounts and flips income signs', () {
+      AccountAmount mixedRow(String account, String calculated, Map<String, String> unconverted) => AccountAmount(
+        account: account,
+        amount: CalculatedAmount(
+          calculated: Amount(d(calculated), 'CNY'),
+          detail: {
+            if (d(calculated) != Decimal.zero) 'CNY': d(calculated),
+            for (final e in unconverted.entries) e.key: d(e.value),
+          },
+          unconverted: {for (final e in unconverted.entries) e.key: d(e.value)},
+        ),
+      );
+
+      // Purely unpriced foreign expenses with sub-accounts and direct postings.
+      final expDetail = [
+        mixedRow('Expenses:Dining:Cafe', '0', {'JPY': '880'}),
+        mixedRow('Expenses:Dining:Bento', '0', {'JPY': '600'}),
+        mixedRow('Expenses:Transit', '120', {'JPY': '1000', 'EUR': '15'}),
+        mixedRow('Expenses:Refund', '0', {'JPY': '-200'}),
+      ];
+      final top = aggregateRank(expDetail, 'Expenses');
+      expect(top.map((i) => i.key), ['Expenses:Transit', 'Expenses:Dining', 'Expenses:Refund']);
+      expect(top[0].value, d('120'));
+      expect(top[0].nonZeroUnconverted, [Amount(d('15'), 'EUR'), Amount(d('1000'), 'JPY')]);
+      expect(top[1].value, Decimal.zero);
+      expect(top[1].hasChildren, isTrue);
+      expect(top[1].nonZeroUnconverted, [Amount(d('1480'), 'JPY')]);
+      expect(top[2].nonZeroUnconverted, [Amount(d('-200'), 'JPY')]);
+      expect(sumUnconvertedRank(top), [Amount(d('15'), 'EUR'), Amount(d('2280'), 'JPY')]);
+
+      // Drill-down preserves sub-account unconverted totals.
+      final dining = aggregateRank(expDetail, 'Expenses:Dining');
+      expect(dining.map((i) => i.key), ['Expenses:Dining:Bento', 'Expenses:Dining:Cafe']);
+      expect(dining[0].nonZeroUnconverted, [Amount(d('600'), 'JPY')]);
+      expect(dining[1].nonZeroUnconverted, [Amount(d('880'), 'JPY')]);
+
+      // Income flips unconverted sign just like calculated value.
+      final incDetail = [
+        mixedRow('Income:Freelance', '0', {'USD': '-450'}),
+        mixedRow('Income:Bonus', '-500', {'EUR': '-100'}),
+        mixedRow('Income:Reversal', '0', {'USD': '50'}),
+      ];
+      final inc = aggregateRank(incDetail, 'Income');
+      expect(inc.map((i) => i.key), ['Income:Bonus', 'Income:Freelance', 'Income:Reversal']);
+      expect(inc[0].value, d('500'));
+      expect(inc[0].nonZeroUnconverted, [Amount(d('100'), 'EUR')]);
+      expect(inc[1].nonZeroUnconverted, [Amount(d('450'), 'USD')]);
+      expect(inc[2].nonZeroUnconverted, [Amount(d('-50'), 'USD')]);
+      expect(sumUnconvertedRank(inc), [Amount(d('100'), 'EUR'), Amount(d('400'), 'USD')]);
+    });
   });
 
   group('groupDonut', () {

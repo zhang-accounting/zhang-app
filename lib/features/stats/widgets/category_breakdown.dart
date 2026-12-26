@@ -2,6 +2,7 @@ import 'package:decimal/decimal.dart';
 import 'package:fl_chart/fl_chart.dart';
 import 'package:flutter/material.dart';
 
+import '../../../core/widgets/unconverted_notice.dart';
 import '../../../data/models/account.dart';
 import '../../../data/models/commodity.dart';
 import '../../../data/models/statistic.dart';
@@ -139,7 +140,9 @@ class CategoryBreakdownBody extends StatelessWidget {
     final theme = Theme.of(context);
     final items = aggregateRank(rank.detail, parent);
     final slices = groupDonut(items);
-    if (slices.isEmpty) {
+    final totalUnconverted = sumUnconvertedRank(items);
+    final hasUnconverted = totalUnconverted.isNotEmpty || items.any((i) => i.hasUnconverted);
+    if (slices.isEmpty && !hasUnconverted) {
       return SizedBox(
         height: 120,
         child: Center(
@@ -164,63 +167,92 @@ class CategoryBreakdownBody extends StatelessWidget {
     final total = slices.fold(Decimal.zero, (sum, s) => sum + s.value);
     final maxValue = items.map((i) => i.value).fold(Decimal.zero, (a, b) => a > b ? a : b);
     String fmt(Decimal v) => formatAmount(commodities, v, commodity);
+    String? unconvertedNoticeText;
+    if (hasUnconverted) {
+      if (totalUnconverted.isNotEmpty) {
+        unconvertedNoticeText = l10n.statsNotInTotal(
+          formatUnconvertedAmounts(totalUnconverted, commodities),
+        );
+      } else {
+        final codes = {
+          for (final i in items) ...i.nonZeroUnconverted.map((a) => a.commodity),
+        }.toList()..sort();
+        unconvertedNoticeText = l10n.statsNotInTotal(codes.join(', '));
+      }
+    }
 
     return Column(
       children: [
-        SizedBox(
-          height: 200,
-          child: Stack(
-            alignment: Alignment.center,
-            children: [
-              PieChart(
-                key: const Key('reports.donut'),
-                PieChartData(
-                  startDegreeOffset: -90,
-                  sectionsSpace: 2,
-                  centerSpaceRadius: 64,
-                  pieTouchData: PieTouchData(enabled: false),
-                  sections: [
-                    for (final s in slices)
-                      PieChartSectionData(
-                        value: s.value.toDouble(),
-                        color: colorOf(s.key),
-                        radius: 30,
-                        showTitle: false,
-                      ),
-                  ],
+        if (slices.isNotEmpty) ...[
+          SizedBox(
+            height: 200,
+            child: Stack(
+              alignment: Alignment.center,
+              children: [
+                PieChart(
+                  key: const Key('reports.donut'),
+                  PieChartData(
+                    startDegreeOffset: -90,
+                    sectionsSpace: 2,
+                    centerSpaceRadius: 64,
+                    pieTouchData: PieTouchData(enabled: false),
+                    sections: [
+                      for (final s in slices)
+                        PieChartSectionData(
+                          value: s.value.toDouble(),
+                          color: colorOf(s.key),
+                          radius: 30,
+                          showTitle: false,
+                        ),
+                    ],
+                  ),
                 ),
-              ),
-              SizedBox(
-                width: 112,
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Text(
-                      l10n.reportsTotal,
-                      style: theme.textTheme.labelMedium?.copyWith(color: theme.colorScheme.onSurfaceVariant),
-                    ),
-                    FittedBox(
-                      fit: BoxFit.scaleDown,
-                      child: Text(
-                        fmt(total),
-                        key: const Key('reports.donutTotal'),
-                        style: amountStyle(theme.textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w600)),
+                SizedBox(
+                  width: 112,
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Text(
+                        l10n.reportsTotal,
+                        style: theme.textTheme.labelMedium?.copyWith(color: theme.colorScheme.onSurfaceVariant),
                       ),
-                    ),
-                  ],
+                      FittedBox(
+                        fit: BoxFit.scaleDown,
+                        child: Text(
+                          fmt(total),
+                          key: const Key('reports.donutTotal'),
+                          style: amountStyle(theme.textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w600)),
+                        ),
+                      ),
+                    ],
+                  ),
                 ),
-              ),
-            ],
+              ],
+            ),
           ),
-        ),
-        const SizedBox(height: 8),
+          const SizedBox(height: 8),
+        ],
+        if (unconvertedNoticeText != null)
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+            child: UnconvertedNotice(
+              key: const Key('reports.rank.unconverted'),
+              text: unconvertedNoticeText,
+            ),
+          ),
         for (final item in items)
           _RankRow(
             item: item,
             color: colorOf(slots.containsKey(item.key) ? item.key : null),
-            amount: fmt(item.value),
+            amount: item.value == Decimal.zero && item.hasUnconverted
+                ? formatUnconvertedAmounts(item.nonZeroUnconverted, commodities)
+                : fmt(item.value),
+            unconvertedSubtitle: item.value != Decimal.zero && item.hasUnconverted
+                ? formatUnconvertedAmounts(item.nonZeroUnconverted, commodities)
+                : null,
             share: shareOf(item.value, total),
             barFraction: shareOf(item.value, maxValue),
+            showBar: slices.isNotEmpty,
             onTap: item.hasChildren ? () => onDrill(item.key) : () => onOpenAccount(item.key),
           ),
         if (slices.any((s) => s.isOther))
@@ -251,16 +283,20 @@ class _RankRow extends StatelessWidget {
     required this.item,
     required this.color,
     required this.amount,
+    this.unconvertedSubtitle,
     required this.share,
     required this.barFraction,
+    required this.showBar,
     required this.onTap,
   });
 
   final RankItem item;
   final Color color;
   final String amount;
+  final String? unconvertedSubtitle;
   final double share;
   final double barFraction;
+  final bool showBar;
   final VoidCallback onTap;
 
   @override
@@ -279,6 +315,7 @@ class _RankRow extends StatelessWidget {
         child: Padding(
           padding: const EdgeInsets.fromLTRB(16, 8, 8, 8),
           child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
               Row(
                 children: [
@@ -296,7 +333,17 @@ class _RankRow extends StatelessWidget {
                     style: amountStyle(theme.textTheme.bodySmall?.copyWith(color: scheme.onSurfaceVariant)),
                   ),
                   const SizedBox(width: 12),
-                  Text(amount, style: amountStyle(theme.textTheme.titleSmall)),
+                  Flexible(
+                    flex: 0,
+                    child: ConstrainedBox(
+                      constraints: const BoxConstraints(maxWidth: 180),
+                      child: Text(
+                        amount,
+                        textAlign: TextAlign.end,
+                        style: amountStyle(theme.textTheme.titleSmall),
+                      ),
+                    ),
+                  ),
                   Icon(
                     item.hasChildren ? Icons.chevron_right : Icons.north_east,
                     size: item.hasChildren ? 20 : 14,
@@ -304,28 +351,39 @@ class _RankRow extends StatelessWidget {
                   ),
                 ],
               ),
-              const SizedBox(height: 6),
-              Padding(
-                padding: const EdgeInsets.only(left: 20, right: 20),
-                child: ClipRRect(
-                  borderRadius: BorderRadius.circular(3),
-                  child: SizedBox(
-                    height: 6,
-                    width: double.infinity, // full-width track; the fill is a fraction of it
-                    child: Stack(
-                      children: [
-                        Positioned.fill(child: ColoredBox(color: scheme.surfaceContainerHighest)),
-                        FractionallySizedBox(
-                          alignment: AlignmentDirectional.centerStart,
-                          widthFactor: barFraction,
-                          heightFactor: 1,
-                          child: ColoredBox(color: color),
-                        ),
-                      ],
+              if (unconvertedSubtitle != null)
+                Padding(
+                  padding: const EdgeInsets.only(left: 20, right: 20, top: 2),
+                  child: Text(
+                    unconvertedSubtitle!,
+                    textAlign: TextAlign.end,
+                    style: amountStyle(theme.textTheme.bodySmall?.copyWith(color: scheme.onSurfaceVariant)),
+                  ),
+                ),
+              if (showBar) ...[
+                const SizedBox(height: 6),
+                Padding(
+                  padding: const EdgeInsets.only(left: 20, right: 20),
+                  child: ClipRRect(
+                    borderRadius: BorderRadius.circular(3),
+                    child: SizedBox(
+                      height: 6,
+                      width: double.infinity, // full-width track; the fill is a fraction of it
+                      child: Stack(
+                        children: [
+                          Positioned.fill(child: ColoredBox(color: scheme.surfaceContainerHighest)),
+                          FractionallySizedBox(
+                            alignment: AlignmentDirectional.centerStart,
+                            widthFactor: barFraction,
+                            heightFactor: 1,
+                            child: ColoredBox(color: color),
+                          ),
+                        ],
+                      ),
                     ),
                   ),
                 ),
-              ),
+              ],
             ],
           ),
         ),

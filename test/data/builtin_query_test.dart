@@ -154,6 +154,42 @@ void main() {
       );
       expect(calc.calculated, Amount(d('444531.8225'), 'CNY'));
       expect(calc.nonZeroDetail.map((a) => a.commodity), ['BTC', 'CNY', 'USD']);
+      expect(calc.hasUnconverted, isFalse);
+      expect(calc.unconverted, isEmpty);
+    });
+
+    test('calculatedFromInventories: foreign currency without price stays in unconverted', () {
+      final inv = QueryInventory([
+        QueryPosition(Amount(d('1200'), 'JPY')),
+        QueryPosition(Amount(d('300'), 'JPY')),
+      ]);
+      final calc = calculatedFromInventories(units: inv, value: inv, currency: 'CNY');
+      expect(calc.calculated, Amount(Decimal.zero, 'CNY'));
+      expect(calc.detail, {'JPY': d('1500')});
+      expect(calc.unconverted, {'JPY': d('1500')});
+      expect(calc.hasUnconverted, isTrue);
+      expect(calc.nonZeroUnconverted, [Amount(d('1500'), 'JPY')]);
+    });
+
+    test('calculatedFromInventories: mixed converted and unpriced currencies', () {
+      final units = QueryInventory([
+        QueryPosition(Amount(d('500'), 'CNY')),
+        QueryPosition(Amount(d('10'), 'USD')),
+        QueryPosition(Amount(d('2480'), 'JPY')),
+        QueryPosition(Amount(d('50'), 'EUR')),
+        QueryPosition(Amount(d('-50'), 'EUR')), // cancels to zero
+      ]);
+      // USD was converted into CNY (500 + 72.50 = 572.50 CNY); JPY had no price.
+      final value = QueryInventory([
+        QueryPosition(Amount(d('572.50'), 'CNY')),
+        QueryPosition(Amount(d('2480'), 'JPY')),
+        QueryPosition(Amount(d('50'), 'EUR')),
+        QueryPosition(Amount(d('-50'), 'EUR')),
+      ]);
+      final calc = calculatedFromInventories(units: units, value: value, currency: 'CNY');
+      expect(calc.calculated, Amount(d('572.50'), 'CNY'));
+      expect(calc.unconverted, {'JPY': d('2480')});
+      expect(calc.nonZeroUnconverted, [Amount(d('2480'), 'JPY')]);
     });
 
     test('str, int and metas cells; total with count_total', () {

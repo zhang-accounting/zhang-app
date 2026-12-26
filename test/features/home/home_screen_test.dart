@@ -3,6 +3,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:zhang_app/data/repositories/ledger_revision.dart';
 import 'package:zhang_app/features/home/home_screen.dart';
 
+import '../../helpers/builtin_fake.dart';
 import '../journals/fake_server.dart';
 import '../journals/journal_test_utils.dart';
 import '../journals/screen_test_utils.dart';
@@ -17,6 +18,7 @@ void main() {
     expect(find.text('¥798.68'), findsOneWidget);
     expect(find.text('¥436.00'), findsOneWidget);
     expect(find.text('−¥362.68'), findsOneWidget);
+    expect(find.byKey(const Key('home.summary.unconverted')), findsNothing);
     // Recent transactions: page 1, size 10.
     final recent = server.requestsTo('/journals').single.uri.queryParameters;
     expect(recent['size'], '10');
@@ -104,6 +106,70 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.byKey(const Key('home.reloadFailedBanner')), findsNothing);
     expect(server.adapter.requests.where((r) => r.uri.path == '/api/reload'), hasLength(2));
+  });
+
+  testWidgets('home: summary card shows unconverted foreign currencies with currency codes', (tester) async {
+    Map<String, Object?> inv(List<(String, String)> items) => {
+      'positions': [
+        for (final (n, c) in items)
+          {
+            'units': {'number': n, 'currency': c},
+            'cost': null,
+          },
+      ],
+    };
+    final commodities = [
+      {'name': 'CNY', 'precision': 2, 'prefix': '¥', 'rounding': 'RoundDown', 'total_amount': '0'},
+      {'name': 'JPY', 'precision': 0, 'prefix': '¥', 'rounding': 'RoundDown', 'total_amount': '0'},
+      {'name': 'USD', 'precision': 2, 'prefix': '\$', 'rounding': 'RoundDown', 'total_amount': '0'},
+    ];
+
+    // 1. Foreign currency only (no price): main total stays ¥0.00, notice shows JPY code.
+    final foreignOnly = FakeZhangServer(journals: generateExpenses(2), commodities: commodities);
+    foreignOnly.builtins.answers['report.flows'] = (_) => {
+      ...batchResult('statistic_summary.json', 2),
+      'rows': [
+        ['Expenses', inv([('2480', 'JPY')]), inv([('2480', 'JPY')])],
+      ],
+    };
+    await pumpApp(tester, foreignOnly);
+    expect(tester.widget<Text>(find.byKey(const Key('home.summary.expense'))).data, '¥0.00');
+    expect(find.byKey(const Key('home.summary.unconverted')), findsOneWidget);
+    expect(
+      find.descendant(
+        of: find.byKey(const Key('home.summary.unconverted')),
+        matching: find.text('Not in total (no price): Expenses 2,480 JPY'),
+      ),
+      findsOneWidget,
+    );
+
+    // 2. Mixed currencies (CNY converted + unpriced JPY expense and USD income).
+    final mixed = FakeZhangServer(journals: generateExpenses(2), commodities: commodities);
+    mixed.builtins.answers['report.flows'] = (_) => {
+      ...batchResult('statistic_summary.json', 2),
+      'rows': [
+        [
+          'Expenses',
+          inv([('500', 'CNY'), ('1200', 'JPY')]),
+          inv([('500', 'CNY'), ('1200', 'JPY')]),
+        ],
+        [
+          'Income',
+          inv([('-800', 'CNY'), ('-300', 'USD')]),
+          inv([('-800', 'CNY'), ('-300', 'USD')]),
+        ],
+      ],
+    };
+    await pumpApp(tester, mixed);
+    expect(tester.widget<Text>(find.byKey(const Key('home.summary.expense'))).data, '¥500.00');
+    expect(tester.widget<Text>(find.byKey(const Key('home.summary.income'))).data, '¥800.00');
+    expect(
+      find.descendant(
+        of: find.byKey(const Key('home.summary.unconverted')),
+        matching: find.text('Not in total (no price): Expenses 1,200 JPY · Income 300.00 USD'),
+      ),
+      findsOneWidget,
+    );
   });
 
   test('humanizeErrorType', () {

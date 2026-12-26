@@ -1114,6 +1114,11 @@ class AppLocalizationsZh extends AppLocalizations {
   String get reportsNet => '结余';
 
   @override
+  String statsNotInTotal(String amounts) {
+    return '未计入合计（无汇率）：$amounts';
+  }
+
+  @override
   String get reportsCashflowTitle => '收支趋势';
 
   @override
