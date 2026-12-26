@@ -6,6 +6,7 @@ import 'package:go_router/go_router.dart';
 import 'data/profiles/profile_providers.dart';
 import 'data/profiles/profile_repository.dart';
 import 'data/profiles/server_profile.dart';
+import 'features/tally/tally_model_manager.dart';
 import 'router.dart';
 
 /// Runs the app in **ledger sessions**: one [ProviderContainer] per active
@@ -63,6 +64,7 @@ class _LedgerSessionHostState extends State<LedgerSessionHost> {
   late final _profiles = ValueNotifier<ProfilesState>(widget.initialProfiles)..addListener(_onProfiles);
   late final _hasProfile = ValueNotifier<bool>(widget.initialProfiles.active != null);
   late final GoRouter _router = createAppRouter(_hasProfile);
+  final _tallyModelSlot = TallyModelManagerSlot();
 
   /// Moves the app's element tree from one session's scope to the next
   /// instead of rebuilding it.
@@ -83,6 +85,7 @@ class _LedgerSessionHostState extends State<LedgerSessionHost> {
         profilesStoreProvider.overrideWithValue(_profiles),
         activeProfileProvider.overrideWithValue(profile),
         routerProvider.overrideWithValue(_router),
+        tallyModelManagerSlotProvider.overrideWithValue(_tallyModelSlot),
       ],
       retry: widget.retry,
     );
@@ -113,6 +116,7 @@ class _LedgerSessionHostState extends State<LedgerSessionHost> {
     }
     _ended.clear();
     _outer.dispose();
+    _tallyModelSlot.dispose();
     _profiles.dispose();
     _router.dispose();
     _hasProfile.dispose();

@@ -2887,6 +2887,294 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'Cannot reach the server'**
   String get setupUnreachable;
+
+  /// No description provided for @tallySectionTitle.
+  ///
+  /// In en, this message translates to:
+  /// **'On-device AI'**
+  String get tallySectionTitle;
+
+  /// No description provided for @tallyModelSubtitle.
+  ///
+  /// In en, this message translates to:
+  /// **'{revision} · {size} · 100% offline'**
+  String tallyModelSubtitle(String revision, String size);
+
+  /// No description provided for @tallyStatusNotDownloaded.
+  ///
+  /// In en, this message translates to:
+  /// **'Not downloaded'**
+  String get tallyStatusNotDownloaded;
+
+  /// No description provided for @tallyStatusDownloading.
+  ///
+  /// In en, this message translates to:
+  /// **'Downloading'**
+  String get tallyStatusDownloading;
+
+  /// No description provided for @tallyStatusPaused.
+  ///
+  /// In en, this message translates to:
+  /// **'Paused'**
+  String get tallyStatusPaused;
+
+  /// No description provided for @tallyStatusVerifying.
+  ///
+  /// In en, this message translates to:
+  /// **'Verifying'**
+  String get tallyStatusVerifying;
+
+  /// No description provided for @tallyStatusReady.
+  ///
+  /// In en, this message translates to:
+  /// **'Ready'**
+  String get tallyStatusReady;
+
+  /// No description provided for @tallyStatusError.
+  ///
+  /// In en, this message translates to:
+  /// **'Error'**
+  String get tallyStatusError;
+
+  /// No description provided for @tallyStatusUnsupported.
+  ///
+  /// In en, this message translates to:
+  /// **'Unsupported'**
+  String get tallyStatusUnsupported;
+
+  /// No description provided for @tallySourceLabel.
+  ///
+  /// In en, this message translates to:
+  /// **'Download source'**
+  String get tallySourceLabel;
+
+  /// No description provided for @tallySourceHuggingFace.
+  ///
+  /// In en, this message translates to:
+  /// **'Hugging Face'**
+  String get tallySourceHuggingFace;
+
+  /// No description provided for @tallySourceMirror.
+  ///
+  /// In en, this message translates to:
+  /// **'Mirror'**
+  String get tallySourceMirror;
+
+  /// No description provided for @tallySourceCustom.
+  ///
+  /// In en, this message translates to:
+  /// **'Custom'**
+  String get tallySourceCustom;
+
+  /// No description provided for @tallySourceLocalImport.
+  ///
+  /// In en, this message translates to:
+  /// **'Local file'**
+  String get tallySourceLocalImport;
+
+  /// No description provided for @tallyCustomUrlLabel.
+  ///
+  /// In en, this message translates to:
+  /// **'Custom model URL'**
+  String get tallyCustomUrlLabel;
+
+  /// No description provided for @tallyCustomUrlHint.
+  ///
+  /// In en, this message translates to:
+  /// **'https://example.com/tally-1-0.6b-v1.0.0-Q4_K_M.gguf'**
+  String get tallyCustomUrlHint;
+
+  /// No description provided for @tallyCustomUrlErrorEmpty.
+  ///
+  /// In en, this message translates to:
+  /// **'Enter a model download URL.'**
+  String get tallyCustomUrlErrorEmpty;
+
+  /// No description provided for @tallyCustomUrlErrorInvalid.
+  ///
+  /// In en, this message translates to:
+  /// **'Enter a valid HTTP or HTTPS URL.'**
+  String get tallyCustomUrlErrorInvalid;
+
+  /// No description provided for @tallyCustomUrlErrorScheme.
+  ///
+  /// In en, this message translates to:
+  /// **'Only http:// and https:// URLs are supported.'**
+  String get tallyCustomUrlErrorScheme;
+
+  /// No description provided for @tallyCustomUrlErrorHost.
+  ///
+  /// In en, this message translates to:
+  /// **'Enter a URL with a valid host name.'**
+  String get tallyCustomUrlErrorHost;
+
+  /// No description provided for @tallyDownloadButton.
+  ///
+  /// In en, this message translates to:
+  /// **'Download model'**
+  String get tallyDownloadButton;
+
+  /// No description provided for @tallyResumeDownloadButton.
+  ///
+  /// In en, this message translates to:
+  /// **'Resume download'**
+  String get tallyResumeDownloadButton;
+
+  /// No description provided for @tallyRetryDownloadButton.
+  ///
+  /// In en, this message translates to:
+  /// **'Retry download'**
+  String get tallyRetryDownloadButton;
+
+  /// No description provided for @tallyImportButton.
+  ///
+  /// In en, this message translates to:
+  /// **'Import local GGUF'**
+  String get tallyImportButton;
+
+  /// No description provided for @tallyPauseButton.
+  ///
+  /// In en, this message translates to:
+  /// **'Pause'**
+  String get tallyPauseButton;
+
+  /// No description provided for @tallyResumeButton.
+  ///
+  /// In en, this message translates to:
+  /// **'Resume'**
+  String get tallyResumeButton;
+
+  /// No description provided for @tallyCancelButton.
+  ///
+  /// In en, this message translates to:
+  /// **'Cancel'**
+  String get tallyCancelButton;
+
+  /// No description provided for @tallyProgressSummary.
+  ///
+  /// In en, this message translates to:
+  /// **'{percent}% · {downloaded} / {total}'**
+  String tallyProgressSummary(int percent, String downloaded, String total);
+
+  /// No description provided for @tallyVerifyingMessage.
+  ///
+  /// In en, this message translates to:
+  /// **'Verifying SHA-256 checksum…'**
+  String get tallyVerifyingMessage;
+
+  /// No description provided for @tallyEnableSmartFillTitle.
+  ///
+  /// In en, this message translates to:
+  /// **'Enable on-device smart fill'**
+  String get tallyEnableSmartFillTitle;
+
+  /// No description provided for @tallyEnableSmartFillSubtitle.
+  ///
+  /// In en, this message translates to:
+  /// **'Parse natural language into draft entries locally. Data never leaves this device.'**
+  String get tallyEnableSmartFillSubtitle;
+
+  /// No description provided for @tallyInstalledSourceInfo.
+  ///
+  /// In en, this message translates to:
+  /// **'Source: {source} · {size}'**
+  String tallyInstalledSourceInfo(String source, String size);
+
+  /// No description provided for @tallyDeleteModelButton.
+  ///
+  /// In en, this message translates to:
+  /// **'Delete model ({size})'**
+  String tallyDeleteModelButton(String size);
+
+  /// No description provided for @tallyDeleteDialogTitle.
+  ///
+  /// In en, this message translates to:
+  /// **'Delete on-device model?'**
+  String get tallyDeleteDialogTitle;
+
+  /// No description provided for @tallyDeleteDialogMessage.
+  ///
+  /// In en, this message translates to:
+  /// **'This removes the {size} model file from this device. You can download or import it again at any time.'**
+  String tallyDeleteDialogMessage(String size);
+
+  /// No description provided for @tallyModelDeletedSnack.
+  ///
+  /// In en, this message translates to:
+  /// **'Model deleted'**
+  String get tallyModelDeletedSnack;
+
+  /// No description provided for @tallyUnsupportedTitle.
+  ///
+  /// In en, this message translates to:
+  /// **'Not available on this device'**
+  String get tallyUnsupportedTitle;
+
+  /// No description provided for @tallyUnsupportedBody.
+  ///
+  /// In en, this message translates to:
+  /// **'On-device parsing requires a 64-bit device with sufficient memory. Manual transaction entry continues to work as usual.'**
+  String get tallyUnsupportedBody;
+
+  /// No description provided for @tallyErrorTitle.
+  ///
+  /// In en, this message translates to:
+  /// **'Model setup failed'**
+  String get tallyErrorTitle;
+
+  /// No description provided for @tallyErrorInvalidUrl.
+  ///
+  /// In en, this message translates to:
+  /// **'Check the custom model URL and try again.'**
+  String get tallyErrorInvalidUrl;
+
+  /// No description provided for @tallyErrorNetwork.
+  ///
+  /// In en, this message translates to:
+  /// **'Could not download the model. Check your network or switch to a mirror.'**
+  String get tallyErrorNetwork;
+
+  /// No description provided for @tallyErrorHttp.
+  ///
+  /// In en, this message translates to:
+  /// **'The download server returned an error ({detail}).'**
+  String tallyErrorHttp(String detail);
+
+  /// No description provided for @tallyErrorResponseTooLarge.
+  ///
+  /// In en, this message translates to:
+  /// **'The server sent more data than expected for this model. The partial file was discarded.'**
+  String get tallyErrorResponseTooLarge;
+
+  /// No description provided for @tallyErrorInvalidGguf.
+  ///
+  /// In en, this message translates to:
+  /// **'The file is not a valid GGUF model.'**
+  String get tallyErrorInvalidGguf;
+
+  /// No description provided for @tallyErrorSizeMismatch.
+  ///
+  /// In en, this message translates to:
+  /// **'File size does not match Tally-1 0.6B v1.0.0 ({size}).'**
+  String tallyErrorSizeMismatch(String size);
+
+  /// No description provided for @tallyErrorChecksumMismatch.
+  ///
+  /// In en, this message translates to:
+  /// **'SHA-256 verification failed. The file may be corrupted or modified and was discarded.'**
+  String get tallyErrorChecksumMismatch;
+
+  /// No description provided for @tallyErrorStorage.
+  ///
+  /// In en, this message translates to:
+  /// **'Could not save the model to device storage.'**
+  String get tallyErrorStorage;
+
+  /// No description provided for @tallyErrorFilePick.
+  ///
+  /// In en, this message translates to:
+  /// **'Could not read the selected file.'**
+  String get tallyErrorFilePick;
 }
 
 class _AppLocalizationsDelegate

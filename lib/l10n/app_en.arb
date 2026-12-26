@@ -982,5 +982,114 @@
   "authSessionLong": "Browser sign-in (passkey or password)",
   "authBearerLong": "Bearer token (reverse proxy)",
   "setupProxyHeaders": "Custom headers",
-  "setupUnreachable": "Cannot reach the server"
+  "setupUnreachable": "Cannot reach the server",
+  "tallySectionTitle": "On-device AI",
+  "tallyModelSubtitle": "{revision} · {size} · 100% offline",
+  "@tallyModelSubtitle": {
+    "placeholders": {
+      "revision": {
+        "type": "String"
+      },
+      "size": {
+        "type": "String"
+      }
+    }
+  },
+  "tallyStatusNotDownloaded": "Not downloaded",
+  "tallyStatusDownloading": "Downloading",
+  "tallyStatusPaused": "Paused",
+  "tallyStatusVerifying": "Verifying",
+  "tallyStatusReady": "Ready",
+  "tallyStatusError": "Error",
+  "tallyStatusUnsupported": "Unsupported",
+  "tallySourceLabel": "Download source",
+  "tallySourceHuggingFace": "Hugging Face",
+  "tallySourceMirror": "Mirror",
+  "tallySourceCustom": "Custom",
+  "tallySourceLocalImport": "Local file",
+  "tallyCustomUrlLabel": "Custom model URL",
+  "tallyCustomUrlHint": "https://example.com/tally-1-0.6b-v1.0.0-Q4_K_M.gguf",
+  "tallyCustomUrlErrorEmpty": "Enter a model download URL.",
+  "tallyCustomUrlErrorInvalid": "Enter a valid HTTP or HTTPS URL.",
+  "tallyCustomUrlErrorScheme": "Only http:// and https:// URLs are supported.",
+  "tallyCustomUrlErrorHost": "Enter a URL with a valid host name.",
+  "tallyDownloadButton": "Download model",
+  "tallyResumeDownloadButton": "Resume download",
+  "tallyRetryDownloadButton": "Retry download",
+  "tallyImportButton": "Import local GGUF",
+  "tallyPauseButton": "Pause",
+  "tallyResumeButton": "Resume",
+  "tallyCancelButton": "Cancel",
+  "tallyProgressSummary": "{percent}% · {downloaded} / {total}",
+  "@tallyProgressSummary": {
+    "placeholders": {
+      "percent": {
+        "type": "int"
+      },
+      "downloaded": {
+        "type": "String"
+      },
+      "total": {
+        "type": "String"
+      }
+    }
+  },
+  "tallyVerifyingMessage": "Verifying SHA-256 checksum…",
+  "tallyEnableSmartFillTitle": "Enable on-device smart fill",
+  "tallyEnableSmartFillSubtitle": "Parse natural language into draft entries locally. Data never leaves this device.",
+  "tallyInstalledSourceInfo": "Source: {source} · {size}",
+  "@tallyInstalledSourceInfo": {
+    "placeholders": {
+      "source": {
+        "type": "String"
+      },
+      "size": {
+        "type": "String"
+      }
+    }
+  },
+  "tallyDeleteModelButton": "Delete model ({size})",
+  "@tallyDeleteModelButton": {
+    "placeholders": {
+      "size": {
+        "type": "String"
+      }
+    }
+  },
+  "tallyDeleteDialogTitle": "Delete on-device model?",
+  "tallyDeleteDialogMessage": "This removes the {size} model file from this device. You can download or import it again at any time.",
+  "@tallyDeleteDialogMessage": {
+    "placeholders": {
+      "size": {
+        "type": "String"
+      }
+    }
+  },
+  "tallyModelDeletedSnack": "Model deleted",
+  "tallyUnsupportedTitle": "Not available on this device",
+  "tallyUnsupportedBody": "On-device parsing requires a 64-bit device with sufficient memory. Manual transaction entry continues to work as usual.",
+  "tallyErrorTitle": "Model setup failed",
+  "tallyErrorInvalidUrl": "Check the custom model URL and try again.",
+  "tallyErrorNetwork": "Could not download the model. Check your network or switch to a mirror.",
+  "tallyErrorHttp": "The download server returned an error ({detail}).",
+  "@tallyErrorHttp": {
+    "placeholders": {
+      "detail": {
+        "type": "String"
+      }
+    }
+  },
+  "tallyErrorResponseTooLarge": "The server sent more data than expected for this model. The partial file was discarded.",
+  "tallyErrorInvalidGguf": "The file is not a valid GGUF model.",
+  "tallyErrorSizeMismatch": "File size does not match Tally-1 0.6B v1.0.0 ({size}).",
+  "@tallyErrorSizeMismatch": {
+    "placeholders": {
+      "size": {
+        "type": "String"
+      }
+    }
+  },
+  "tallyErrorChecksumMismatch": "SHA-256 verification failed. The file may be corrupted or modified and was discarded.",
+  "tallyErrorStorage": "Could not save the model to device storage.",
+  "tallyErrorFilePick": "Could not read the selected file."
 }
