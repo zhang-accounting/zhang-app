@@ -129,6 +129,71 @@ class TallyAccountContext {
   String toString() => 'TallyAccountContext($name, open: $isOpen)';
 }
 
+/// Kind of gentle review notice attached when a sentinel or non-open account
+/// was encountered during mapping.
+enum TallySentinelKind {
+  /// Model returned `__UNCERTAIN__` (ambiguous merchant/input).
+  uncertain,
+
+  /// Model returned `__PROPOSE_NEW__` (no matching open account; see
+  /// [TallySentinelNotice.suggestedAccount]).
+  proposeNew,
+
+  /// Model set `flag == "!"` or `confidence == "low"` without a sentinel.
+  flaggedForReview,
+
+  /// An account not in the open account set was stripped to `null` rather than
+  /// written into the form.
+  invalidAccountStripped,
+}
+
+/// Non-blocking UI hint produced when a draft requires human category choice or
+/// review before saving through the normal `preview -> create` pipeline.
+@immutable
+class TallySentinelNotice {
+  const TallySentinelNotice({
+    required this.kind,
+    this.suggestedAccount,
+    this.note,
+    this.strippedAccounts = const [],
+    this.candidateAccounts = const [],
+  });
+
+  final TallySentinelKind kind;
+
+  /// Proposed Zhang account path when [kind] is [TallySentinelKind.proposeNew].
+  final String? suggestedAccount;
+
+  /// Optional model note explaining uncertainty.
+  final String? note;
+
+  /// Any non-open / hallucinated accounts that were safely stripped to `null`.
+  final List<String> strippedAccounts;
+
+  /// Nearest open accounts from the ledger to offer as quick-pick options.
+  final List<Account> candidateAccounts;
+
+  /// Derives a concise search keyword to prefill `AccountPickerSheet` when the
+  /// user taps "Choose account".
+  String? get suggestedSearchQuery {
+    final suggested = suggestedAccount?.trim();
+    if (suggested != null && suggested.isNotEmpty) {
+      final segments = suggested.split(':');
+      if (segments.length >= 2 && segments[1].trim().isNotEmpty) {
+        return segments[1].trim();
+      }
+      return suggested;
+    }
+    if (strippedAccounts.isNotEmpty) {
+      final segments = strippedAccounts.first.split(':');
+      if (segments.length >= 2 && segments.last.trim().isNotEmpty) {
+        return segments.last.trim();
+      }
+    }
+    return null;
+  }
+}
+
 /// Unit (`@`) or total (`@@`) conversion price on a [TallyPostingIr].
 @immutable
 class TallyPriceIr {

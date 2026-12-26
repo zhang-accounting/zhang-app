@@ -3742,11 +3742,23 @@ final tallyModelManagerInstanceProvider = Provider<TallyModelManager>((ref) {
   if (slot != null) {
     return slot.getOrCreate(() {
       final prefs = ref.read(sharedPreferencesProvider);
-      return TallyModelManager(prefs: prefs, autoInitialize: true);
+      return TallyModelManager(
+        prefs: prefs,
+        deviceSupportChecker: DefaultTallyDeviceSupportChecker(
+          circuitBreakerStore: SharedPrefsTallyCircuitBreakerStore(prefs),
+        ),
+        autoInitialize: true,
+      );
     });
   }
   final prefs = ref.watch(sharedPreferencesProvider);
-  final manager = TallyModelManager(prefs: prefs, autoInitialize: true);
+  final manager = TallyModelManager(
+    prefs: prefs,
+    deviceSupportChecker: DefaultTallyDeviceSupportChecker(
+      circuitBreakerStore: SharedPrefsTallyCircuitBreakerStore(prefs),
+    ),
+    autoInitialize: true,
+  );
   ref.onDispose(manager.dispose);
   return manager;
 });

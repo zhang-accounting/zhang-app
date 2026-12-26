@@ -15,5 +15,7 @@ export 'tally_native_backend.dart';
 export 'tally_pipeline.dart';
 export 'tally_prompt.dart';
 export 'tally_retrieval.dart';
+export 'tally_runtime_providers.dart';
 export 'tally_settings_section.dart';
+export 'tally_smart_fill_bar.dart';
 export 'tally_validator.dart';

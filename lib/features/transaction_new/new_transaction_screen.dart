@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:math';
 
 import 'package:decimal/decimal.dart';
@@ -6,6 +7,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import 'package:intl/intl.dart';
+import 'package:tally_llm/tally_llm.dart';
 
 import '../../core/category_icons.dart';
 import '../../core/theme/app_colors.dart';
@@ -24,6 +26,16 @@ import '../../l10n/l10n.dart';
 import '../../router.dart';
 import '../account_picker/account_picker_data.dart';
 import '../account_picker/account_picker_sheet.dart';
+import '../settings/settings_screen.dart';
+import '../tally/tally_backend.dart';
+import '../tally/tally_form_mapper.dart';
+import '../tally/tally_model_manager.dart';
+import '../tally/tally_models.dart';
+import '../tally/tally_pipeline.dart';
+import '../tally/tally_prompt.dart';
+import '../tally/tally_retrieval.dart';
+import '../tally/tally_runtime_providers.dart';
+import '../tally/tally_smart_fill_bar.dart';
 import 'advanced_draft.dart';
 import 'advanced_entry_screen.dart';
 import 'amount_expression.dart';
@@ -133,6 +145,23 @@ class _NewTransactionScreenState extends ConsumerState<NewTransactionScreen> {
   (List<Account>, AccountType)? _treeKey;
   CategoryTree? _treeCache;
 
+  // On-device Tally smart fill state.
+  final _smartFillController = TextEditingController();
+  final _smartFillFocus = FocusNode();
+  TallyChannel _smartFillChannel = TallyChannel.freeform;
+  bool _inferring = false;
+  bool _receivedTokens = false;
+  bool _warmingUp = false;
+  int _parseRunId = 0;
+  String? _lastWarmedPrefixHash;
+  TallyInferenceBackend? _activeBackend;
+  TallySmartFillErrorKind? _smartFillError;
+  _TallyUndoSnapshot? _undoSnapshot;
+  Set<TallyFilledField> _highlightedFields = <TallyFilledField>{};
+  int _prefillChangedCount = 0;
+  TallySentinelNotice? _sentinelNotice;
+  bool _hasNumericAnchorWarning = false;
+
   @override
   void initState() {
     super.initState();
@@ -144,6 +173,15 @@ class _NewTransactionScreenState extends ConsumerState<NewTransactionScreen> {
 
   @override
   void dispose() {
+    _parseRunId++;
+    if (_warmingUp || _inferring) {
+      final backend = _activeBackend;
+      if (backend != null) {
+        unawaited(backend.cancel().catchError((Object _) {}));
+      }
+    }
+    _smartFillController.dispose();
+    _smartFillFocus.dispose();
     _payee.dispose();
     _narration.dispose();
     _payeeFocus.dispose();
@@ -235,12 +273,25 @@ class _NewTransactionScreenState extends ConsumerState<NewTransactionScreen> {
 
   bool get _editing => widget.prefill?.isEdit ?? false;
 
-  void _update(EntryForm next) {
+  void _update(EntryForm next, {Iterable<TallyFilledField> clearedHighlights = const []}) {
     if (identical(next, _form)) return;
     setState(() {
       _form = next;
       _error = null;
       _touched = true;
+      for (final field in clearedHighlights) {
+        _highlightedFields.remove(field);
+      }
+      if (clearedHighlights.contains(TallyFilledField.amount)) {
+        _hasNumericAnchorWarning = false;
+      }
+      if (clearedHighlights.contains(TallyFilledField.category) && next.category != null) {
+        if (_sentinelNotice?.kind == TallySentinelKind.uncertain ||
+            _sentinelNotice?.kind == TallySentinelKind.proposeNew ||
+            _sentinelNotice?.kind == TallySentinelKind.invalidAccountStripped) {
+          _sentinelNotice = null;
+        }
+      }
     });
   }
 
@@ -249,7 +300,323 @@ class _NewTransactionScreenState extends ConsumerState<NewTransactionScreen> {
       HapticFeedback.vibrate();
       return;
     }
-    _update(_form.withAmount(next));
+    _update(
+      _form.withAmount(next),
+      clearedHighlights: const [TallyFilledField.amount],
+    );
+  }
+
+  void _scheduleSilentWarmUp(_Resolved r, TallyModelState modelState) {
+    if (_editing || !modelState.isActiveForInference || _inferring) return;
+    if (r.openAccounts.isEmpty || r.openAccounts.length > tallyMaxInlineAccounts) {
+      return;
+    }
+    final contexts = [
+      for (final acc in r.openAccounts.values)
+        TallyAccountContext.fromAccount(acc),
+    ];
+    final systemPrompt = buildTallySystemPromptFromContexts(
+      contexts,
+      defaultCurrency: r.commodity,
+    );
+    final systemPrefix = formatTallyChatMlSystemPrefix(systemPrompt);
+    final prefixHash = tallySha256Hex(systemPrefix);
+    if (prefixHash == _lastWarmedPrefixHash) return;
+    _lastWarmedPrefixHash = prefixHash;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      unawaited(_runSilentWarmUp(systemPrefix, prefixHash));
+    });
+  }
+
+  Future<void> _runSilentWarmUp(String systemPrefix, String prefixHash) async {
+    if (!mounted || _inferring) return;
+    final backend = ref.read(tallyInferenceBackendProvider);
+    _activeBackend = backend;
+    if (!backend.capabilities.supportsKvPrefixCache) return;
+    _warmingUp = true;
+    try {
+      await backend.warmUp(systemPrefix, prefixHash: prefixHash);
+    } on TallyNativeException catch (e) {
+      if (e.code == TallyErrorCode.unsupportedPlatform && mounted) {
+        unawaited(ref.read(tallyRuntimeProvider).syncUnsupportedPlatform());
+      }
+    } catch (_) {
+      // Background warm-up is strictly best-effort and never interrupts manual entry.
+    } finally {
+      _warmingUp = false;
+    }
+  }
+
+  Future<void> _onPasteSmartFill() async {
+    final data = await Clipboard.getData(Clipboard.kTextPlain);
+    if (!mounted) return;
+    final text = data?.text?.trim() ?? '';
+    if (text.isEmpty) {
+      ScaffoldMessenger.of(context)
+        ..hideCurrentSnackBar()
+        ..showSnackBar(
+          SnackBar(content: Text(context.l10n.tallySmartFillClipboardEmpty)),
+        );
+      return;
+    }
+    _smartFillController.value = TextEditingValue(
+      text: text,
+      selection: TextSelection.collapsed(offset: text.length),
+    );
+    setState(() {
+      _smartFillChannel = detectTallyChannel(text);
+      _smartFillError = null;
+    });
+  }
+
+  void _onSmartFillChanged(String text) {
+    setState(() {
+      _smartFillChannel = detectTallyChannel(text);
+      _smartFillError = null;
+    });
+  }
+
+  Future<void> _onParseSmartFill() async {
+    final r = _resolved;
+    final accounts = _fresh(ref.read(pickerAccountsProvider));
+    final rawText = _smartFillController.text.trim();
+    if (rawText.isEmpty ||
+        _inferring ||
+        _submitting ||
+        r == null ||
+        accounts == null ||
+        r.openAccounts.isEmpty) {
+      return;
+    }
+
+    FocusScope.of(context).unfocus();
+    final runId = ++_parseRunId;
+    final backend = ref.read(tallyInferenceBackendProvider);
+    _activeBackend = backend;
+    final history =
+        ref.read(transactionHistoryProvider).value ?? const <HistoryEntry>[];
+    final activeCurrencies = r.commodities.keys.isNotEmpty
+        ? r.commodities.keys.toList()
+        : null;
+    final fallbackFunding = r.index.rankedAccounts(
+      const {AccountType.assets, AccountType.liabilities},
+    );
+
+    setState(() {
+      _inferring = true;
+      _receivedTokens = false;
+      _smartFillError = null;
+    });
+
+    try {
+      final outcome = await runTallyContractPipeline(
+        backend: backend,
+        rawText: rawText,
+        accounts: accounts,
+        today: _now(),
+        intent: _intent,
+        channel: _smartFillChannel,
+        defaultCurrency: r.commodity,
+        defaultFundingAccount: r.draft.funding,
+        fallbackFundingAccounts: fallbackFunding,
+        history: history,
+        activeCurrencies: activeCurrencies,
+        previousForm: _form,
+        previousPayee: _payee.text,
+        previousNarration: _narration.text,
+        onToken: (_) {
+          if (mounted && _parseRunId == runId && !_receivedTokens) {
+            setState(() => _receivedTokens = true);
+          }
+        },
+      );
+
+      if (!mounted || _parseRunId != runId) return;
+
+      if (outcome.isCancelled) {
+        setState(() {
+          _inferring = false;
+          _receivedTokens = false;
+        });
+        return;
+      }
+
+      final mapping = outcome.mapping;
+      if (mapping == null) {
+        setState(() {
+          _inferring = false;
+          _receivedTokens = false;
+          _smartFillError = TallySmartFillErrorKind.generic;
+        });
+        return;
+      }
+
+      if (mapping is TallySimpleFormMapping) {
+        final snapshot = _TallyUndoSnapshot(
+          form: _form,
+          payee: _payee.text,
+          narration: _narration.text,
+          hint: _hint,
+          touched: _touched,
+        );
+        _payee.value = TextEditingValue(
+          text: mapping.payee,
+          selection: TextSelection.collapsed(offset: mapping.payee.length),
+        );
+        _narration.value = TextEditingValue(
+          text: mapping.narration,
+          selection: TextSelection.collapsed(offset: mapping.narration.length),
+        );
+        setState(() {
+          _inferring = false;
+          _receivedTokens = false;
+          _smartFillError = null;
+          _form = mapping.form;
+          _hint = null;
+          _error = null;
+          _touched = true;
+          _undoSnapshot = snapshot;
+          _highlightedFields = Set<TallyFilledField>.of(mapping.changedFields);
+          _prefillChangedCount = mapping.changedFields.length;
+          _sentinelNotice = mapping.sentinelNotice;
+          _hasNumericAnchorWarning = mapping.warnings.isNotEmpty;
+        });
+        return;
+      }
+
+      if (mapping is TallyAdvancedDraftMapping) {
+        setState(() {
+          _inferring = false;
+          _receivedTokens = false;
+          _smartFillError = null;
+        });
+        final saved = await pushAdvancedEntry(
+          context,
+          mapping.toAdvancedEntryArgs(),
+        );
+        if (saved == null || !mounted) return;
+        setState(() => _allowPop = true);
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted) _close(saved);
+        });
+      }
+    } on TallyNativeException catch (e) {
+      if (!mounted || _parseRunId != runId) return;
+      if (e.code == TallyErrorCode.cancelled) {
+        setState(() {
+          _inferring = false;
+          _receivedTokens = false;
+        });
+        return;
+      }
+      if (e.code == TallyErrorCode.unsupportedPlatform) {
+        unawaited(ref.read(tallyRuntimeProvider).syncUnsupportedPlatform());
+      }
+      final kind = switch (e.code) {
+        TallyErrorCode.insufficientMemory =>
+          TallySmartFillErrorKind.insufficientMemory,
+        TallyErrorCode.unsupportedPlatform ||
+        TallyErrorCode.circuitBroken => TallySmartFillErrorKind.unavailable,
+        _ => TallySmartFillErrorKind.generic,
+      };
+      setState(() {
+        _inferring = false;
+        _receivedTokens = false;
+        _smartFillError = kind;
+      });
+    } catch (_) {
+      if (!mounted || _parseRunId != runId) return;
+      setState(() {
+        _inferring = false;
+        _receivedTokens = false;
+        _smartFillError = TallySmartFillErrorKind.generic;
+      });
+    }
+  }
+
+  void _onCancelSmartFill() {
+    _parseRunId++;
+    final backend = _activeBackend;
+    setState(() {
+      _inferring = false;
+      _receivedTokens = false;
+    });
+    if (backend != null) {
+      unawaited(backend.cancel().catchError((Object _) {}));
+    }
+  }
+
+  void _onUndoPrefill() {
+    final snapshot = _undoSnapshot;
+    if (snapshot == null) return;
+    _payee.value = TextEditingValue(
+      text: snapshot.payee,
+      selection: TextSelection.collapsed(offset: snapshot.payee.length),
+    );
+    _narration.value = TextEditingValue(
+      text: snapshot.narration,
+      selection: TextSelection.collapsed(offset: snapshot.narration.length),
+    );
+    setState(() {
+      _form = snapshot.form;
+      _hint = snapshot.hint;
+      _touched = snapshot.touched;
+      _error = null;
+      _undoSnapshot = null;
+      _highlightedFields.clear();
+      _prefillChangedCount = 0;
+      _sentinelNotice = null;
+      _hasNumericAnchorWarning = false;
+    });
+  }
+
+  Future<void> _onChooseSentinelAccount(_Resolved r) async {
+    final root = _form.mode.categoryRoot ?? AccountType.expenses;
+    final picked = await showAccountPicker(
+      context,
+      types: {root},
+      title: context.l10n.addChooseAccount,
+      selected: _form.categoryAccount,
+      suggested: r.index.rankedAccounts({root}),
+      initialQuery: _sentinelNotice?.suggestedSearchQuery,
+    );
+    if (picked == null || !mounted) return;
+    final tree = r.tree;
+    if (tree == null) return;
+    setState(() {
+      _form = _form.withCategoryAccount(picked, tree);
+      _sentinelNotice = null;
+      _highlightedFields.removeAll(const {
+        TallyFilledField.category,
+        TallyFilledField.subcategory,
+      });
+      _touched = true;
+    });
+  }
+
+  Future<void> _openOnboardingSheet(TallyModelState modelState) async {
+    final action = await showTallyOnboardingSheet(
+      context,
+      spec: modelState.spec,
+    );
+    if (!mounted || action == null) return;
+    switch (action) {
+      case TallyOnboardingSheetAction.openSettings:
+        final router = GoRouter.maybeOf(context);
+        if (router != null) {
+          unawaited(router.push(AppRoutes.settings));
+        } else {
+          unawaited(
+            Navigator.of(context).push(
+              MaterialPageRoute<void>(builder: (_) => const SettingsScreen()),
+            ),
+          );
+        }
+      case TallyOnboardingSheetAction.dismissForever:
+        await ref
+            .read(tallyModelManagerProvider.notifier)
+            .setDismissedOnboardingBanner(true);
+    }
   }
 
   void _onSave() {
@@ -379,6 +746,14 @@ class _NewTransactionScreenState extends ConsumerState<NewTransactionScreen> {
         _intent = CreateIntent(); // the next entry is another save
         _base = null; // the next entry is a plain new one
         _touched = false;
+        _smartFillController.clear();
+        _smartFillChannel = TallyChannel.freeform;
+        _smartFillError = null;
+        _undoSnapshot = null;
+        _highlightedFields.clear();
+        _prefillChangedCount = 0;
+        _sentinelNotice = null;
+        _hasNumericAnchorWarning = false;
       });
       return;
     }
@@ -552,7 +927,12 @@ class _NewTransactionScreenState extends ConsumerState<NewTransactionScreen> {
       selected: r.draft.funding,
       suggested: r.index.rankedAccounts(types),
     );
-    if (picked != null && mounted) _update(_form.withFunding(picked));
+    if (picked != null && mounted) {
+      _update(
+        _form.withFunding(picked),
+        clearedHighlights: const [TallyFilledField.funding],
+      );
+    }
   }
 
   Future<void> _pickTransfer(_Resolved r, {required bool from}) async {
@@ -566,7 +946,10 @@ class _NewTransactionScreenState extends ConsumerState<NewTransactionScreen> {
       suggested: r.index.rankedAccounts(types),
     );
     if (picked == null || !mounted) return;
-    _update(from ? _form.withFrom(picked) : _form.withTo(picked));
+    _update(
+      from ? _form.withFrom(picked) : _form.withTo(picked),
+      clearedHighlights: [from ? TallyFilledField.from : TallyFilledField.to],
+    );
   }
 
   /// "Now" by the ledger's clock: entries are written in the ledger's
@@ -592,12 +975,17 @@ class _NewTransactionScreenState extends ConsumerState<NewTransactionScreen> {
     final time = await showTimePicker(context: context, initialTime: fallback);
     if (!mounted) return;
     final t = time ?? fallback;
-    _update(_form.withDate(DateTime(day.year, day.month, day.day, t.hour, t.minute)));
+    _update(
+      _form.withDate(DateTime(day.year, day.month, day.day, t.hour, t.minute)),
+      clearedHighlights: const [TallyFilledField.date],
+    );
   }
 
   Future<void> _pickTags(_Resolved r) async {
     final tags = await showTagsSheet(context, selected: _form.tags, known: r.index.tags);
-    if (tags != null && mounted) _update(_form.withTags(tags));
+    if (tags != null && mounted) {
+      _update(_form.withTags(tags), clearedHighlights: const [TallyFilledField.tags]);
+    }
   }
 
   // ------------------------------------------------------------------ build
@@ -606,7 +994,14 @@ class _NewTransactionScreenState extends ConsumerState<NewTransactionScreen> {
   Widget build(BuildContext context) {
     final l10n = context.l10n;
     ref.watch(ledgerClockProvider); // "today" follows the ledger's clock
+    final tallyModel = ref.watch(tallyModelManagerProvider);
     final r = _resolved = _resolve();
+    _scheduleSilentWarmUp(r, tallyModel);
+    final showSmartFillBar = !_editing && tallyModel.isActiveForInference;
+    final showOnboardingAction =
+        !_editing &&
+        tallyModel.stage == TallyModelStage.notDownloaded &&
+        !tallyModel.preferences.dismissedOnboardingBanner;
     final keyboardVisible = MediaQuery.viewInsetsOf(context).bottom > 0;
     return PopScope(
       // Never while saving: the result would be lost (and the screen gone).
@@ -624,6 +1019,13 @@ class _NewTransactionScreenState extends ConsumerState<NewTransactionScreen> {
           ),
           title: Text(_editing ? l10n.editTransactionTitle : l10n.newTransactionTitle),
           actions: [
+            if (showOnboardingAction)
+              IconButton(
+                key: const Key('tally.onboarding.action'),
+                tooltip: l10n.tallyOnboardingActionTooltip,
+                icon: const Icon(Icons.auto_awesome_outlined),
+                onPressed: _submitting ? null : () => _openOnboardingSheet(tallyModel),
+              ),
             if (_savedCount > 0)
               Padding(
                 padding: const EdgeInsets.only(right: 12),
@@ -682,6 +1084,11 @@ class _NewTransactionScreenState extends ConsumerState<NewTransactionScreen> {
                             _hint = null;
                             _error = null;
                             _touched = true;
+                            _highlightedFields.removeAll(const {
+                              TallyFilledField.mode,
+                              TallyFilledField.category,
+                              TallyFilledField.subcategory,
+                            });
                           });
                         },
                 ),
@@ -691,21 +1098,72 @@ class _NewTransactionScreenState extends ConsumerState<NewTransactionScreen> {
         ),
         body: AbsorbPointer(
           absorbing: _submitting,
-          child: Column(
-            children: [
-              Expanded(
-                child: ListView(
-                  keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
-                  padding: const EdgeInsets.only(top: 8, bottom: 16),
+          child: LayoutBuilder(
+            builder: (context, constraints) {
+              final formList = ListView(
+                keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
+                padding: const EdgeInsets.only(top: 8, bottom: 16),
+                children: [
+                  if (showSmartFillBar)
+                    TallySmartFillBar(
+                      controller: _smartFillController,
+                      focusNode: _smartFillFocus,
+                      isInferring: _inferring,
+                      receivedStreamingTokens: _receivedTokens,
+                      accountsReady: r.openAccounts.isNotEmpty,
+                      smsChannelDetected: _smartFillChannel == TallyChannel.emailSms,
+                      errorKind: _smartFillError,
+                      onPaste: _onPasteSmartFill,
+                      onSubmit: _onParseSmartFill,
+                      onCancel: _onCancelSmartFill,
+                      onRetry: _onParseSmartFill,
+                      onDismissError: () => setState(() => _smartFillError = null),
+                      onChanged: _onSmartFillChanged,
+                    ),
+                  if (_undoSnapshot != null && _prefillChangedCount > 0)
+                    TallyPrefillSummaryBanner(
+                      changedCount: _prefillChangedCount,
+                      onUndo: _onUndoPrefill,
+                    ),
+                  if (_sentinelNotice != null || _hasNumericAnchorWarning)
+                    TallySentinelBanner(
+                      notice: _sentinelNotice,
+                      hasNumericAnchorWarning: _hasNumericAnchorWarning,
+                      onChooseAccount: _form.mode != EntryMode.transfer && r.tree != null
+                          ? () => _onChooseSentinelAccount(r)
+                          : null,
+                    ),
+                  if (_form.mode == EntryMode.transfer) _transferSection(r) else _categorySection(r),
+                  const SizedBox(height: 12),
+                  ..._textFields(r),
+                ],
+              );
+
+              final isCompactLandscape =
+                  !keyboardVisible && constraints.maxWidth >= 600 && constraints.maxHeight < 480;
+              if (isCompactLandscape) {
+                return Row(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
-                    if (_form.mode == EntryMode.transfer) _transferSection(r) else _categorySection(r),
-                    const SizedBox(height: 12),
-                    ..._textFields(r),
+                    Expanded(flex: 5, child: formList),
+                    const VerticalDivider(width: 1),
+                    Expanded(
+                      flex: 5,
+                      child: SingleChildScrollView(
+                        child: _bottomPanel(r),
+                      ),
+                    ),
                   ],
-                ),
-              ),
-              if (!keyboardVisible) _bottomPanel(r),
-            ],
+                );
+              }
+
+              return Column(
+                children: [
+                  Expanded(child: formList),
+                  if (!keyboardVisible) _bottomPanel(r),
+                ],
+              );
+            },
           ),
         ),
       ),
@@ -731,19 +1189,45 @@ class _NewTransactionScreenState extends ConsumerState<NewTransactionScreen> {
         child: Text(l10n.addNoCategories(tree.root.wire), textAlign: TextAlign.center),
       );
     }
-    return CategoryGrid(
+    final highlighted =
+        _highlightedFields.contains(TallyFilledField.category) ||
+        _highlightedFields.contains(TallyFilledField.subcategory);
+    final scheme = Theme.of(context).colorScheme;
+    final grid = CategoryGrid(
       tree: tree,
       selected: _form.category,
       selectedSub: _form.subcategory,
       onSelect: (node) {
         FocusScope.of(context).unfocus();
         HapticFeedback.selectionClick();
-        _update(_form.withCategory(node));
+        _update(
+          _form.withCategory(node),
+          clearedHighlights: const [
+            TallyFilledField.category,
+            TallyFilledField.subcategory,
+          ],
+        );
       },
       onSelectSub: (name) {
         HapticFeedback.selectionClick();
-        _update(_form.withSubcategory(name));
+        _update(
+          _form.withSubcategory(name),
+          clearedHighlights: const [TallyFilledField.subcategory],
+        );
       },
+    );
+    if (!highlighted) return grid;
+    return AnimatedContainer(
+      key: const Key('tally.highlight.category'),
+      duration: const Duration(milliseconds: 200),
+      margin: const EdgeInsets.symmetric(horizontal: 8),
+      padding: const EdgeInsets.symmetric(vertical: 6),
+      decoration: BoxDecoration(
+        color: scheme.secondaryContainer.withValues(alpha: 0.28),
+        borderRadius: BorderRadius.circular(16),
+        border: Border.all(color: scheme.secondary.withValues(alpha: 0.45)),
+      ),
+      child: grid,
     );
   }
 
@@ -758,19 +1242,27 @@ class _NewTransactionScreenState extends ConsumerState<NewTransactionScreen> {
             caption: l10n.addFrom,
             account: r.draft.from,
             resolved: r,
+            highlighted: _highlightedFields.contains(TallyFilledField.from),
             onTap: () => _pickTransfer(r, from: true),
           ),
           IconButton.filledTonal(
             key: const Key('add.swap'),
             tooltip: l10n.addSwap,
             icon: const Icon(Icons.swap_vert),
-            onPressed: () => _update(_form.swapTransfer(from: r.draft.from, to: r.draft.to)),
+            onPressed: () => _update(
+              _form.swapTransfer(from: r.draft.from, to: r.draft.to),
+              clearedHighlights: const [
+                TallyFilledField.from,
+                TallyFilledField.to,
+              ],
+            ),
           ),
           _TransferAccountCard(
             key: const Key('add.to'),
             caption: l10n.addTo,
             account: r.draft.to,
             resolved: r,
+            highlighted: _highlightedFields.contains(TallyFilledField.to),
             onTap: () => _pickTransfer(r, from: false),
           ),
         ],
@@ -780,16 +1272,29 @@ class _NewTransactionScreenState extends ConsumerState<NewTransactionScreen> {
 
   List<Widget> _textFields(_Resolved r) {
     final l10n = context.l10n;
+    final scheme = Theme.of(context).colorScheme;
     final payeeSuggestions = filterSuggestions(r.index.payees, _payee.text);
     final showPayee = _payeeFocus.hasFocus || _payee.text.trim().isEmpty;
     final narrationSuggestions = filterSuggestions(r.index.narrationsFor(_payee.text), _narration.text);
-    InputDecoration decoration(String label, IconData icon) => InputDecoration(
-      isDense: true,
-      filled: true,
-      labelText: label,
-      prefixIcon: Icon(icon),
-      border: OutlineInputBorder(borderRadius: BorderRadius.circular(12), borderSide: BorderSide.none),
-    );
+    final payeeHighlighted = _highlightedFields.contains(TallyFilledField.payee);
+    final narrationHighlighted = _highlightedFields.contains(TallyFilledField.narration);
+    InputDecoration decoration(String label, IconData icon, {required bool highlighted}) {
+      final border = OutlineInputBorder(
+        borderRadius: BorderRadius.circular(12),
+        borderSide: highlighted
+            ? BorderSide(color: scheme.secondary.withValues(alpha: 0.6))
+            : BorderSide.none,
+      );
+      return InputDecoration(
+        isDense: true,
+        filled: true,
+        fillColor: highlighted ? scheme.secondaryContainer.withValues(alpha: 0.4) : null,
+        labelText: label,
+        prefixIcon: Icon(icon),
+        border: border,
+        enabledBorder: border,
+      );
+    }
     return [
       Padding(
         padding: const EdgeInsets.symmetric(horizontal: 16),
@@ -801,9 +1306,14 @@ class _NewTransactionScreenState extends ConsumerState<NewTransactionScreen> {
           onChanged: (_) => setState(() {
             _error = null;
             _touched = true;
+            _highlightedFields.remove(TallyFilledField.payee);
           }),
           onSubmitted: (_) => _narrationFocus.requestFocus(),
-          decoration: decoration(l10n.addPayee, Icons.storefront_outlined),
+          decoration: decoration(
+            l10n.addPayee,
+            Icons.storefront_outlined,
+            highlighted: payeeHighlighted,
+          ),
         ),
       ),
       if (showPayee && payeeSuggestions.isNotEmpty)
@@ -824,8 +1334,15 @@ class _NewTransactionScreenState extends ConsumerState<NewTransactionScreen> {
           controller: _narration,
           focusNode: _narrationFocus,
           textInputAction: TextInputAction.done,
-          onChanged: (_) => setState(() => _touched = true),
-          decoration: decoration(l10n.addNarration, Icons.notes),
+          onChanged: (_) => setState(() {
+            _touched = true;
+            _highlightedFields.remove(TallyFilledField.narration);
+          }),
+          decoration: decoration(
+            l10n.addNarration,
+            Icons.notes,
+            highlighted: narrationHighlighted,
+          ),
         ),
       ),
       if (_narrationFocus.hasFocus && narrationSuggestions.isNotEmpty)
@@ -905,7 +1422,11 @@ class _NewTransactionScreenState extends ConsumerState<NewTransactionScreen> {
                     avatar: const Icon(Icons.event, size: 18),
                     label: Text(_dateLabel()),
                     tooltip: l10n.addDate,
-                    backgroundColor: notToday ? scheme.tertiaryContainer : null,
+                    backgroundColor: notToday
+                        ? scheme.tertiaryContainer
+                        : _highlightedFields.contains(TallyFilledField.date)
+                        ? scheme.secondaryContainer
+                        : null,
                     onPressed: _pickDate,
                   ),
                   const SizedBox(width: 8),
@@ -918,6 +1439,9 @@ class _NewTransactionScreenState extends ConsumerState<NewTransactionScreen> {
                         '${funding == null ? l10n.addChooseAccount : r.label(funding)}',
                       ),
                       tooltip: funding,
+                      backgroundColor: _highlightedFields.contains(TallyFilledField.funding)
+                          ? scheme.secondaryContainer
+                          : null,
                       onPressed: () => _pickFunding(r),
                     ),
                     const SizedBox(width: 8),
@@ -926,6 +1450,9 @@ class _NewTransactionScreenState extends ConsumerState<NewTransactionScreen> {
                     key: const Key('add.tags'),
                     avatar: const Icon(Icons.tag, size: 18),
                     label: Text(_form.tags.isEmpty ? l10n.addTags : _form.tags.map((t) => '#$t').join(' ')),
+                    backgroundColor: _highlightedFields.contains(TallyFilledField.tags)
+                        ? scheme.secondaryContainer
+                        : null,
                     onPressed: () => _pickTags(r),
                   ),
                 ],
@@ -1000,7 +1527,10 @@ class _NewTransactionScreenState extends ConsumerState<NewTransactionScreen> {
               key: const Key('add.commodity'),
               tooltip: context.l10n.addCommodity,
               initialValue: commodity,
-              onSelected: (code) => _update(_form.withCommodity(code)),
+              onSelected: (code) => _update(
+                _form.withCommodity(code),
+                clearedHighlights: const [TallyFilledField.commodity],
+              ),
               itemBuilder: (context) => [
                 for (final code in codes) PopupMenuItem(key: Key('add.commodity.$code'), value: code, child: Text(code)),
               ],
@@ -1049,18 +1579,49 @@ class _NewTransactionScreenState extends ConsumerState<NewTransactionScreen> {
                 ),
                 Semantics(
                   liveRegion: true,
-                  child: FittedBox(
-                    fit: BoxFit.scaleDown,
-                    alignment: Alignment.centerRight,
-                    child: Text(
-                      amountText,
-                      key: const Key('add.amount'),
-                      maxLines: 1,
-                      style: theme.textTheme.headlineLarge?.copyWith(
-                        color: expr.isEmpty ? scheme.outline : color,
-                        fontWeight: FontWeight.w600,
-                        fontFeatures: const [FontFeature.tabularFigures()],
-                      ),
+                  child: AnimatedContainer(
+                    duration: const Duration(milliseconds: 200),
+                    padding: _highlightedFields.contains(TallyFilledField.amount) ||
+                            _highlightedFields.contains(TallyFilledField.commodity)
+                        ? const EdgeInsets.symmetric(horizontal: 8, vertical: 2)
+                        : EdgeInsets.zero,
+                    decoration: _highlightedFields.contains(TallyFilledField.amount) ||
+                            _highlightedFields.contains(TallyFilledField.commodity)
+                        ? BoxDecoration(
+                            color: scheme.secondaryContainer.withValues(alpha: 0.45),
+                            borderRadius: BorderRadius.circular(10),
+                          )
+                        : null,
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        if (_hasNumericAnchorWarning)
+                          Padding(
+                            padding: const EdgeInsets.only(right: 6),
+                            child: Icon(
+                              Icons.info_outline_rounded,
+                              key: const Key('tally.amount.warningIcon'),
+                              size: 18,
+                              color: scheme.tertiary,
+                            ),
+                          ),
+                        Flexible(
+                          child: FittedBox(
+                            fit: BoxFit.scaleDown,
+                            alignment: Alignment.centerRight,
+                            child: Text(
+                              amountText,
+                              key: const Key('add.amount'),
+                              maxLines: 1,
+                              style: theme.textTheme.headlineLarge?.copyWith(
+                                color: expr.isEmpty ? scheme.outline : color,
+                                fontWeight: FontWeight.w600,
+                                fontFeatures: const [FontFeature.tabularFigures()],
+                              ),
+                            ),
+                          ),
+                        ),
+                      ],
                     ),
                   ),
                 ),
@@ -1101,18 +1662,36 @@ class _NewTransactionScreenState extends ConsumerState<NewTransactionScreen> {
   }
 }
 
+class _TallyUndoSnapshot {
+  const _TallyUndoSnapshot({
+    required this.form,
+    required this.payee,
+    required this.narration,
+    required this.hint,
+    required this.touched,
+  });
+
+  final EntryForm form;
+  final String payee;
+  final String narration;
+  final PayeeAutofill? hint;
+  final bool touched;
+}
+
 class _TransferAccountCard extends StatelessWidget {
   const _TransferAccountCard({
     super.key,
     required this.caption,
     required this.account,
     required this.resolved,
+    this.highlighted = false,
     required this.onTap,
   });
 
   final String caption;
   final String? account;
   final _Resolved resolved;
+  final bool highlighted;
   final VoidCallback onTap;
 
   @override
@@ -1123,6 +1702,13 @@ class _TransferAccountCard extends StatelessWidget {
     final balance = a == null ? null : resolved.openAccounts[a]?.amount.calculated;
     return Card(
       margin: EdgeInsets.zero,
+      color: highlighted ? scheme.secondaryContainer.withValues(alpha: 0.45) : null,
+      shape: highlighted
+          ? RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(12),
+              side: BorderSide(color: scheme.secondary.withValues(alpha: 0.55)),
+            )
+          : null,
       child: ListTile(
         onTap: onTap,
         leading: Icon(a == null ? Icons.account_balance_wallet_outlined : categoryIcon(a), color: scheme.primary),

@@ -3181,6 +3181,180 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'Could not read the selected file.'**
   String get tallyErrorFilePick;
+
+  /// No description provided for @tallySmartFillHint.
+  ///
+  /// In en, this message translates to:
+  /// **'Quick entry, e.g. \"Coffee 32 CNY with WeChat\"…'**
+  String get tallySmartFillHint;
+
+  /// No description provided for @tallySmartFillPasteTooltip.
+  ///
+  /// In en, this message translates to:
+  /// **'Paste from clipboard'**
+  String get tallySmartFillPasteTooltip;
+
+  /// No description provided for @tallySmartFillClipboardEmpty.
+  ///
+  /// In en, this message translates to:
+  /// **'Clipboard is empty'**
+  String get tallySmartFillClipboardEmpty;
+
+  /// No description provided for @tallySmartFillParseTooltip.
+  ///
+  /// In en, this message translates to:
+  /// **'Parse with on-device AI'**
+  String get tallySmartFillParseTooltip;
+
+  /// No description provided for @tallySmartFillWaitingAccounts.
+  ///
+  /// In en, this message translates to:
+  /// **'Waiting for ledger accounts to load…'**
+  String get tallySmartFillWaitingAccounts;
+
+  /// No description provided for @tallySmartFillParsing.
+  ///
+  /// In en, this message translates to:
+  /// **'Parsing locally…'**
+  String get tallySmartFillParsing;
+
+  /// No description provided for @tallySmartFillExtracting.
+  ///
+  /// In en, this message translates to:
+  /// **'Extracting accounts & amounts…'**
+  String get tallySmartFillExtracting;
+
+  /// No description provided for @tallySmartFillCancelTooltip.
+  ///
+  /// In en, this message translates to:
+  /// **'Cancel parsing'**
+  String get tallySmartFillCancelTooltip;
+
+  /// No description provided for @tallySmartFillSmsBadge.
+  ///
+  /// In en, this message translates to:
+  /// **'Bank SMS detected'**
+  String get tallySmartFillSmsBadge;
+
+  /// No description provided for @tallyOnboardingActionTooltip.
+  ///
+  /// In en, this message translates to:
+  /// **'On-device AI smart fill'**
+  String get tallyOnboardingActionTooltip;
+
+  /// No description provided for @tallyOnboardingTitle.
+  ///
+  /// In en, this message translates to:
+  /// **'Offline AI Smart Fill'**
+  String get tallyOnboardingTitle;
+
+  /// No description provided for @tallyOnboardingBadge.
+  ///
+  /// In en, this message translates to:
+  /// **'{model} · {size} · 100% offline'**
+  String tallyOnboardingBadge(String model, String size);
+
+  /// No description provided for @tallyOnboardingBody.
+  ///
+  /// In en, this message translates to:
+  /// **'Type or paste a sentence, or dictate with your keyboard, to prefill draft entries completely on this device. Nothing is sent to the cloud or saved without your review.'**
+  String get tallyOnboardingBody;
+
+  /// No description provided for @tallyOnboardingOpenSettings.
+  ///
+  /// In en, this message translates to:
+  /// **'Open model settings'**
+  String get tallyOnboardingOpenSettings;
+
+  /// No description provided for @tallyOnboardingDismiss.
+  ///
+  /// In en, this message translates to:
+  /// **'Don\'t show again'**
+  String get tallyOnboardingDismiss;
+
+  /// No description provided for @tallyPrefillSummary.
+  ///
+  /// In en, this message translates to:
+  /// **'{count, plural, =1{Prefilled 1 field from your input} other{Prefilled {count} fields from your input}}'**
+  String tallyPrefillSummary(int count);
+
+  /// No description provided for @tallyPrefillUndo.
+  ///
+  /// In en, this message translates to:
+  /// **'Undo'**
+  String get tallyPrefillUndo;
+
+  /// No description provided for @tallyAdvancedPrefillBanner.
+  ///
+  /// In en, this message translates to:
+  /// **'Prefilled multi-posting draft from your input. Review the postings before saving.'**
+  String get tallyAdvancedPrefillBanner;
+
+  /// No description provided for @tallySentinelUncertain.
+  ///
+  /// In en, this message translates to:
+  /// **'Category is ambiguous for this merchant. Please pick a category.'**
+  String get tallySentinelUncertain;
+
+  /// No description provided for @tallySentinelProposeNew.
+  ///
+  /// In en, this message translates to:
+  /// **'No matching category in this ledger (suggested: {account}). Please choose an existing account.'**
+  String tallySentinelProposeNew(String account);
+
+  /// No description provided for @tallySentinelProposeNewNoSuggestion.
+  ///
+  /// In en, this message translates to:
+  /// **'No matching category in this ledger. Please choose an existing account.'**
+  String get tallySentinelProposeNewNoSuggestion;
+
+  /// No description provided for @tallySentinelInvalidAccount.
+  ///
+  /// In en, this message translates to:
+  /// **'Some suggested accounts are not in this ledger. Please choose an existing account.'**
+  String get tallySentinelInvalidAccount;
+
+  /// No description provided for @tallySentinelFlagged.
+  ///
+  /// In en, this message translates to:
+  /// **'Flagged for review. Please verify the category and amount before saving.'**
+  String get tallySentinelFlagged;
+
+  /// No description provided for @tallySentinelChooseAccount.
+  ///
+  /// In en, this message translates to:
+  /// **'Choose account'**
+  String get tallySentinelChooseAccount;
+
+  /// No description provided for @tallyNumericAnchorWarning.
+  ///
+  /// In en, this message translates to:
+  /// **'Please verify the amount and accounts against your input.'**
+  String get tallyNumericAnchorWarning;
+
+  /// No description provided for @tallyParseErrorGeneric.
+  ///
+  /// In en, this message translates to:
+  /// **'Could not parse this input. Edit it and retry, or continue manually.'**
+  String get tallyParseErrorGeneric;
+
+  /// No description provided for @tallyParseErrorMemory.
+  ///
+  /// In en, this message translates to:
+  /// **'Not enough available memory for local parsing right now. Retry later or enter manually.'**
+  String get tallyParseErrorMemory;
+
+  /// No description provided for @tallyParseErrorUnavailable.
+  ///
+  /// In en, this message translates to:
+  /// **'On-device parsing is unavailable on this device. You can continue entering manually.'**
+  String get tallyParseErrorUnavailable;
+
+  /// No description provided for @tallyParseErrorRetry.
+  ///
+  /// In en, this message translates to:
+  /// **'Retry'**
+  String get tallyParseErrorRetry;
 }
 
 class _AppLocalizationsDelegate

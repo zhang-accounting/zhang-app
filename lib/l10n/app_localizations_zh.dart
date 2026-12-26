@@ -1744,4 +1744,98 @@ class AppLocalizationsZh extends AppLocalizations {
 
   @override
   String get tallyErrorFilePick => '无法读取所选本地文件。';
+
+  @override
+  String get tallySmartFillHint => '一句话记账，如「微信买瑞幸生椰拿铁 16.5」…';
+
+  @override
+  String get tallySmartFillPasteTooltip => '从剪贴板粘贴';
+
+  @override
+  String get tallySmartFillClipboardEmpty => '剪贴板为空';
+
+  @override
+  String get tallySmartFillParseTooltip => '本地 AI 解析填表';
+
+  @override
+  String get tallySmartFillWaitingAccounts => '等待账本账户加载…';
+
+  @override
+  String get tallySmartFillParsing => '正在本地解析…';
+
+  @override
+  String get tallySmartFillExtracting => '正在提取账户与金额…';
+
+  @override
+  String get tallySmartFillCancelTooltip => '取消解析';
+
+  @override
+  String get tallySmartFillSmsBadge => '已识别为银行账单短信';
+
+  @override
+  String get tallyOnboardingActionTooltip => '本地 AI 智能填表';
+
+  @override
+  String get tallyOnboardingTitle => '离线 AI 智能填表';
+
+  @override
+  String tallyOnboardingBadge(String model, String size) {
+    return '$model · $size · 100% 离线';
+  }
+
+  @override
+  String get tallyOnboardingBody =>
+      '输入、粘贴或通过系统键盘听写一句话，即可完全在本地解析并预填记账草稿。数据不离开本机，且绝不自动入账。';
+
+  @override
+  String get tallyOnboardingOpenSettings => '前往模型设置';
+
+  @override
+  String get tallyOnboardingDismiss => '不再提示';
+
+  @override
+  String tallyPrefillSummary(int count) {
+    return '已按输入预填 $count 项';
+  }
+
+  @override
+  String get tallyPrefillUndo => '撤销';
+
+  @override
+  String get tallyAdvancedPrefillBanner => '已按输入预填多腿草稿，请核对分录与金额后点击保存。';
+
+  @override
+  String get tallySentinelUncertain => '商户类目存在歧义，请点选类目。';
+
+  @override
+  String tallySentinelProposeNew(String account) {
+    return '当前账本无匹配类目（建议：$account），请选择现有账户。';
+  }
+
+  @override
+  String get tallySentinelProposeNewNoSuggestion => '当前账本无匹配类目，请选择现有账户。';
+
+  @override
+  String get tallySentinelInvalidAccount => '部分账户不在当前账本中，请选择现有账户。';
+
+  @override
+  String get tallySentinelFlagged => '此笔记录需要复核，请在保存前核对类目与金额。';
+
+  @override
+  String get tallySentinelChooseAccount => '选择账户';
+
+  @override
+  String get tallyNumericAnchorWarning => '请对照原输入核对金额与科目。';
+
+  @override
+  String get tallyParseErrorGeneric => '未能解析该输入，可修改后重试或继续手动记账。';
+
+  @override
+  String get tallyParseErrorMemory => '当前可用内存不足，暂无法本地解析，可稍后重试或继续手动记账。';
+
+  @override
+  String get tallyParseErrorUnavailable => '当前设备暂不支持本地解析，您可以继续手动记账。';
+
+  @override
+  String get tallyParseErrorRetry => '重试';
 }

@@ -25,6 +25,7 @@ Future<String?> showAccountPicker(
   String? title,
   String? selected,
   List<String> suggested = const [],
+  String? initialQuery,
 }) {
   return showModalBottomSheet<String>(
     context: context,
@@ -35,7 +36,13 @@ Future<String?> showAccountPicker(
       padding: EdgeInsets.only(bottom: MediaQuery.viewInsetsOf(context).bottom),
       child: FractionallySizedBox(
         heightFactor: 0.9,
-        child: AccountPickerSheet(types: types, title: title, selected: selected, suggested: suggested),
+        child: AccountPickerSheet(
+          types: types,
+          title: title,
+          selected: selected,
+          suggested: suggested,
+          initialQuery: initialQuery,
+        ),
       ),
     ),
   );
@@ -59,12 +66,14 @@ class AccountPickerSheet extends ConsumerStatefulWidget {
     this.title,
     this.selected,
     this.suggested = const [],
+    this.initialQuery,
   });
 
   final Set<AccountType> types;
   final String? title;
   final String? selected;
   final List<String> suggested;
+  final String? initialQuery;
 
   @override
   ConsumerState<AccountPickerSheet> createState() => _AccountPickerSheetState();
@@ -81,6 +90,11 @@ class _AccountPickerSheetState extends ConsumerState<AccountPickerSheet> {
   @override
   void initState() {
     super.initState();
+    final initial = widget.initialQuery?.trim() ?? '';
+    if (initial.isNotEmpty) {
+      _search.text = initial;
+      _query = initial;
+    }
     final prefs = ref.read(accountPickerPrefsProvider);
     _favourites = prefs?.favourites ?? const [];
     _recent = prefs?.recent ?? const [];

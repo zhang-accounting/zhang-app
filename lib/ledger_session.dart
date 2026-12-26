@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_riverpod/misc.dart' show Override;
@@ -7,6 +9,7 @@ import 'data/profiles/profile_providers.dart';
 import 'data/profiles/profile_repository.dart';
 import 'data/profiles/server_profile.dart';
 import 'features/tally/tally_model_manager.dart';
+import 'features/tally/tally_runtime_providers.dart';
 import 'router.dart';
 
 /// Runs the app in **ledger sessions**: one [ProviderContainer] per active
@@ -65,6 +68,7 @@ class _LedgerSessionHostState extends State<LedgerSessionHost> {
   late final _hasProfile = ValueNotifier<bool>(widget.initialProfiles.active != null);
   late final GoRouter _router = createAppRouter(_hasProfile);
   final _tallyModelSlot = TallyModelManagerSlot();
+  final _tallyRuntimeSlot = TallyRuntimeSlot();
 
   /// Moves the app's element tree from one session's scope to the next
   /// instead of rebuilding it.
@@ -86,6 +90,7 @@ class _LedgerSessionHostState extends State<LedgerSessionHost> {
         activeProfileProvider.overrideWithValue(profile),
         routerProvider.overrideWithValue(_router),
         tallyModelManagerSlotProvider.overrideWithValue(_tallyModelSlot),
+        tallyRuntimeSlotProvider.overrideWithValue(_tallyRuntimeSlot),
       ],
       retry: widget.retry,
     );
@@ -99,6 +104,17 @@ class _LedgerSessionHostState extends State<LedgerSessionHost> {
     final active = _profiles.value.active;
     if (active == _session.profile) return;
     final old = _session.container;
+    // Immediately evict the previous ledger's pinned KV system-prompt prefix
+    // without unloading the 272 MB model weights so accounts never leak across
+    // server profiles.
+    final slotBackend = _tallyRuntimeSlot.current?.backend;
+    unawaited(_tallyRuntimeSlot.onLedgerProfileChanged());
+    if (old.exists(tallyInferenceBackendProvider)) {
+      final sessionBackend = old.read(tallyInferenceBackendProvider);
+      if (!identical(sessionBackend, slotBackend)) {
+        unawaited(sessionBackend.clearKvCache());
+      }
+    }
     _ended.add(old);
     setState(() => _session = _open(active));
     _hasProfile.value = active != null;
@@ -116,6 +132,9 @@ class _LedgerSessionHostState extends State<LedgerSessionHost> {
     }
     _ended.clear();
     _outer.dispose();
+    // Dispose runtime before model manager so before-delete hooks unregister
+    // cleanly while the manager is still alive.
+    _tallyRuntimeSlot.dispose();
     _tallyModelSlot.dispose();
     _profiles.dispose();
     _router.dispose();

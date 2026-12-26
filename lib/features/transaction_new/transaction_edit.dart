@@ -11,6 +11,7 @@ import '../../data/models/journal.dart';
 import '../../data/models/transaction_preview.dart';
 import '../../data/models/transaction_request.dart';
 import '../../data/repositories/journal_repository.dart';
+import '../tally/tally_models.dart';
 import 'advanced_draft.dart';
 import 'category_tree.dart';
 import 'create_intent.dart';
@@ -494,7 +495,14 @@ class EntryPrefill {
 /// What the advanced editor is opened with.
 @immutable
 class AdvancedEntryArgs {
-  const AdvancedEntryArgs({required this.draft, this.target, this.intent});
+  const AdvancedEntryArgs({
+    required this.draft,
+    this.target,
+    this.intent,
+    this.tallyNotice,
+    this.hasNumericAnchorWarning = false,
+    this.fromTallySmartFill = false,
+  });
 
   /// Edit of [target] (`PUT` to its id).
   factory AdvancedEntryArgs.edit(EditTarget target) => AdvancedEntryArgs(
@@ -514,6 +522,15 @@ class AdvancedEntryArgs {
   /// The save of the simple form that opened the editor: a create keeps
   /// its `Idempotency-Key` (an attempt made there may have been written).
   final CreateIntent? intent;
+
+  /// Optional non-blocking sentinel/review notice from on-device smart fill.
+  final TallySentinelNotice? tallyNotice;
+
+  /// Whether Gate 2 numeric-anchor review notice should be shown.
+  final bool hasNumericAnchorWarning;
+
+  /// Whether this draft was prefilled and routed from on-device smart fill.
+  final bool fromTallySmartFill;
 
   String? get editId => target?.id;
 

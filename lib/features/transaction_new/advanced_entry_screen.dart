@@ -21,6 +21,8 @@ import '../../l10n/l10n.dart';
 import '../../router.dart';
 import '../account_picker/account_picker_sheet.dart';
 import '../journals/widgets/amount_format.dart';
+import '../tally/tally_models.dart';
+import '../tally/tally_smart_fill_bar.dart';
 import 'advanced_draft.dart';
 import 'create_intent.dart';
 import 'transaction_edit.dart';
@@ -182,6 +184,12 @@ class _AdvancedEntryScreenState extends ConsumerState<AdvancedEntryScreen> {
   Object? _error;
   bool _touched = false;
   bool _allowPop = false;
+  late TallySentinelNotice? _tallyNotice = widget.args?.tallyNotice;
+  late bool _hasNumericAnchorWarning = widget.args?.hasNumericAnchorWarning ?? false;
+  late bool _showSmartFillBanner =
+      (widget.args?.fromTallySmartFill ?? false) &&
+      widget.args?.tallyNotice == null &&
+      !(widget.args?.hasNumericAnchorWarning ?? false);
 
   bool get _editing => widget.args?.isEdit ?? false;
 
@@ -262,7 +270,7 @@ class _AdvancedEntryScreenState extends ConsumerState<AdvancedEntryScreen> {
     _changed(() => _postings.insert(newIndex, _postings.removeAt(oldIndex)));
   }
 
-  Future<void> _pickAccount(_PostingRow row) async {
+  Future<void> _pickAccount(_PostingRow row, {String? initialQuery}) async {
     final index = ref.read(suggestionIndexProvider);
     final types = AccountType.values.toSet();
     final picked = await showAccountPicker(
@@ -271,8 +279,22 @@ class _AdvancedEntryScreenState extends ConsumerState<AdvancedEntryScreen> {
       title: context.l10n.advAccount,
       selected: row.account,
       suggested: index.rankedAccounts(types),
+      initialQuery: initialQuery,
     );
-    if (picked != null && mounted) _changed(() => row.account = picked);
+    if (picked != null && mounted) {
+      _changed(() {
+        row.account = picked;
+        if (_postings.every((p) => p.account != null)) {
+          _tallyNotice = null;
+        }
+      });
+    }
+  }
+
+  Future<void> _pickMissingAccountFromNotice() async {
+    final row = _postings.where((p) => p.account == null).firstOrNull;
+    if (row == null) return;
+    await _pickAccount(row, initialQuery: _tallyNotice?.suggestedSearchQuery);
   }
 
   Future<void> _pickDate() async {
@@ -447,6 +469,29 @@ class _AdvancedEntryScreenState extends ConsumerState<AdvancedEntryScreen> {
                   key: const Key('adv.body'),
                   keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
                   slivers: [
+                    if (_showSmartFillBanner)
+                      SliverToBoxAdapter(
+                        child: TallyAdvancedPrefillBanner(
+                          onDismiss: () => setState(() => _showSmartFillBanner = false),
+                        ),
+                      ),
+                    if (_tallyNotice != null || _hasNumericAnchorWarning)
+                      SliverToBoxAdapter(
+                        child: Padding(
+                          padding: const EdgeInsets.only(top: 8),
+                          child: TallySentinelBanner(
+                            notice: _tallyNotice,
+                            hasNumericAnchorWarning: _hasNumericAnchorWarning,
+                            onChooseAccount: _tallyNotice != null && _postings.any((p) => p.account == null)
+                                ? _pickMissingAccountFromNotice
+                                : null,
+                            onDismiss: () => setState(() {
+                              _tallyNotice = null;
+                              _hasNumericAnchorWarning = false;
+                            }),
+                          ),
+                        ),
+                      ),
                     SliverToBoxAdapter(child: _header()),
                     SliverToBoxAdapter(child: _SectionTitle(l10n.trxPostings)),
                     SliverReorderableList(
