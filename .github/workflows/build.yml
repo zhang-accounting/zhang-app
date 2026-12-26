@@ -35,6 +35,8 @@ jobs:
           flutter pub get
           flutter analyze
           flutter test
+      - name: verify build and entitlement helper scripts
+        run: python3 packages/tally_llm/scripts/test_scripts.py
 
   native-ffi-test:
     name: linux native ffi test
@@ -81,13 +83,20 @@ jobs:
           cmake --build packages/tally_llm/native/build-linux --target tally_llm tally_bridge_test -j "$(nproc)"
           ls -lh packages/tally_llm/native/build-linux/libtally_llm.so
       - name: run C-ABI unit and real GGUF integration tests
+        env:
+          TALLY_REQUIRE_REAL_GGUF: "1"
         run: |
-          ctest --test-dir packages/tally_llm/native/build-linux --output-on-failure --verbose
+          test -s "$TALLY_TEST_GGUF_PATH" || { echo "::error::Missing tiny test GGUF at $TALLY_TEST_GGUF_PATH"; exit 1; }
+          test -s "packages/tally_llm/native/build-linux/libtally_llm.so" || { echo "::error::Missing libtally_llm.so"; exit 1; }
+          ctest --test-dir packages/tally_llm/native/build-linux --no-tests=error --output-on-failure --verbose
       - name: run Dart FFI integration tests against real libtally_llm.so
         working-directory: packages/tally_llm
         env:
           TALLY_LLM_LIBRARY_PATH: ${{ github.workspace }}/packages/tally_llm/native/build-linux/libtally_llm.so
+          TALLY_REQUIRE_REAL_GGUF: "1"
         run: |
+          test -s "$TALLY_LLM_LIBRARY_PATH" || { echo "::error::Missing $TALLY_LLM_LIBRARY_PATH"; exit 1; }
+          test -s "$TALLY_TEST_GGUF_PATH" || { echo "::error::Missing $TALLY_TEST_GGUF_PATH"; exit 1; }
           flutter pub get
           flutter test test/tally_ffi_host_test.dart
 
@@ -245,8 +254,9 @@ jobs:
         run: |
           test ! -f ios/Podfile || { echo "::error::ios/Podfile must not exist (pure SwiftPM required)"; exit 1; }
           test -f ios/Runner/Runner.entitlements || { echo "::error::Missing ios/Runner/Runner.entitlements"; exit 1; }
-          VAL=$(/usr/libexec/PlistBuddy -c 'Print :com.apple.developer.kernel.increased-memory-limit' ios/Runner/Runner.entitlements)
-          test "$VAL" = "true" || { echo "::error::ios/Runner/Runner.entitlements increased-memory-limit must be true, got $VAL"; exit 1; }
+          python3 packages/tally_llm/scripts/check_ios_entitlement.py \
+            --plist ios/Runner/Runner.entitlements \
+            --key com.apple.developer.kernel.increased-memory-limit
       - uses: subosito/flutter-action@v2
         with:
           flutter-version: ${{ env.FLUTTER_VERSION }}
@@ -288,7 +298,7 @@ jobs:
           METALLIB="$FW_DIR/default.metallib"
           test -f "$FW" || { echo "::error::Missing embedded tally_llm_native.framework in Runner.app"; exit 1; }
           test -s "$METALLIB" || { echo "::error::Missing precompiled default.metallib in tally_llm_native.framework"; exit 1; }
-          for SYM in _tally_abi_version _tally_cancel_flag_set _tally_cancel_flag_get _tally_query_available_memory _tally_available_memory_bytes _tally_engine_create _tally_engine_set_prefix _tally_engine_generate _tally_runtime_info; do
+          for SYM in _tally_abi_version _tally_cancel_flag_set _tally_cancel_flag_get _tally_signal_global_cancel _tally_query_available_memory _tally_available_memory_bytes _tally_engine_create _tally_engine_set_prefix _tally_engine_generate _tally_runtime_info; do
             nm -gU "$FW" | grep -q "$SYM" || { echo "::error::Missing exported symbol $SYM in $FW"; exit 1; }
           done
           echo "=== iOS unsigned bundle sizes ==="
@@ -317,14 +327,19 @@ jobs:
           cp "$RUNNER_TEMP/app.mobileprovision" "$HOME/Library/MobileDevice/Provisioning Profiles/$PROFILE_UUID.mobileprovision"
           echo "PROFILE_NAME=$PROFILE_NAME" >> "$GITHUB_ENV"
 
-          MEM_LIMIT=$(/usr/libexec/PlistBuddy -c 'Print :Entitlements:com.apple.developer.kernel.increased-memory-limit' "$RUNNER_TEMP/profile.plist" 2>/dev/null || echo "")
-          if [ "$MEM_LIMIT" != "true" ]; then
+          if ! python3 packages/tally_llm/scripts/check_ios_entitlement.py \
+            --plist "$RUNNER_TEMP/profile.plist" \
+            --dict Entitlements \
+            --key com.apple.developer.kernel.increased-memory-limit; then
             if [ "${UPLOAD:-false}" = "true" ]; then
-              echo "::error::Provisioning profile must grant com.apple.developer.kernel.increased-memory-limit=true for release/TestFlight builds (got '$MEM_LIMIT')."
+              echo "::error::Provisioning profile must grant boolean true com.apple.developer.kernel.increased-memory-limit for release/TestFlight builds."
               exit 1
             fi
-            echo "::warning::Provisioning profile does not yet grant com.apple.developer.kernel.increased-memory-limit=true (got '$MEM_LIMIT'); omitting it for this non-release CI archive until the App Store profile is regenerated."
-            /usr/libexec/PlistBuddy -c 'Delete :com.apple.developer.kernel.increased-memory-limit' ios/Runner/Runner.entitlements
+            echo "::warning::Provisioning profile does not yet grant boolean true com.apple.developer.kernel.increased-memory-limit; omitting it for this non-release CI archive until the App Store profile is regenerated."
+            python3 packages/tally_llm/scripts/check_ios_entitlement.py \
+              --plist ios/Runner/Runner.entitlements \
+              --key com.apple.developer.kernel.increased-memory-limit \
+              --remove-key
             echo "EXPECTED_INCREASED_MEM_LIMIT=false" >> "$GITHUB_ENV"
           else
             echo "EXPECTED_INCREASED_MEM_LIMIT=true" >> "$GITHUB_ENV"
@@ -378,11 +393,9 @@ jobs:
             rm -rf "$WORK" && mkdir -p "$WORK"
             unzip -q zhang-app-ios.ipa "Payload/Runner.app/*" -d "$WORK"
             codesign -d --entitlements "$WORK/ent.plist" --xml "$WORK/Payload/Runner.app"
-            SIGNED_VAL=$(/usr/libexec/PlistBuddy -c 'Print :com.apple.developer.kernel.increased-memory-limit' "$WORK/ent.plist" 2>/dev/null || echo "")
-            if [ "$SIGNED_VAL" != "true" ]; then
-              echo "::error::Final signed Runner.app missing com.apple.developer.kernel.increased-memory-limit=true (got '$SIGNED_VAL')"
-              exit 1
-            fi
+            python3 packages/tally_llm/scripts/check_ios_entitlement.py \
+              --plist "$WORK/ent.plist" \
+              --key com.apple.developer.kernel.increased-memory-limit
           fi
       - if: env.SIGN == 'true'
         uses: actions/upload-artifact@v4

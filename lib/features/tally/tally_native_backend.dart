@@ -96,6 +96,7 @@ class NativeTallyBackend implements TallyInferenceBackend {
       _circuitBreakerReason = persistedReason;
       _status = TallyBackendStatus.error;
     }
+    _executor.onWorkerExited = _workerExitCallback;
   }
 
   final TallyEngineConfig Function() configProvider;
@@ -106,6 +107,8 @@ class NativeTallyBackend implements TallyInferenceBackend {
   /// Optional hook invoked whenever the backend becomes ready/idle so
   /// [TallyLifecycleController] can arm or reset its 90-second idle timer.
   VoidCallback? onActivity;
+
+  late final VoidCallback _workerExitCallback = _handleWorkerExited;
 
   TallyBackendStatus _status = TallyBackendStatus.unloaded;
   TallyBackendCapabilities _capabilities = const TallyBackendCapabilities(
@@ -120,19 +123,23 @@ class NativeTallyBackend implements TallyInferenceBackend {
   Object? _lastError;
 
   Future<void>? _loadInFlight;
+  int? _loadInFlightOpGen;
+  int? _loadInFlightLedgerGen;
   Future<void>? _unloadInFlight;
 
-  /// Monotonically incremented on [clearKvCache], [unload], and [dispose] to
-  /// isolate ledger sessions across async boundaries.
+  /// Monotonically incremented on [clearKvCache], [unload], [dispose], and
+  /// unexpected worker exit to isolate ledger sessions across async boundaries.
   int _ledgerGeneration = 0;
 
-  /// Monotonically incremented on [cancel], [clearKvCache], [unload], and
-  /// [dispose] so cancellation covers `load`, `warmUp`, and `infer` alike.
+  /// Monotonically incremented on [cancel], [clearKvCache], [unload],
+  /// [dispose], background suspension, and unexpected worker exit so
+  /// cancellation covers `load`, `warmUp`, and `infer` alike.
   int _operationGeneration = 0;
 
   int _busyOps = 0;
   int _inferSeq = 0;
   int? _activeInferSeq;
+  bool _backgroundSuspended = false;
   bool _disposed = false;
 
   @override
@@ -140,6 +147,36 @@ class NativeTallyBackend implements TallyInferenceBackend {
 
   @override
   TallyBackendCapabilities get capabilities => _capabilities;
+
+  @override
+  int get sessionGeneration => _ledgerGeneration;
+
+  bool get isBackgroundSuspended => _backgroundSuspended;
+
+  /// Closes or re-opens new `load`/`warmUp`/`infer` entry points while the app
+  /// is backgrounded so weights can never be loaded in the background.
+  void setBackgroundSuspended(bool suspended) {
+    if (_disposed || _backgroundSuspended == suspended) return;
+    _backgroundSuspended = suspended;
+    if (suspended) {
+      _operationGeneration++;
+      _activeInferSeq = null;
+    }
+  }
+
+  void _handleWorkerExited() {
+    if (_disposed) return;
+    _ledgerGeneration++;
+    _operationGeneration++;
+    _activeInferSeq = null;
+    _lastTelemetry = null;
+    _loadInFlight = null;
+    _loadInFlightOpGen = null;
+    _loadInFlightLedgerGen = null;
+    if (!isCircuitBroken) {
+      _status = TallyBackendStatus.unloaded;
+    }
+  }
 
   TallyRuntimeInfo? get runtimeInfo => _runtimeInfo;
 
@@ -198,60 +235,120 @@ class NativeTallyBackend implements TallyInferenceBackend {
     }
   }
 
+  bool _isStale(int ledgerGen, int opGen) =>
+      _disposed ||
+      _backgroundSuspended ||
+      _ledgerGeneration != ledgerGen ||
+      _operationGeneration != opGen;
+
+  Future<void> _safeExecutorUnload() async {
+    try {
+      await _executor.unload();
+    } catch (_) {
+      // Rollback cleanup must never mask the primary failure reason.
+    }
+  }
+
   /// Loads model weights on the background Worker Isolate if not already ready.
   Future<void> ensureLoaded() async {
     _ensureNotDisposed();
-    final opGen = _operationGeneration;
-    final ledgerGen = _ledgerGeneration;
-
-    await _awaitPendingUnload();
-    if (_disposed ||
-        _operationGeneration != opGen ||
-        _ledgerGeneration != ledgerGen) {
+    if (_backgroundSuspended) {
       throw const TallyNativeException(
         TallyErrorCode.cancelled,
-        'Load cancelled before starting',
+        'Native runtime suspended in background',
       );
     }
+    await _ensureLoadedFor(_ledgerGeneration, _operationGeneration);
+  }
 
-    if (isCircuitBroken) {
-      _status = TallyBackendStatus.error;
-      throw TallyNativeException(
-        TallyErrorCode.circuitBroken,
-        'Native Tally runtime disabled: $_circuitBreakerReason',
-      );
-    }
-    if (_status == TallyBackendStatus.ready ||
-        _status == TallyBackendStatus.busy) {
-      return;
-    }
-    if (_loadInFlight != null) {
-      await _loadInFlight!;
-      if (_disposed ||
-          _operationGeneration != opGen ||
-          _ledgerGeneration != ledgerGen) {
+  Future<void> _ensureLoadedFor(int ledgerGen, int opGen) async {
+    while (true) {
+      await _awaitPendingUnload();
+      if (_isStale(ledgerGen, opGen)) {
         throw const TallyNativeException(
           TallyErrorCode.cancelled,
-          'Load cancelled while awaiting in-flight initialization',
+          'Load cancelled before starting',
+        );
+      }
+
+      if (isCircuitBroken) {
+        _status = TallyBackendStatus.error;
+        throw TallyNativeException(
+          TallyErrorCode.circuitBroken,
+          'Native Tally runtime disabled: $_circuitBreakerReason',
+        );
+      }
+      if (_status == TallyBackendStatus.ready ||
+          _status == TallyBackendStatus.busy) {
+        return;
+      }
+
+      final inFlight = _loadInFlight;
+      if (inFlight != null) {
+        final sameGeneration =
+            _loadInFlightLedgerGen == ledgerGen &&
+            _loadInFlightOpGen == opGen;
+        if (sameGeneration) {
+          await inFlight;
+          if (_isStale(ledgerGen, opGen)) {
+            throw const TallyNativeException(
+              TallyErrorCode.cancelled,
+              'Load cancelled while awaiting in-flight initialization',
+            );
+          }
+          if (_status == TallyBackendStatus.ready ||
+              _status == TallyBackendStatus.busy) {
+            return;
+          }
+          continue;
+        }
+
+        // An older generation's load is still unwinding (e.g. cancelled slow
+        // load A before new request B arrived). Wait for A's cleanup without
+        // inheriting A's cancellation/failure, then retry cleanly under B's
+        // generation.
+        try {
+          await inFlight;
+        } catch (_) {
+          // Ignore older generation's error; loop re-checks current state.
+        }
+        if (_isStale(ledgerGen, opGen)) {
+          throw const TallyNativeException(
+            TallyErrorCode.cancelled,
+            'Load cancelled while awaiting previous generation cleanup',
+          );
+        }
+        continue;
+      }
+
+      final future = _doLoad(ledgerGen, opGen);
+      _loadInFlight = future;
+      _loadInFlightLedgerGen = ledgerGen;
+      _loadInFlightOpGen = opGen;
+      try {
+        await future;
+      } finally {
+        if (identical(_loadInFlight, future)) {
+          _loadInFlight = null;
+          _loadInFlightLedgerGen = null;
+          _loadInFlightOpGen = null;
+        }
+      }
+      if (_isStale(ledgerGen, opGen)) {
+        throw const TallyNativeException(
+          TallyErrorCode.cancelled,
+          'Load cancelled after completion',
         );
       }
       return;
-    }
-
-    final future = _doLoad(ledgerGen, opGen);
-    _loadInFlight = future;
-    try {
-      await future;
-    } finally {
-      if (identical(_loadInFlight, future)) {
-        _loadInFlight = null;
-      }
     }
   }
 
   Future<void> _doLoad(int ledgerGen, int opGen) async {
     _status = TallyBackendStatus.loading;
     _lastError = null;
+    var engineLoaded = false;
+    var delivered = false;
     try {
       final config = configProvider();
 
@@ -259,9 +356,7 @@ class NativeTallyBackend implements TallyInferenceBackend {
       // unreadable probes as insufficient memory when threshold > 0.
       if (config.minAvailableMemoryBytes > 0) {
         final mem = await _executor.queryAvailableMemory();
-        if (_disposed ||
-            _ledgerGeneration != ledgerGen ||
-            _operationGeneration != opGen) {
+        if (_isStale(ledgerGen, opGen)) {
           if (!_disposed && !isCircuitBroken) {
             _status = TallyBackendStatus.unloaded;
           }
@@ -286,10 +381,10 @@ class NativeTallyBackend implements TallyInferenceBackend {
       }
 
       await _executor.load(config);
-      if (_disposed ||
-          _ledgerGeneration != ledgerGen ||
-          _operationGeneration != opGen) {
-        await _executor.unload();
+      engineLoaded = true;
+      if (_isStale(ledgerGen, opGen)) {
+        await _safeExecutorUnload();
+        engineLoaded = false;
         if (!_disposed && !isCircuitBroken) {
           _status = TallyBackendStatus.unloaded;
         }
@@ -300,10 +395,9 @@ class NativeTallyBackend implements TallyInferenceBackend {
       }
 
       final info = await _executor.runtimeInfo();
-      if (_disposed ||
-          _ledgerGeneration != ledgerGen ||
-          _operationGeneration != opGen) {
-        await _executor.unload();
+      if (_isStale(ledgerGen, opGen)) {
+        await _safeExecutorUnload();
+        engineLoaded = false;
         if (!_disposed && !isCircuitBroken) {
           _status = TallyBackendStatus.unloaded;
         }
@@ -320,6 +414,7 @@ class NativeTallyBackend implements TallyInferenceBackend {
         supportsGbnfGrammar: true,
         maxContextTokens: config.nCtx,
       );
+      delivered = true;
       _status = _busyOps > 0
           ? TallyBackendStatus.busy
           : TallyBackendStatus.ready;
@@ -327,6 +422,27 @@ class NativeTallyBackend implements TallyInferenceBackend {
         onActivity?.call();
       }
     } on TallyNativeException catch (e) {
+      // Roll back any already-created native engine handle + Metal buffers
+      // whenever post-load setup (such as runtimeInfo) fails before delivery
+      // while preserving the original error.
+      if (engineLoaded && !delivered) {
+        await _safeExecutorUnload();
+        engineLoaded = false;
+      }
+      // Never allow a superseded/cancelled generation's error to trip the
+      // circuit breaker for a newer generation.
+      if (_isStale(ledgerGen, opGen)) {
+        if (!_disposed &&
+            !isCircuitBroken &&
+            _status == TallyBackendStatus.loading) {
+          _status = TallyBackendStatus.unloaded;
+        }
+        if (e.code == TallyErrorCode.cancelled) rethrow;
+        throw const TallyNativeException(
+          TallyErrorCode.cancelled,
+          'Superseded load cancelled',
+        );
+      }
       _lastError = e;
       if (e.code == TallyErrorCode.cancelled) {
         if (!_disposed && !isCircuitBroken) {
@@ -339,6 +455,21 @@ class NativeTallyBackend implements TallyInferenceBackend {
       }
       rethrow;
     } catch (e) {
+      if (engineLoaded && !delivered) {
+        await _safeExecutorUnload();
+        engineLoaded = false;
+      }
+      if (_isStale(ledgerGen, opGen)) {
+        if (!_disposed &&
+            !isCircuitBroken &&
+            _status == TallyBackendStatus.loading) {
+          _status = TallyBackendStatus.unloaded;
+        }
+        throw const TallyNativeException(
+          TallyErrorCode.cancelled,
+          'Superseded load cancelled',
+        );
+      }
       _lastError = e;
       await _tripCircuitBreaker(e.toString(), e);
       rethrow;
@@ -392,18 +523,19 @@ class NativeTallyBackend implements TallyInferenceBackend {
   }) async {
     _ensureNotDisposed();
     final hash = prefixHash ?? tallySha256Hex(systemPrefix);
+    if (_backgroundSuspended) {
+      return TallyWarmUpResult(systemPrefixHash: hash, cancelled: true);
+    }
     final ledgerGen = _ledgerGeneration;
     final opGen = _operationGeneration;
 
     await _awaitPendingUnload();
-    if (_disposed ||
-        _ledgerGeneration != ledgerGen ||
-        _operationGeneration != opGen) {
+    if (_isStale(ledgerGen, opGen)) {
       return TallyWarmUpResult(systemPrefixHash: hash, cancelled: true);
     }
 
     try {
-      await ensureLoaded();
+      await _ensureLoadedFor(ledgerGen, opGen);
     } on TallyNativeException catch (e) {
       if (e.code == TallyErrorCode.cancelled) {
         return TallyWarmUpResult(systemPrefixHash: hash, cancelled: true);
@@ -411,9 +543,7 @@ class NativeTallyBackend implements TallyInferenceBackend {
       rethrow;
     }
 
-    if (_disposed ||
-        _ledgerGeneration != ledgerGen ||
-        _operationGeneration != opGen ||
+    if (_isStale(ledgerGen, opGen) ||
         _status == TallyBackendStatus.unloaded ||
         _unloadInFlight != null) {
       return TallyWarmUpResult(systemPrefixHash: hash, cancelled: true);
@@ -423,9 +553,8 @@ class NativeTallyBackend implements TallyInferenceBackend {
     try {
       final stats = await _executor.setPrefix(systemPrefix, hash);
       final stale =
-          _disposed ||
-          _ledgerGeneration != ledgerGen ||
-          _operationGeneration != opGen ||
+          _isStale(ledgerGen, opGen) ||
+          _status == TallyBackendStatus.unloaded ||
           _unloadInFlight != null;
       return TallyWarmUpResult(
         systemPrefixHash: hash,
@@ -450,18 +579,19 @@ class NativeTallyBackend implements TallyInferenceBackend {
     void Function(String token)? onToken,
   }) async {
     _ensureNotDisposed();
+    if (_backgroundSuspended) {
+      return const TallyInferenceResponse(rawOutput: '', cancelled: true);
+    }
     final ledgerGen = _ledgerGeneration;
     final opGen = _operationGeneration;
 
     await _awaitPendingUnload();
-    if (_disposed ||
-        _ledgerGeneration != ledgerGen ||
-        _operationGeneration != opGen) {
+    if (_isStale(ledgerGen, opGen)) {
       return const TallyInferenceResponse(rawOutput: '', cancelled: true);
     }
 
     try {
-      await ensureLoaded();
+      await _ensureLoadedFor(ledgerGen, opGen);
     } on TallyNativeException catch (e) {
       if (e.code == TallyErrorCode.cancelled) {
         return const TallyInferenceResponse(rawOutput: '', cancelled: true);
@@ -469,17 +599,21 @@ class NativeTallyBackend implements TallyInferenceBackend {
       rethrow;
     }
 
-    if (_disposed ||
-        _ledgerGeneration != ledgerGen ||
-        _operationGeneration != opGen ||
+    if (_isStale(ledgerGen, opGen) ||
         _status == TallyBackendStatus.unloaded ||
         _unloadInFlight != null) {
       return const TallyInferenceResponse(rawOutput: '', cancelled: true);
     }
 
-    // Cancel any older in-flight inference so sequence IDs never interleave.
+    // Cancel any older in-flight inference so sequence IDs never interleave,
+    // then re-check generation before enqueueing the new request.
     if (_activeInferSeq != null) {
       await _executor.cancel();
+      if (_isStale(ledgerGen, opGen) ||
+          _status == TallyBackendStatus.unloaded ||
+          _unloadInFlight != null) {
+        return const TallyInferenceResponse(rawOutput: '', cancelled: true);
+      }
     }
 
     final seq = ++_inferSeq;
@@ -495,20 +629,16 @@ class NativeTallyBackend implements TallyInferenceBackend {
         gbnfGrammar: request.gbnfGrammar,
         maxTokens: request.maxTokens,
         onToken: (String chunk) {
-          if (!_disposed &&
-              _ledgerGeneration == ledgerGen &&
-              _operationGeneration == opGen &&
-              _activeInferSeq == seq) {
+          if (!_isStale(ledgerGen, opGen) && _activeInferSeq == seq) {
             onToken?.call(chunk);
           }
         },
       );
 
       final stale =
-          _disposed ||
-          _ledgerGeneration != ledgerGen ||
-          _operationGeneration != opGen ||
+          _isStale(ledgerGen, opGen) ||
           _activeInferSeq != seq ||
+          _status == TallyBackendStatus.unloaded ||
           _unloadInFlight != null;
 
       if (stale || result.cancelled) {
@@ -618,6 +748,9 @@ class NativeTallyBackend implements TallyInferenceBackend {
     _operationGeneration++;
     _activeInferSeq = null;
     _lastTelemetry = null;
+    if (identical(_executor.onWorkerExited, _workerExitCallback)) {
+      _executor.onWorkerExited = null;
+    }
     try {
       await _executor.unload();
     } catch (_) {

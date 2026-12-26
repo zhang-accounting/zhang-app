@@ -5,6 +5,7 @@
 #include "llama.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <climits>
 #include <cstdint>
@@ -45,6 +46,7 @@ constexpr uint32_t kDefaultUbatchSize = 256;
 
 thread_local int32_t g_last_error_code = TALLY_OK;
 std::once_flag g_backend_init_once;
+std::atomic<uint64_t> g_global_cancel_epoch{0};
 
 struct LlamaModelDeleter {
   void operator()(llama_model* m) const noexcept {
@@ -119,21 +121,32 @@ void clear_error(char** err_out) noexcept {
   }
 }
 
-inline bool is_cancelled(const int32_t* cancel_flag_ptr) noexcept {
-  if (cancel_flag_ptr == nullptr) return false;
-  return __atomic_load_n(cancel_flag_ptr, __ATOMIC_ACQUIRE) != 0;
+struct CancelContext {
+  const int32_t* flag_ptr;
+  uint64_t start_epoch;
+};
+
+inline bool is_cancelled(const CancelContext& cc) noexcept {
+  if (cc.flag_ptr != nullptr &&
+      __atomic_load_n(cc.flag_ptr, __ATOMIC_ACQUIRE) != 0) {
+    return true;
+  }
+  return g_global_cancel_epoch.load(std::memory_order_acquire) !=
+         cc.start_epoch;
 }
 
 bool llama_abort_callback_fn(void* user_data) noexcept {
-  return is_cancelled(static_cast<const int32_t*>(user_data));
+  if (user_data == nullptr) return false;
+  return is_cancelled(*static_cast<const CancelContext*>(user_data));
 }
 
 struct AbortCallbackGuard {
   llama_context* ctx;
-  explicit AbortCallbackGuard(llama_context* c, int32_t* flag_ptr) noexcept
-      : ctx(c) {
-    if (ctx != nullptr && flag_ptr != nullptr) {
-      llama_set_abort_callback(ctx, llama_abort_callback_fn, flag_ptr);
+  CancelContext cc;
+  explicit AbortCallbackGuard(llama_context* c, CancelContext cancel_ctx) noexcept
+      : ctx(c), cc(cancel_ctx) {
+    if (ctx != nullptr) {
+      llama_set_abort_callback(ctx, llama_abort_callback_fn, &cc);
     }
   }
   ~AbortCallbackGuard() noexcept {
@@ -334,7 +347,7 @@ int32_t prefill_tokens_chunked(llama_context* ctx,
                                const std::vector<llama_token>& tokens,
                                llama_pos start_pos,
                                bool request_final_logits,
-                               int32_t* cancel_flag_ptr,
+                               const CancelContext& cancel_ctx,
                                bool& out_cancelled,
                                char** err_out) {
   out_cancelled = false;
@@ -346,7 +359,7 @@ int32_t prefill_tokens_chunked(llama_context* ctx,
   size_t offset = 0;
 
   while (offset < total) {
-    if (is_cancelled(cancel_flag_ptr)) {
+    if (is_cancelled(cancel_ctx)) {
       out_cancelled = true;
       return TALLY_OK;
     }
@@ -372,7 +385,7 @@ int32_t prefill_tokens_chunked(llama_context* ctx,
     }
 
     const int32_t rc = llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch);
-    if (rc == 2 || is_cancelled(cancel_flag_ptr)) {
+    if (rc == 2 || is_cancelled(cancel_ctx)) {
       out_cancelled = true;
       return TALLY_OK;
     }
@@ -439,6 +452,10 @@ void tally_cancel_flag_set(int32_t* flag, int32_t value) {
 int32_t tally_cancel_flag_get(const int32_t* flag) {
   if (flag == nullptr) return 0;
   return __atomic_load_n(flag, __ATOMIC_ACQUIRE);
+}
+
+void tally_signal_global_cancel(void) {
+  g_global_cancel_epoch.fetch_add(1, std::memory_order_release);
 }
 
 tally_config tally_config_default(void) {
@@ -644,9 +661,12 @@ tally_engine* tally_engine_create(const tally_config* cfg, char** err_out) {
 
     UniqueLlamaModel model(llama_model_load_from_file(cfg->model_path, mparams));
     if (!model) {
+      char safe_path[181];
+      tally_utf8::sanitize_utf8_prefix(cfg->model_path, 180, safe_path,
+                                       sizeof(safe_path));
       char buf[256];
-      std::snprintf(buf, sizeof(buf), "Failed to load GGUF model: %.180s",
-                    cfg->model_path);
+      std::snprintf(buf, sizeof(buf), "Failed to load GGUF model: %s",
+                    safe_path);
       set_error_cstr(TALLY_ERR_MODEL_LOAD, buf, err_out);
       return nullptr;
     }
@@ -748,7 +768,11 @@ int32_t tally_engine_set_prefix(tally_engine* handle,
       return TALLY_OK;
     }
 
-    if (is_cancelled(cancel_flag_ptr)) {
+    const CancelContext cancel_ctx{
+        cancel_flag_ptr,
+        g_global_cancel_epoch.load(std::memory_order_acquire)};
+
+    if (is_cancelled(cancel_ctx)) {
       if (stats_out != nullptr) {
         stats_out->cancelled = 1;
       }
@@ -783,7 +807,7 @@ int32_t tally_engine_set_prefix(tally_engine* handle,
     }
 
     if (!prefix_tokens.empty()) {
-      AbortCallbackGuard abort_guard(handle->ctx.get(), cancel_flag_ptr);
+      AbortCallbackGuard abort_guard(handle->ctx.get(), cancel_ctx);
       UniqueLlamaBatch batch(llama_batch_ext_init(handle->ctx.get()));
       if (!batch) {
         set_error_cstr(TALLY_ERR_INTERNAL, "llama_batch_ext_init failed",
@@ -793,7 +817,7 @@ int32_t tally_engine_set_prefix(tally_engine* handle,
       bool cancelled = false;
       const int32_t rc = prefill_tokens_chunked(
           handle->ctx.get(), batch.get(), prefix_tokens, /*start_pos=*/0,
-          /*request_final_logits=*/true, cancel_flag_ptr, cancelled, err_out);
+          /*request_final_logits=*/true, cancel_ctx, cancelled, err_out);
       if (rc != TALLY_OK) {
         llama_memory_clear(llama_get_memory(handle->ctx.get()), true);
         return rc;
@@ -882,8 +906,11 @@ int32_t tally_engine_generate(tally_engine* handle,
 
     const int32_t token_budget = max_tokens > 0 ? max_tokens : 512;
     const auto t_start = std::chrono::steady_clock::now();
+    const CancelContext cancel_ctx{
+        cancel_flag_ptr,
+        g_global_cancel_epoch.load(std::memory_order_acquire)};
 
-    AbortCallbackGuard abort_guard(handle->ctx.get(), cancel_flag_ptr);
+    AbortCallbackGuard abort_guard(handle->ctx.get(), cancel_ctx);
 
     llama_memory_t mem = llama_get_memory(handle->ctx.get());
     UniqueLlamaBatch batch(llama_batch_ext_init(handle->ctx.get()));
@@ -925,7 +952,7 @@ int32_t tally_engine_generate(tally_engine* handle,
           bool cancelled = false;
           const int32_t rc = prefill_tokens_chunked(
               handle->ctx.get(), batch.get(), handle->cached_prefix_tokens, 0,
-              /*request_final_logits=*/false, cancel_flag_ptr, cancelled,
+              /*request_final_logits=*/false, cancel_ctx, cancelled,
               err_out);
           if (rc != TALLY_OK) return rc;
           if (cancelled) {
@@ -959,22 +986,32 @@ int32_t tally_engine_generate(tally_engine* handle,
 
     if (gbnf_grammar_utf8 != nullptr && gbnf_grammar_len > 0) {
       std::string grammar_copy(gbnf_grammar_utf8, gbnf_grammar_len);
-      llama_sampler* grammar = llama_sampler_init_grammar(
-          handle->vocab, grammar_copy.c_str(), "root");
-      if (grammar == nullptr) {
+      UniqueLlamaSampler grammar(llama_sampler_init_grammar(
+          handle->vocab, grammar_copy.c_str(), "root"));
+      if (!grammar) {
         set_error_cstr(TALLY_ERR_GRAMMAR, "Failed to compile GBNF grammar",
                        err_out);
         return TALLY_ERR_GRAMMAR;
       }
-      llama_sampler_chain_add(sampler.get(), grammar);
+      llama_sampler_chain_add(sampler.get(), grammar.get());
+      grammar.release();
     }
-    llama_sampler_chain_add(sampler.get(), llama_sampler_init_greedy());
+    {
+      UniqueLlamaSampler greedy(llama_sampler_init_greedy());
+      if (!greedy) {
+        set_error_cstr(TALLY_ERR_INTERNAL, "llama_sampler_init_greedy failed",
+                       err_out);
+        return TALLY_ERR_INTERNAL;
+      }
+      llama_sampler_chain_add(sampler.get(), greedy.get());
+      greedy.release();
+    }
 
     bool cancelled = false;
     {
       const int32_t rc = prefill_tokens_chunked(
           handle->ctx.get(), batch.get(), suffix_tokens, handle->n_keep,
-          /*request_final_logits=*/true, cancel_flag_ptr, cancelled, err_out);
+          /*request_final_logits=*/true, cancel_ctx, cancelled, err_out);
       if (rc != TALLY_OK) return rc;
       if (cancelled) {
         if (!populate_result_strings(result_out, "", handle->backend_name,
@@ -1012,7 +1049,7 @@ int32_t tally_engine_generate(tally_engine* handle,
     const bool limited_by_context = (ctx_remaining <= token_budget);
 
     for (int32_t step = 0; step < max_new_tokens; ++step) {
-      if (is_cancelled(cancel_flag_ptr)) {
+      if (is_cancelled(cancel_ctx)) {
         cancelled = true;
         stop_reason = TALLY_STOP_CANCELLED;
         break;
@@ -1056,7 +1093,7 @@ int32_t tally_engine_generate(tally_engine* handle,
 
       ++generated_tokens;
 
-      if (is_cancelled(cancel_flag_ptr)) {
+      if (is_cancelled(cancel_ctx)) {
         cancelled = true;
         stop_reason = TALLY_STOP_CANCELLED;
         break;
@@ -1083,7 +1120,7 @@ int32_t tally_engine_generate(tally_engine* handle,
 
       const int32_t rc = llama_process(handle->ctx.get(),
                                        LLAMA_PROCESS_TYPE_DECODE, batch.get());
-      if (rc == 2 || is_cancelled(cancel_flag_ptr)) {
+      if (rc == 2 || is_cancelled(cancel_ctx)) {
         cancelled = true;
         stop_reason = TALLY_STOP_CANCELLED;
         break;

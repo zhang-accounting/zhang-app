@@ -28,6 +28,7 @@ class TallyLifecycleController with WidgetsBindingObserver {
   TallyLifecycleController({
     required this.backend,
     this.backgroundUnloadDelay = defaultBackgroundUnloadDelay,
+    this.backgroundSafetyMargin = defaultBackgroundSafetyMargin,
     this.idleUnloadDelay = defaultIdleUnloadDelay,
     TallyBackgroundTaskBridge? backgroundTaskBridge,
     DateTime Function()? clock,
@@ -44,10 +45,12 @@ class TallyLifecycleController with WidgetsBindingObserver {
   }
 
   static const Duration defaultBackgroundUnloadDelay = Duration(seconds: 15);
+  static const Duration defaultBackgroundSafetyMargin = Duration(seconds: 3);
   static const Duration defaultIdleUnloadDelay = Duration(seconds: 90);
 
   final TallyInferenceBackend backend;
   final Duration backgroundUnloadDelay;
+  final Duration backgroundSafetyMargin;
   final Duration idleUnloadDelay;
   final TallyBackgroundTaskBridge _backgroundTaskBridge;
   final DateTime Function() _clock;
@@ -59,10 +62,14 @@ class TallyLifecycleController with WidgetsBindingObserver {
   Timer? _idleTimer;
   DateTime? _backgroundDeadline;
   int _backgroundEpoch = 0;
+  int _nextBgTaskToken = 0;
+  int? _activeBgTaskToken;
+  bool _isBackgrounded = false;
   bool _attached = false;
   bool _disposed = false;
 
   bool get isAttached => _attached;
+  bool get isBackgrounded => _isBackgrounded;
   bool get hasPendingBackgroundUnload => _backgroundTimer?.isActive ?? false;
   bool get hasPendingIdleUnload => _idleTimer?.isActive ?? false;
 
@@ -128,17 +135,34 @@ class TallyLifecycleController with WidgetsBindingObserver {
   void didHaveMemoryPressure() {
     if (_disposed) return;
     _backgroundEpoch++;
+    final tokenToEnd = _activeBgTaskToken;
+    _activeBgTaskToken = null;
     _cancelBackgroundUnload();
     _backgroundDeadline = null;
     _idleTimer?.cancel();
     _idleTimer = null;
-    unawaited(_cancelAndUnloadAndEndBgTask());
+    unawaited(_cancelAndUnloadAndEndBgTask(tokenToEnd));
   }
 
   void _onBackgrounded() {
+    _isBackgrounded = true;
+    // Immediately close new load/warmUp/infer entry points while backgrounded
+    // so neither an initially unloaded backend nor a freshly unloaded backend
+    // can start loading weights in the background.
+    if (backend is NativeTallyBackend) {
+      (backend as NativeTallyBackend).setBackgroundSuspended(true);
+    }
+
     final epoch = ++_backgroundEpoch;
+    final previousToken = _activeBgTaskToken;
+    _activeBgTaskToken = null;
+    if (previousToken != null) {
+      unawaited(_safeEndBackgroundTask(previousToken));
+    }
     _cancelBackgroundUnload();
-    _backgroundDeadline = _clock().add(backgroundUnloadDelay);
+
+    final startedAt = _clock();
+    _backgroundDeadline = startedAt.add(backgroundUnloadDelay);
 
     // Immediately cancel in-flight prefill/generation so unload is never stuck
     // waiting behind heavy compute during backgrounding.
@@ -148,66 +172,144 @@ class TallyLifecycleController with WidgetsBindingObserver {
       return;
     }
 
+    final token = ++_nextBgTaskToken;
+    _activeBgTaskToken = token;
+
     // Arm the Dart grace timer immediately so FakeAsync and non-iOS platforms
     // honor the 15s delay synchronously, while simultaneously acquiring an iOS
     // native background task so iOS does not suspend the process early.
-    _backgroundTimer = Timer(backgroundUnloadDelay, () {
+    _armBackgroundUnloadTimer(
+      epoch: epoch,
+      token: token,
+      delay: backgroundUnloadDelay,
+    );
+
+    unawaited(_acquireNativeBackgroundTask(epoch, token, startedAt));
+  }
+
+  void _armBackgroundUnloadTimer({
+    required int epoch,
+    required int token,
+    required Duration delay,
+  }) {
+    _cancelBackgroundUnload();
+    _backgroundTimer = Timer(delay, () {
       if (_disposed || _backgroundEpoch != epoch) return;
       _backgroundDeadline = null;
       _idleTimer?.cancel();
       _idleTimer = null;
-      unawaited(_unloadAndEndBgTask());
+      if (_activeBgTaskToken == token) {
+        _activeBgTaskToken = null;
+      }
+      unawaited(_unloadAndEndBgTask(token));
     });
-
-    unawaited(_acquireNativeBackgroundTask(epoch));
   }
 
-  Future<void> _acquireNativeBackgroundTask(int epoch) async {
-    bool granted;
+  Future<void> _acquireNativeBackgroundTask(
+    int epoch,
+    int token,
+    DateTime startedAt,
+  ) async {
+    TallyBackgroundTaskGrant grant;
     try {
-      granted = await _backgroundTaskBridge.beginBackgroundTask(
-        onExpired: () {
-          if (_disposed || _backgroundEpoch != epoch) return;
+      grant = await _backgroundTaskBridge.beginBackgroundTask(
+        token: token,
+        onExpired: (int expiredToken) {
+          if (_disposed ||
+              _backgroundEpoch != epoch ||
+              expiredToken != token) {
+            return;
+          }
           _cancelBackgroundUnload();
           _backgroundDeadline = null;
           _idleTimer?.cancel();
           _idleTimer = null;
-          unawaited(_cancelAndUnloadAndEndBgTask());
+          if (_activeBgTaskToken == token) {
+            _activeBgTaskToken = null;
+          }
+          unawaited(_cancelAndUnloadAndEndBgTask(token));
         },
       );
     } catch (_) {
-      granted = false;
+      grant = TallyBackgroundTaskGrant(granted: false, token: token);
     }
 
     if (_disposed || _backgroundEpoch != epoch) {
-      if (granted) {
-        unawaited(_safeEndBackgroundTask());
+      // Stale begin reply: release ONLY this stale token so any newer
+      // background cycle's active token and expiry callback stay intact.
+      if (grant.granted) {
+        unawaited(_safeEndBackgroundTask(token));
       }
       return;
     }
 
-    if (!granted) {
+    if (!grant.granted) {
       // OS refused background execution time: unload immediately rather than
       // risking suspension while holding model/Metal buffers.
       _cancelBackgroundUnload();
       _backgroundDeadline = null;
       _idleTimer?.cancel();
       _idleTimer = null;
-      await _cancelAndUnloadAndEndBgTask();
+      if (_activeBgTaskToken == token) {
+        _activeBgTaskToken = null;
+      }
+      await _cancelAndUnloadAndEndBgTask(token);
+      return;
+    }
+
+    // Schedule unload at the earlier of `backgroundUnloadDelay` (15s) and
+    // `remainingTime - backgroundSafetyMargin` so Metal teardown finishes
+    // well before iOS fires expirationHandler or suspends the process.
+    final osRemaining = grant.remainingTime;
+    if (osRemaining != null) {
+      final safeWindow = osRemaining - backgroundSafetyMargin;
+      final clampedSafe = safeWindow.isNegative ? Duration.zero : safeWindow;
+      if (clampedSafe < backgroundUnloadDelay) {
+        _backgroundDeadline = startedAt.add(clampedSafe);
+        final elapsed = _clock().difference(startedAt);
+        final remainingDelay = clampedSafe - elapsed;
+        if (remainingDelay <= Duration.zero) {
+          _cancelBackgroundUnload();
+          _backgroundDeadline = null;
+          _idleTimer?.cancel();
+          _idleTimer = null;
+          if (_activeBgTaskToken == token) {
+            _activeBgTaskToken = null;
+          }
+          await _cancelAndUnloadAndEndBgTask(token);
+        } else {
+          _armBackgroundUnloadTimer(
+            epoch: epoch,
+            token: token,
+            delay: remainingDelay,
+          );
+        }
+      }
     }
   }
 
   void _onResumed() {
+    _isBackgrounded = false;
+    if (backend is NativeTallyBackend) {
+      (backend as NativeTallyBackend).setBackgroundSuspended(false);
+    }
+
     _backgroundEpoch++;
     final deadline = _backgroundDeadline;
     _backgroundDeadline = null;
     _cancelBackgroundUnload();
-    unawaited(_safeEndBackgroundTask());
+    final tokenToEnd = _activeBgTaskToken;
+    _activeBgTaskToken = null;
+    if (tokenToEnd != null) {
+      unawaited(_safeEndBackgroundTask(tokenToEnd));
+    }
 
     // If iOS suspended the process before the Dart timer fired and the real
     // wall-clock deadline has already passed on resume, still release stale
     // buffers instead of silently keeping them past the 15s budget.
-    if (deadline != null && !_clock().isBefore(deadline)) {
+    if (deadline != null &&
+        !_clock().isBefore(deadline) &&
+        backend.status != TallyBackendStatus.unloaded) {
       _idleTimer?.cancel();
       _idleTimer = null;
       unawaited(_safeUnload());
@@ -235,41 +337,47 @@ class TallyLifecycleController with WidgetsBindingObserver {
     }
   }
 
-  Future<void> _safeEndBackgroundTask() async {
+  Future<void> _safeEndBackgroundTask(int? token) async {
+    if (token == null) return;
     try {
-      await _backgroundTaskBridge.endBackgroundTask();
+      await _backgroundTaskBridge.endBackgroundTask(token);
     } catch (_) {
       // Best-effort OS background task release.
     }
   }
 
-  Future<void> _unloadAndEndBgTask() async {
+  Future<void> _unloadAndEndBgTask(int? token) async {
     await _safeUnload();
-    await _safeEndBackgroundTask();
+    await _safeEndBackgroundTask(token);
   }
 
-  Future<void> _cancelAndUnloadAndEndBgTask() async {
+  Future<void> _cancelAndUnloadAndEndBgTask(int? token) async {
     await _safeCancel();
     await _safeUnload();
-    await _safeEndBackgroundTask();
+    await _safeEndBackgroundTask(token);
   }
 
   void dispose() {
     if (_disposed) return;
     _disposed = true;
+    _isBackgrounded = false;
     _backgroundEpoch++;
     detach();
     _cancelBackgroundUnload();
     _backgroundDeadline = null;
     _idleTimer?.cancel();
     _idleTimer = null;
-    unawaited(_safeEndBackgroundTask());
-    if (backend is NativeTallyBackend &&
-        identical(
-          (backend as NativeTallyBackend).onActivity,
-          _activityCallback,
-        )) {
-      (backend as NativeTallyBackend).onActivity = null;
+    final tokenToEnd = _activeBgTaskToken;
+    _activeBgTaskToken = null;
+    if (tokenToEnd != null) {
+      unawaited(_safeEndBackgroundTask(tokenToEnd));
+    }
+    if (backend is NativeTallyBackend) {
+      final nativeBackend = backend as NativeTallyBackend;
+      nativeBackend.setBackgroundSuspended(false);
+      if (identical(nativeBackend.onActivity, _activityCallback)) {
+        nativeBackend.onActivity = null;
+      }
     }
   }
 }

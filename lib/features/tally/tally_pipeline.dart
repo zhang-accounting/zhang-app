@@ -206,6 +206,12 @@ Future<TallyPipelineOutcome> runTallyContractPipeline({
     activeCurrencies: activeCurrencies,
   );
 
+  // Bind warmUp and infer to the same ledger/session generation so a ledger
+  // profile switch occurring during or immediately after warmUp (including via
+  // onActivity in warmUp's finally) aborts cleanly and never feeds the old
+  // ledger's prompt into infer.
+  final startSessionGen = backend.sessionGeneration;
+
   if (!prepared.usedAccountPruning &&
       backend.capabilities.supportsKvPrefixCache) {
     final warmUpResult = await backend.warmUp(
@@ -213,7 +219,8 @@ Future<TallyPipelineOutcome> runTallyContractPipeline({
       prefixHash: prepared.prompt.systemPrefixHash,
     );
     if (warmUpResult.cancelled ||
-        backend.status == TallyBackendStatus.unloaded) {
+        backend.status == TallyBackendStatus.unloaded ||
+        backend.sessionGeneration != startSessionGen) {
       return TallyPipelineOutcome(
         prepared: prepared,
         response: TallyInferenceResponse(
@@ -244,7 +251,9 @@ Future<TallyPipelineOutcome> runTallyContractPipeline({
     onToken: onToken,
   );
 
-  if (response.cancelled || backend.status == TallyBackendStatus.unloaded) {
+  if (response.cancelled ||
+      backend.status == TallyBackendStatus.unloaded ||
+      backend.sessionGeneration != startSessionGen) {
     final cancelledResp = response.cancelled
         ? response
         : TallyInferenceResponse(

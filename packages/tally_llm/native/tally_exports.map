@@ -5,6 +5,7 @@
     tally_config_default;
     tally_cancel_flag_set;
     tally_cancel_flag_get;
+    tally_signal_global_cancel;
     tally_query_available_memory;
     tally_available_memory_bytes;
     tally_engine_create;

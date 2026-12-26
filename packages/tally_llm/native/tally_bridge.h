@@ -121,6 +121,14 @@ TALLY_API void tally_cancel_flag_set(int32_t* flag, int32_t value);
 TALLY_API int32_t tally_cancel_flag_get(const int32_t* flag);
 
 /**
+ * Lock-free atomic cancellation broadcast for urgent OS lifecycle callbacks
+ * (such as iOS UIApplication background-task expiration handlers running
+ * synchronously on the main thread). Aborts all currently in-flight prefill
+ * and generation calls without blocking or affecting subsequent calls.
+ */
+TALLY_API void tally_signal_global_cancel(void);
+
+/**
  * Queries currently available process/system memory without initializing GPU
  * backends.
  * - Returns 1 if available memory was obtained (note: *bytes_out may be 0 on

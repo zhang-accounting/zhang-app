@@ -49,6 +49,7 @@ struct StreamCollector {
   std::string combined;
   std::vector<std::string> chunks;
   int32_t* cancel_after_flag = nullptr;
+  bool global_cancel = false;
   int cancel_after_chunks = 0;
 };
 
@@ -56,9 +57,14 @@ void collect_token_cb(const char* bytes, size_t len, void* user_data) {
   auto* col = static_cast<StreamCollector*>(user_data);
   col->combined.append(bytes, len);
   col->chunks.emplace_back(bytes, len);
-  if (col->cancel_after_flag != nullptr &&
+  if (col->cancel_after_chunks > 0 &&
       static_cast<int>(col->chunks.size()) >= col->cancel_after_chunks) {
-    tally_cancel_flag_set(col->cancel_after_flag, 1);
+    if (col->cancel_after_flag != nullptr) {
+      tally_cancel_flag_set(col->cancel_after_flag, 1);
+    }
+    if (col->global_cancel) {
+      tally_signal_global_cancel();
+    }
   }
 }
 
@@ -115,6 +121,34 @@ void test_utf8_streaming_sanitizer() {
   tally_utf8::flush_streaming_utf8(pending, flushed, true);
   TALLY_CHECK(flushed == "\xEF\xBF\xBD");
   TALLY_CHECK(pending.empty());
+
+  // 7. UTF-8-safe diagnostic prefix truncation: 179 ASCII bytes + Chinese
+  //    '账' (\xE8\xB4\xA6, 3 bytes) + Japanese '円' (\xE5\x86\x86) must never
+  //    be sliced mid-character at byte 180.
+  const std::string cjk_boundary =
+      std::string(179, 'a') + "\xE8\xB4\xA6\xE5\x86\x86.gguf";
+  char safe_buf[181];
+  const size_t safe_len = tally_utf8::sanitize_utf8_prefix(
+      cjk_boundary.c_str(), 180, safe_buf, sizeof(safe_buf));
+  TALLY_CHECK(safe_len == 179);
+  TALLY_CHECK(std::string(safe_buf) == std::string(179, 'a'));
+
+  // End-to-end model_path error check with CJK boundary path.
+  tally_config bad_path_cfg = tally_config_default();
+  bad_path_cfg.model_path = cjk_boundary.c_str();
+  bad_path_cfg.min_available_memory_bytes = 0;
+  char* err = nullptr;
+  TALLY_CHECK(tally_engine_create(&bad_path_cfg, &err) == nullptr);
+  TALLY_CHECK(tally_last_error_code() == TALLY_ERR_MODEL_LOAD);
+  TALLY_CHECK(err != nullptr);
+  std::string err_check(err);
+  std::string validated;
+  tally_utf8::flush_streaming_utf8(err_check, validated, true);
+  TALLY_CHECK(err_check.empty());
+  TALLY_CHECK(validated.find("\xEF\xBF\xBD") == std::string::npos);
+  TALLY_CHECK(validated == std::string("Failed to load GGUF model: ") +
+                               std::string(179, 'a'));
+  tally_free_string(err);
 }
 
 void test_memory_guard_boundaries() {
@@ -312,7 +346,23 @@ void test_real_tiny_gguf(const char* model_path) {
   tally_free_string(err);
   err = nullptr;
 
-  // 11. Clear KV and reuse cleanly.
+  // 11. Clear KV and reuse cleanly, plus global atomic cancel broadcast.
+  tally_engine_clear_kv(engine);
+  StreamCollector global_cancel_col;
+  global_cancel_col.global_cancel = true;
+  global_cancel_col.cancel_after_chunks = 1;
+  rc = tally_engine_generate(
+      engine, suffix.data(), suffix.size(), strict_grammar.data(),
+      strict_grammar.size(), 32, nullptr, collect_token_cb, &global_cancel_col,
+      &gres, &err);
+  TALLY_CHECK_OK(rc, err);
+  TALLY_CHECK(gres.cancelled == 1);
+  TALLY_CHECK(gres.stop_reason == TALLY_STOP_CANCELLED);
+  TALLY_CHECK(gres.generated_tokens >= 1);
+  TALLY_CHECK(gres.generated_tokens < 7);
+  tally_result_free(&gres);
+
+  // Subsequent generation after global cancel succeeds cleanly (new epoch).
   tally_engine_clear_kv(engine);
   rc = tally_engine_generate(
       engine, suffix.data(), suffix.size(), strict_grammar.data(),
@@ -410,18 +460,32 @@ int main(int argc, char** argv) {
   tally_result_free(&gres);
 
   // 8. Full end-to-end real llama.cpp test when tiny test GGUF path is passed
-  // via CLI arg or TALLY_TEST_GGUF_PATH env var.
+  // via CLI arg or TALLY_TEST_GGUF_PATH env var. When TALLY_REQUIRE_REAL_GGUF=1
+  // (set in CI), missing the GGUF fixture is a hard test failure.
   const char* test_gguf =
       (argc > 1 && argv[1][0] != '\0') ? argv[1]
                                        : std::getenv("TALLY_TEST_GGUF_PATH");
+  const char* require_gguf = std::getenv("TALLY_REQUIRE_REAL_GGUF");
+  const bool must_run_gguf =
+      (require_gguf != nullptr && std::strcmp(require_gguf, "1") == 0);
+  bool real_gguf_ran = false;
   if (test_gguf != nullptr && test_gguf[0] != '\0') {
     test_real_tiny_gguf(test_gguf);
+    real_gguf_ran = true;
+  } else if (must_run_gguf) {
+    std::fprintf(stderr,
+                 "FAIL: TALLY_REQUIRE_REAL_GGUF=1 but TALLY_TEST_GGUF_PATH is "
+                 "unset or empty\n");
+    return 1;
+  }
+  if (must_run_gguf) {
+    TALLY_CHECK(real_gguf_ran);
   }
 
   TALLY_CHECK(g_checks_executed >= 40);
   std::printf("tally_bridge_test: ALL %d CHECKS PASSED (avail_mem=%llu MiB%s)\n",
               g_checks_executed,
               static_cast<unsigned long long>(avail_mem / (1024ULL * 1024ULL)),
-              (test_gguf && test_gguf[0]) ? ", real_gguf=YES" : "");
+              real_gguf_ran ? ", real_gguf=YES" : "");
   return 0;
 }

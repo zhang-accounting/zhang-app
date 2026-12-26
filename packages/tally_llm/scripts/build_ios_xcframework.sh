@@ -40,6 +40,7 @@ _tally_last_error_code
 _tally_config_default
 _tally_cancel_flag_set
 _tally_cancel_flag_get
+_tally_signal_global_cancel
 _tally_query_available_memory
 _tally_available_memory_bytes
 _tally_engine_create

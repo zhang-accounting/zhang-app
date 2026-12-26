@@ -24,6 +24,12 @@ TallyNativeApi _defaultNativeApiFactory(String? libraryPath) =>
 /// Abstraction over the execution host (real background Worker Isolate or
 /// deterministic fake executor for unit tests).
 abstract interface class TallyRuntimeExecutor {
+  /// Optional hook invoked whenever the underlying worker isolate exits
+  /// unexpectedly so higher-level backends can immediately drop `ready` state
+  /// and force a clean reload on the next request.
+  void Function()? get onWorkerExited;
+  set onWorkerExited(void Function()? callback);
+
   Future<TallyMemoryQueryResult> queryAvailableMemory();
   Future<TallyRuntimeInfo> runtimeInfo();
   Future<int> availableMemoryBytes();
@@ -71,12 +77,16 @@ class IsolateTallyWorkerClient implements TallyRuntimeExecutor {
     this.apiFactory = _defaultNativeApiFactory,
     this.cancelFlagWriter,
     this.disposeTimeout = const Duration(seconds: 5),
+    this.onWorkerExited,
   });
 
   final String? libraryPath;
   final TallyNativeApiFactory apiFactory;
   final TallyCancelFlagWriter? cancelFlagWriter;
   final Duration disposeTimeout;
+
+  @override
+  void Function()? onWorkerExited;
 
   Isolate? _isolate;
   ReceivePort? _receivePort;
@@ -91,6 +101,8 @@ class IsolateTallyWorkerClient implements TallyRuntimeExecutor {
   TallyCancelFlagWriter? _resolvedCancelWriter;
 
   int _nextRequestId = 1;
+  int _cancelEpoch = 0;
+  int _workerEpoch = 0;
   final Map<int, _PendingWorkerRequest> _pending = {};
 
   /// Tracks ALL native cancel flags currently owned by in-flight or orphaned
@@ -101,25 +113,25 @@ class IsolateTallyWorkerClient implements TallyRuntimeExecutor {
   /// Exposed for tests to assert clean isolate termination & zero leaked flags.
   bool get hasExited => _exitCompleter == null || _exitCompleter!.isCompleted;
   int get ownedCancelFlagCount => _ownedCancelFlags.length;
+  int get workerEpoch => _workerEpoch;
+
+  TallyCancelFlagWriter _requireCancelWriter() {
+    if (_resolvedCancelWriter != null) return _resolvedCancelWriter!;
+    if (cancelFlagWriter != null) {
+      _resolvedCancelWriter = cancelFlagWriter;
+      return cancelFlagWriter!;
+    }
+    // Real native paths (including custom factories wrapping
+    // DynamicLibraryTallyNativeApi) MUST bind atomic tally_cancel_flag_set and
+    // must NEVER silently degrade to a non-atomic Pointer.value write.
+    final resolved = lookupNativeCancelFlagSetter(libraryPath: libraryPath);
+    _resolvedCancelWriter = resolved;
+    return resolved;
+  }
 
   void _writeCancelFlag(Pointer<Int32> ptr, int value) {
     if (ptr == nullptr) return;
-    final writer = _resolvedCancelWriter ??= _resolveCancelWriter();
-    writer(ptr, value);
-  }
-
-  TallyCancelFlagWriter _resolveCancelWriter() {
-    if (cancelFlagWriter != null) return cancelFlagWriter!;
-    if (identical(apiFactory, _defaultNativeApiFactory)) {
-      try {
-        return lookupNativeCancelFlagSetter(libraryPath: libraryPath);
-      } catch (_) {
-        // Library load failure will be reported by the worker on first op.
-      }
-    }
-    return (Pointer<Int32> flag, int value) {
-      flag.value = value;
-    };
+    _requireCancelWriter()(ptr, value);
   }
 
   Future<void> _ensureStarted() async {
@@ -253,9 +265,14 @@ class IsolateTallyWorkerClient implements TallyRuntimeExecutor {
     _isolate = null;
     _workerSendPort = null;
     _starting = null;
+    _workerEpoch++;
 
     if (!exitCompleter.isCompleted) {
       exitCompleter.complete();
+    }
+
+    if (!_disposed) {
+      onWorkerExited?.call();
     }
   }
 
@@ -324,6 +341,9 @@ class IsolateTallyWorkerClient implements TallyRuntimeExecutor {
     void Function(String token)? onToken,
     bool withCancelFlag = false,
   }) async {
+    // Capture cancel epoch BEFORE the first await so same-turn cancel() calls
+    // invoked before _ensureStarted() resumes are never missed.
+    final cancelEpoch = _cancelEpoch;
     await _ensureStarted();
     final sendPort = _workerSendPort;
     if (_disposed || sendPort == null) {
@@ -332,14 +352,27 @@ class IsolateTallyWorkerClient implements TallyRuntimeExecutor {
         'IsolateTallyWorkerClient is shutting down',
       );
     }
+    if (withCancelFlag && _cancelEpoch != cancelEpoch) {
+      throw const _PreDispatchCancelledException();
+    }
 
     final id = _nextRequestId++;
     Pointer<Int32>? cancelFlag;
     if (withCancelFlag) {
+      // Resolve the atomic C11 writer BEFORE publishing any pointer; if the
+      // symbol is unavailable on a real native path, refuse to enqueue and
+      // free any unpublished allocation cleanly.
+      final writer = _requireCancelWriter();
       cancelFlag = calloc<Int32>();
-      _writeCancelFlag(cancelFlag, 0);
+      try {
+        writer(cancelFlag, 0);
+      } catch (_) {
+        calloc.free(cancelFlag);
+        rethrow;
+      }
       _ownedCancelFlags[id] = cancelFlag;
     }
+
     final pending = _PendingWorkerRequest(
       completer: Completer<Object?>(),
       onToken: onToken,
@@ -353,7 +386,13 @@ class IsolateTallyWorkerClient implements TallyRuntimeExecutor {
       if (cancelFlag != null) 'cancelAddr': cancelFlag.address,
       ...payload,
     };
-    sendPort.send(message);
+    try {
+      sendPort.send(message);
+    } catch (_) {
+      _pending.remove(id);
+      _releaseOwnedCancelFlag(id);
+      rethrow;
+    }
     return pending.completer.future;
   }
 
@@ -385,12 +424,21 @@ class IsolateTallyWorkerClient implements TallyRuntimeExecutor {
     String systemPrefix,
     String prefixHash,
   ) async {
-    final data = await _sendCommand(
-      'setPrefix',
-      payload: {'systemPrefix': systemPrefix, 'prefixHash': prefixHash},
-      withCancelFlag: true,
-    );
-    return TallyPrefixStats.fromMap(data! as Map<Object?, Object?>);
+    try {
+      final data = await _sendCommand(
+        'setPrefix',
+        payload: {'systemPrefix': systemPrefix, 'prefixHash': prefixHash},
+        withCancelFlag: true,
+      );
+      return TallyPrefixStats.fromMap(data! as Map<Object?, Object?>);
+    } on _PreDispatchCancelledException {
+      return const TallyPrefixStats(
+        promptTokens: 0,
+        cacheHit: false,
+        prefillMs: 0.0,
+        cancelled: true,
+      );
+    }
   }
 
   @override
@@ -402,23 +450,40 @@ class IsolateTallyWorkerClient implements TallyRuntimeExecutor {
     required int maxTokens,
     void Function(String token)? onToken,
   }) async {
-    final data = await _sendCommand(
-      'infer',
-      payload: {
-        'systemPrefix': systemPrefix,
-        'prefixHash': prefixHash,
-        'userSuffix': userSuffix,
-        'gbnfGrammar': gbnfGrammar,
-        'maxTokens': maxTokens,
-      },
-      onToken: onToken,
-      withCancelFlag: true,
-    );
-    return TallyGenerationResult.fromMap(data! as Map<Object?, Object?>);
+    try {
+      final data = await _sendCommand(
+        'infer',
+        payload: {
+          'systemPrefix': systemPrefix,
+          'prefixHash': prefixHash,
+          'userSuffix': userSuffix,
+          'gbnfGrammar': gbnfGrammar,
+          'maxTokens': maxTokens,
+        },
+        onToken: onToken,
+        withCancelFlag: true,
+      );
+      return TallyGenerationResult.fromMap(data! as Map<Object?, Object?>);
+    } on _PreDispatchCancelledException {
+      return const TallyGenerationResult(
+        text: '',
+        backendName: 'cpu',
+        ttftMs: 0.0,
+        prefillMs: 0.0,
+        decodeMs: 0.0,
+        promptTokens: 0,
+        cachedPrefixTokens: 0,
+        generatedTokens: 0,
+        cancelled: true,
+        peakRssBytes: 0,
+        stopReason: TallyStopReason.cancelled,
+      );
+    }
   }
 
   @override
   Future<void> cancel() async {
+    _cancelEpoch++;
     for (final req in _pending.values) {
       req.cancelled = true;
       final ptr = req.cancelFlag;
@@ -509,6 +574,10 @@ class IsolateTallyWorkerClient implements TallyRuntimeExecutor {
       _ownedCancelFlags.clear();
     }
   }
+}
+
+class _PreDispatchCancelledException implements Exception {
+  const _PreDispatchCancelledException();
 }
 
 class _PendingWorkerRequest {

@@ -121,6 +121,12 @@ abstract interface class TallyInferenceBackend {
 
   TallyBackendCapabilities get capabilities;
 
+  /// Monotonically incremented whenever the active ledger/KV session resets
+  /// (e.g. [clearKvCache], [unload], or unexpected worker exit) so multi-step
+  /// callers like [runTallyContractPipeline] can keep `warmUp` and `infer`
+  /// bound to the same ledger session.
+  int get sessionGeneration;
+
   /// Pre-fills and pins [systemPrefix] into the runtime KV cache so subsequent
   /// transactions in the same ledger skip system-prompt prefill.
   Future<TallyWarmUpResult> warmUp(String systemPrefix, {String? prefixHash});
@@ -194,6 +200,9 @@ class FakeTallyBackend implements TallyInferenceBackend {
 
   @override
   TallyBackendStatus get status => _status;
+
+  @override
+  int get sessionGeneration => _sessionGeneration;
 
   @override
   Future<TallyWarmUpResult> warmUp(
@@ -309,6 +318,7 @@ class FakeTallyBackend implements TallyInferenceBackend {
   @override
   Future<void> clearKvCache() async {
     clearKvCacheCount++;
+    _sessionGeneration++;
     _warmedPrefix = null;
     _warmedPrefixHash = null;
   }
