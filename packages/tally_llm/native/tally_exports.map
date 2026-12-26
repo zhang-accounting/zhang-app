@@ -1,0 +1,17 @@
+{
+  global:
+    tally_abi_version;
+    tally_last_error_code;
+    tally_config_default;
+    tally_engine_create;
+    tally_engine_set_prefix;
+    tally_engine_generate;
+    tally_engine_clear_kv;
+    tally_engine_destroy;
+    tally_available_memory_bytes;
+    tally_runtime_info;
+    tally_free_string;
+    tally_result_free;
+  local:
+    *;
+};

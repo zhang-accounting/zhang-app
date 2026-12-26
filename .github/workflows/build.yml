@@ -28,11 +28,60 @@ jobs:
       - run: flutter pub get
       - run: flutter analyze
       - run: flutter test
+      - name: analyze + test tally_llm package
+        working-directory: packages/tally_llm
+        run: |
+          flutter pub get
+          flutter analyze
+          flutter test
+
+  native-ffi-test:
+    name: linux native ffi test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
+      - name: cache llama.cpp source
+        uses: actions/cache@v4
+        with:
+          path: packages/tally_llm/native/.llama-cpp-cache
+          key: llama-cpp-src-${{ hashFiles('packages/tally_llm/native/llama_cpp_version.cmake') }}
+      - name: cache linux native build
+        uses: actions/cache@v4
+        with:
+          path: packages/tally_llm/native/build-linux
+          key: tally-linux-ffi-${{ hashFiles('packages/tally_llm/native/llama_cpp_version.cmake', 'packages/tally_llm/native/CMakeLists.txt', 'packages/tally_llm/native/tally_bridge.h', 'packages/tally_llm/native/tally_bridge.cpp', 'packages/tally_llm/native/tally_exports.map', 'packages/tally_llm/native/tests/tally_bridge_test.cpp') }}
+      - name: fetch pinned llama.cpp source
+        run: |
+          LLAMA_DIR=$(packages/tally_llm/scripts/fetch_llama_cpp.sh)
+          echo "TALLY_LLAMA_CPP_DIR=$LLAMA_DIR" >> "$GITHUB_ENV"
+      - name: build libtally_llm.so and C-ABI tests
+        run: |
+          cmake -S packages/tally_llm/native -B packages/tally_llm/native/build-linux \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DTALLY_BUILD_STATIC=OFF \
+            -DTALLY_BUILD_TESTS=ON \
+            -DTALLY_LLAMA_CPP_DIR="$TALLY_LLAMA_CPP_DIR"
+          cmake --build packages/tally_llm/native/build-linux --target tally_llm tally_bridge_test -j "$(nproc)"
+          ls -lh packages/tally_llm/native/build-linux/libtally_llm.so
+      - name: run C-ABI unit tests
+        run: ctest --test-dir packages/tally_llm/native/build-linux --output-on-failure
+      - name: run Dart FFI integration tests against real libtally_llm.so
+        working-directory: packages/tally_llm
+        env:
+          TALLY_LLM_LIBRARY_PATH: ${{ github.workspace }}/packages/tally_llm/native/build-linux/libtally_llm.so
+        run: |
+          flutter pub get
+          flutter test test/tally_ffi_host_test.dart
 
   android:
     name: android apk
     runs-on: ubuntu-latest
-    needs: check
+    needs: [check, native-ffi-test]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-java@v4
@@ -44,6 +93,20 @@ jobs:
           flutter-version: ${{ env.FLUTTER_VERSION }}
           channel: stable
           cache: true
+      - name: cache llama.cpp source
+        uses: actions/cache@v4
+        with:
+          path: packages/tally_llm/native/.llama-cpp-cache
+          key: llama-cpp-src-${{ hashFiles('packages/tally_llm/native/llama_cpp_version.cmake') }}
+      - name: cache android native cmake build
+        uses: actions/cache@v4
+        with:
+          path: packages/tally_llm/android/.cxx
+          key: tally-android-cxx-${{ hashFiles('packages/tally_llm/native/llama_cpp_version.cmake', 'packages/tally_llm/native/CMakeLists.txt', 'packages/tally_llm/native/tally_bridge.h', 'packages/tally_llm/native/tally_bridge.cpp', 'packages/tally_llm/native/tally_exports.map', 'packages/tally_llm/android/build.gradle') }}
+      - name: fetch pinned llama.cpp source
+        run: |
+          LLAMA_DIR=$(packages/tally_llm/scripts/fetch_llama_cpp.sh)
+          echo "TALLY_LLAMA_CPP_DIR=$LLAMA_DIR" >> "$GITHUB_ENV"
       - run: flutter pub get
       # Release signing with the upload keystore from the ANDROID_* secrets.
       # Fork pull requests cannot read secrets: the step is skipped and Gradle
@@ -68,6 +131,41 @@ jobs:
       - run: |
           cp build/app/outputs/flutter-apk/app-release.apk zhang-app-android.apk
           cp build/app/outputs/bundle/release/app-release.aab zhang-app-android.aab
+      - name: verify 16KB ELF alignment and native ABI packaging
+        run: |
+          set -euo pipefail
+          WORK="$RUNNER_TEMP/android_elf_check"
+          rm -rf "$WORK" && mkdir -p "$WORK/apk" "$WORK/aab"
+          unzip -q zhang-app-android.apk "lib/*" -d "$WORK/apk"
+          unzip -q zhang-app-android.aab "base/lib/*" -d "$WORK/aab"
+
+          APK_SO="$WORK/apk/lib/arm64-v8a/libtally_llm.so"
+          AAB_SO="$WORK/aab/base/lib/arm64-v8a/libtally_llm.so"
+          test -f "$APK_SO" || { echo "::error::Missing arm64-v8a libtally_llm.so in APK"; exit 1; }
+          test -f "$AAB_SO" || { echo "::error::Missing arm64-v8a libtally_llm.so in AAB"; exit 1; }
+          if [ -f "$WORK/apk/lib/armeabi-v7a/libtally_llm.so" ] || [ -f "$WORK/aab/base/lib/armeabi-v7a/libtally_llm.so" ]; then
+            echo "::error::32-bit armeabi-v7a libtally_llm.so must not be packaged"
+            exit 1
+          fi
+
+          for SO in "$APK_SO" "$AAB_SO"; do
+            echo "Checking ELF LOAD alignment for $SO"
+            readelf -lW "$SO" | tee "$WORK/phdr.txt"
+            python3 - "$WORK/phdr.txt" <<'PY'
+          import sys
+          lines = open(sys.argv[1]).read().splitlines()
+          loads = [l for l in lines if l.strip().startswith("LOAD")]
+          assert loads, "No LOAD segments found"
+          for line in loads:
+              align = int(line.split()[-1], 16)
+              print(f"  LOAD align = {hex(align)}")
+              assert align >= 0x4000, f"ELF LOAD alignment {hex(align)} < 0x4000 (16 KB)"
+          PY
+          done
+
+          echo "=== Android package sizes ==="
+          ls -lh zhang-app-android.apk zhang-app-android.aab "$APK_SO"
+          unzip -l zhang-app-android.apk | grep libtally_llm.so || true
       - name: verify signer
         env:
           KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
@@ -94,7 +192,7 @@ jobs:
   ios:
     name: ios ipa
     runs-on: macos-latest
-    needs: check
+    needs: [check, native-ffi-test]
     env:
       BUNDLE_ID: com.zhangaccounting.app
       TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
@@ -102,15 +200,52 @@ jobs:
       UPLOAD: ${{ startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch' }}
     steps:
       - uses: actions/checkout@v4
+      - name: assert pure SwiftPM without CocoaPods
+        run: |
+          test ! -f ios/Podfile || { echo "::error::ios/Podfile must not exist (pure SwiftPM required)"; exit 1; }
+          test -f ios/Runner/Runner.entitlements || { echo "::error::Missing ios/Runner/Runner.entitlements"; exit 1; }
+          grep -q "com.apple.developer.kernel.increased-memory-limit" ios/Runner/Runner.entitlements
       - uses: subosito/flutter-action@v2
         with:
           flutter-version: ${{ env.FLUTTER_VERSION }}
           channel: stable
           cache: true
+      - name: cache llama.cpp source
+        uses: actions/cache@v4
+        with:
+          path: packages/tally_llm/native/.llama-cpp-cache
+          key: llama-cpp-src-${{ hashFiles('packages/tally_llm/native/llama_cpp_version.cmake') }}
+      - name: cache iOS tally_llm_native.xcframework
+        id: xcfw-cache
+        uses: actions/cache@v4
+        with:
+          path: packages/tally_llm/ios/tally_llm/Frameworks/tally_llm_native.xcframework
+          key: tally-ios-xcfw-${{ hashFiles('packages/tally_llm/native/llama_cpp_version.cmake', 'packages/tally_llm/native/CMakeLists.txt', 'packages/tally_llm/native/tally_bridge.h', 'packages/tally_llm/native/tally_bridge.cpp', 'packages/tally_llm/scripts/build_ios_xcframework.sh') }}
+      - name: build iOS tally_llm_native.xcframework (Metal + Accelerate)
+        if: steps.xcfw-cache.outputs.cache-hit != 'true'
+        run: |
+          LLAMA_DIR=$(packages/tally_llm/scripts/fetch_llama_cpp.sh)
+          TALLY_LLAMA_CPP_DIR="$LLAMA_DIR" packages/tally_llm/scripts/build_ios_xcframework.sh --with-sim
       - run: flutter pub get
 
       - if: env.SIGN != 'true'
         run: flutter build ios --release --no-codesign
+      - name: verify iOS unsigned Runner bundle and native exports
+        if: env.SIGN != 'true'
+        run: |
+          set -euo pipefail
+          test ! -f ios/Podfile
+          FW="build/ios/iphoneos/Runner.app/Frameworks/tally_llm_native.framework/tally_llm_native"
+          test -f "$FW" || { echo "::error::Missing embedded tally_llm_native.framework in Runner.app"; exit 1; }
+          nm -gU "$FW" | grep -q "_tally_engine_create"
+          nm -gU "$FW" | grep -q "_tally_engine_set_prefix"
+          nm -gU "$FW" | grep -q "_tally_engine_generate"
+          nm -gU "$FW" | grep -q "_tally_available_memory_bytes"
+          nm -gU "$FW" | grep -q "_tally_runtime_info"
+          echo "=== iOS unsigned bundle sizes ==="
+          du -sh build/ios/iphoneos/Runner.app
+          ls -lh "$FW"
+          gzip -c "$FW" | wc -c | awk '{printf "tally_llm_native gzipped: %.2f MiB\n", $1/1048576}'
 
       - name: import distribution certificate
         if: env.SIGN == 'true'
@@ -131,6 +266,10 @@ jobs:
           mkdir -p "$HOME/Library/MobileDevice/Provisioning Profiles"
           cp "$RUNNER_TEMP/app.mobileprovision" "$HOME/Library/MobileDevice/Provisioning Profiles/$PROFILE_UUID.mobileprovision"
           echo "PROFILE_NAME=$PROFILE_NAME" >> "$GITHUB_ENV"
+          if ! /usr/libexec/PlistBuddy -c 'Print :Entitlements:com.apple.developer.kernel.increased-memory-limit' "$RUNNER_TEMP/profile.plist" >/dev/null 2>&1; then
+            echo "::warning::Provisioning profile does not yet include com.apple.developer.kernel.increased-memory-limit; omitting it for this signed CI archive until the App Store profile is regenerated with the Increased Memory Limit capability."
+            /usr/libexec/PlistBuddy -c 'Delete :com.apple.developer.kernel.increased-memory-limit' ios/Runner/Runner.entitlements
+          fi
 
       # Switch the Runner target to manual distribution signing for this CI
       # build only; the committed project keeps automatic signing for local dev.
@@ -164,7 +303,11 @@ jobs:
       - if: env.SIGN == 'true'
         run: flutter build ipa --release --build-number=${{ github.run_number }} --export-options-plist="$RUNNER_TEMP/ExportOptions.plist"
       - if: env.SIGN == 'true'
-        run: cp build/ios/ipa/*.ipa zhang-app-ios.ipa
+        run: |
+          cp build/ios/ipa/*.ipa zhang-app-ios.ipa
+          echo "=== iOS signed IPA sizes ==="
+          ls -lh zhang-app-ios.ipa
+          unzip -l zhang-app-ios.ipa | grep tally_llm_native || true
       - if: env.SIGN == 'true'
         uses: actions/upload-artifact@v4
         with:
