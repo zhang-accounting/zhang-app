@@ -3,6 +3,13 @@ import 'dart:io';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
+int _globalNextBackgroundTaskToken = 0;
+
+/// Allocates a process-wide monotonically increasing background task token so
+/// recreating controllers or bridge instances can never reuse a token that may
+/// still have a delayed native reply or expiration event in flight.
+int allocateTallyBackgroundTaskToken() => ++_globalNextBackgroundTaskToken;
+
 /// Result of requesting bounded OS background execution time.
 @immutable
 class TallyBackgroundTaskGrant {
@@ -43,6 +50,11 @@ abstract interface class TallyBackgroundTaskBridge {
 }
 
 /// Default [MethodChannel]-backed iOS background task bridge.
+///
+/// Shares a single per-channel expiration router across all instances targeting
+/// the same [MethodChannel.name] so creating a new controller/bridge never
+/// overwrites `setMethodCallHandler` or drops another instance's active token
+/// callback.
 class MethodChannelTallyBackgroundTaskBridge
     implements TallyBackgroundTaskBridge {
   MethodChannelTallyBackgroundTaskBridge({MethodChannel? channel})
@@ -50,23 +62,14 @@ class MethodChannelTallyBackgroundTaskBridge
 
   static const String channelName = 'com.zhangaccounting.tally_llm/background';
 
-  final MethodChannel _channel;
-  final Map<int, void Function(int)> _expiryCallbacks = {};
-  bool _handlerInstalled = false;
+  static final Map<String, _SharedBackgroundChannelRouter> _routers = {};
 
-  void _ensureHandler() {
-    if (_handlerInstalled) return;
-    _handlerInstalled = true;
-    _channel.setMethodCallHandler((MethodCall call) async {
-      if (call.method == 'onBackgroundTaskExpired') {
-        final expiredToken = call.arguments as int?;
-        if (expiredToken != null) {
-          final cb = _expiryCallbacks.remove(expiredToken);
-          cb?.call(expiredToken);
-        }
-      }
-    });
-  }
+  final MethodChannel _channel;
+
+  _SharedBackgroundChannelRouter _router() => _routers.putIfAbsent(
+    _channel.name,
+    () => _SharedBackgroundChannelRouter(_channel),
+  );
 
   @override
   Future<TallyBackgroundTaskGrant> beginBackgroundTask({
@@ -76,8 +79,8 @@ class MethodChannelTallyBackgroundTaskBridge
     if (kIsWeb || !Platform.isIOS) {
       return TallyBackgroundTaskGrant(granted: true, token: token);
     }
-    _ensureHandler();
-    _expiryCallbacks[token] = onExpired;
+    final router = _router();
+    router.registerExpiry(token, onExpired);
     try {
       final raw = await _channel.invokeMethod<Object?>('beginBackgroundTask', {
         'token': token,
@@ -89,7 +92,7 @@ class MethodChannelTallyBackgroundTaskBridge
             ? Duration(milliseconds: (remainingSec * 1000).round())
             : null;
         if (!granted) {
-          _expiryCallbacks.remove(token);
+          router.removeExpiry(token);
         }
         return TallyBackgroundTaskGrant(
           granted: granted,
@@ -98,23 +101,23 @@ class MethodChannelTallyBackgroundTaskBridge
         );
       }
       if (raw is bool) {
-        if (!raw) _expiryCallbacks.remove(token);
+        if (!raw) router.removeExpiry(token);
         return TallyBackgroundTaskGrant(granted: raw, token: token);
       }
-      _expiryCallbacks.remove(token);
+      router.removeExpiry(token);
       return TallyBackgroundTaskGrant(granted: false, token: token);
     } on MissingPluginException {
-      _expiryCallbacks.remove(token);
+      router.removeExpiry(token);
       return TallyBackgroundTaskGrant(granted: false, token: token);
     } on PlatformException {
-      _expiryCallbacks.remove(token);
+      router.removeExpiry(token);
       return TallyBackgroundTaskGrant(granted: false, token: token);
     }
   }
 
   @override
   Future<void> endBackgroundTask(int token) async {
-    _expiryCallbacks.remove(token);
+    _routers[_channel.name]?.removeExpiry(token);
     if (kIsWeb || !Platform.isIOS) return;
     try {
       await _channel.invokeMethod<void>('endBackgroundTask', {'token': token});
@@ -123,5 +126,29 @@ class MethodChannelTallyBackgroundTaskBridge
     } on PlatformException {
       // Ignore best-effort cleanup failure.
     }
+  }
+}
+
+class _SharedBackgroundChannelRouter {
+  _SharedBackgroundChannelRouter(MethodChannel channel) {
+    channel.setMethodCallHandler((MethodCall call) async {
+      if (call.method == 'onBackgroundTaskExpired') {
+        final expiredToken = call.arguments as int?;
+        if (expiredToken != null) {
+          final cb = _expiryCallbacks.remove(expiredToken);
+          cb?.call(expiredToken);
+        }
+      }
+    });
+  }
+
+  final Map<int, void Function(int)> _expiryCallbacks = {};
+
+  void registerExpiry(int token, void Function(int) callback) {
+    _expiryCallbacks[token] = callback;
+  }
+
+  void removeExpiry(int token) {
+    _expiryCallbacks.remove(token);
   }
 }

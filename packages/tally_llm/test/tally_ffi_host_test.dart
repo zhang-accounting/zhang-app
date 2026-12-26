@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:ffi';
 import 'dart:io';
+import 'dart:isolate';
 
 import 'package:ffi/ffi.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -12,12 +13,99 @@ import 'package:tally_llm/tally_llm.dart';
 TallyNativeApi _wrappedRealNativeApiFactory(String? libraryPath) =>
     DynamicLibraryTallyNativeApi.open(libraryPath: libraryPath);
 
-/// Counting allocator that optionally throws on the Nth allocation to verify
-/// zero leaked native buffers on partial allocation failure.
+/// Top-level real native wrapper that kills the worker isolate on a sentinel
+/// suffix so we can verify process-level engine reclamation across two real
+/// GGUF crash/reload cycles.
+TallyNativeApi _crashingRealNativeApiFactory(String? libraryPath) =>
+    _CrashingRealNativeApi(
+      DynamicLibraryTallyNativeApi.open(libraryPath: libraryPath),
+    );
+
+class _CrashingRealNativeApi implements TallyNativeApi {
+  _CrashingRealNativeApi(this._inner);
+
+  final DynamicLibraryTallyNativeApi _inner;
+
+  @override
+  int abiVersion() => _inner.abiVersion();
+  @override
+  int lastErrorCode() => _inner.lastErrorCode();
+  @override
+  void setCancelFlag(int address, int value) =>
+      _inner.setCancelFlag(address, value);
+  @override
+  int getCancelFlag(int address) => _inner.getCancelFlag(address);
+  @override
+  TallyMemoryQueryResult queryAvailableMemory() =>
+      _inner.queryAvailableMemory();
+  @override
+  int availableMemoryBytes() => _inner.availableMemoryBytes();
+  @override
+  TallyRuntimeInfo runtimeInfo() => _inner.runtimeInfo();
+  @override
+  TallyEngineConfig defaultConfig() => _inner.defaultConfig();
+  @override
+  int createEngine(TallyEngineConfig config) => _inner.createEngine(config);
+  @override
+  TallyPrefixStats setPrefix(
+    int handle,
+    String systemPrefix,
+    String prefixHash, {
+    int cancelFlagAddress = 0,
+  }) => _inner.setPrefix(
+    handle,
+    systemPrefix,
+    prefixHash,
+    cancelFlagAddress: cancelFlagAddress,
+  );
+  @override
+  TallyGenerationResult generate({
+    required int handle,
+    required String userSuffix,
+    String? gbnfGrammar,
+    required int maxTokens,
+    required int cancelFlagAddress,
+    void Function(String chunk)? onToken,
+  }) {
+    if (userSuffix == 'CRASH_REAL_WORKER') {
+      Isolate.current.kill(priority: Isolate.immediate);
+      while (true) {}
+    }
+    return _inner.generate(
+      handle: handle,
+      userSuffix: userSuffix,
+      gbnfGrammar: gbnfGrammar,
+      maxTokens: maxTokens,
+      cancelFlagAddress: cancelFlagAddress,
+      onToken: onToken,
+    );
+  }
+
+  @override
+  void clearKv(int handle) => _inner.clearKv(handle);
+  @override
+  void destroyEngine(int handle) => _inner.destroyEngine(handle);
+  @override
+  void bindOwnerEpoch(int handle, int ownerEpoch) =>
+      _inner.bindOwnerEpoch(handle, ownerEpoch);
+  @override
+  int destroyEnginesForEpoch(int ownerEpoch) =>
+      _inner.destroyEnginesForEpoch(ownerEpoch);
+  @override
+  int activeEngineCount() => _inner.activeEngineCount();
+}
+
+/// Counting allocator that optionally fills every allocated byte with `0xAA`
+/// (simulating unzeroed `malloc`) and throws on the Nth allocation to verify
+/// zero leaked buffers and zero uninitialized-pointer frees on failure.
 class _FailingCountingAllocator implements Allocator {
-  _FailingCountingAllocator({this.failOnAllocation});
+  _FailingCountingAllocator({
+    this.failOnAllocation,
+    this.poisonUnzeroed = false,
+  });
 
   final int? failOnAllocation;
+  final bool poisonUnzeroed;
   int totalAllocations = 0;
   final Set<int> _liveAddresses = {};
 
@@ -29,7 +117,12 @@ class _FailingCountingAllocator implements Allocator {
     if (failOnAllocation != null && totalAllocations == failOnAllocation) {
       throw StateError('Injected OOM on allocation #$totalAllocations');
     }
-    final ptr = calloc.allocate<T>(byteCount, alignment: alignment);
+    final ptr = malloc.allocate<T>(byteCount, alignment: alignment);
+    if (poisonUnzeroed && byteCount > 0) {
+      ptr.cast<Uint8>().asTypedList(byteCount).fillRange(0, byteCount, 0xAA);
+    } else if (byteCount > 0) {
+      ptr.cast<Uint8>().asTypedList(byteCount).fillRange(0, byteCount, 0);
+    }
     _liveAddresses.add(ptr.address);
     return ptr;
   }
@@ -41,7 +134,7 @@ class _FailingCountingAllocator implements Allocator {
     if (!removed) {
       throw StateError('Double free or foreign pointer: ${pointer.address}');
     }
-    calloc.free(pointer);
+    malloc.free(pointer);
   }
 }
 
@@ -296,6 +389,29 @@ void main() {
             expect(allocGen.liveAllocationCount, 0);
           }
 
+          // Poisoned unzeroed allocator (0xAA fill) throwing on allocation #4
+          // (errOut, AFTER resultPtr has been allocated and BEFORE C runs):
+          // must neither crash nor free garbage pointers, and leak 0 buffers.
+          final poisonedAlloc = _FailingCountingAllocator(
+            failOnAllocation: 4,
+            poisonUnzeroed: true,
+          );
+          final apiPoisoned = DynamicLibraryTallyNativeApi.open(
+            libraryPath: nativeLibPath,
+            allocator: poisonedAlloc,
+          );
+          expect(
+            () => apiPoisoned.generate(
+              handle: 0,
+              userSuffix: 'U:1',
+              gbnfGrammar: 'root ::= "a"',
+              maxTokens: 8,
+              cancelFlagAddress: 0,
+            ),
+            throwsA(isA<StateError>()),
+          );
+          expect(poisonedAlloc.liveAllocationCount, 0);
+
           api.clearKv(0);
           api.destroyEngine(0);
         },
@@ -433,6 +549,83 @@ void main() {
             await worker.clearKv();
             await worker.unload();
           }
+        },
+      );
+
+      test(
+        'unexpected Worker Isolate crash reclaims real GGUF native engine '
+        'across two consecutive crash-and-reload rounds with active count '
+        'returning to baseline 0',
+        () async {
+          if (requireRealGguf) {
+            expect(testGgufPath, isNotNull);
+            expect(File(testGgufPath!).existsSync(), isTrue);
+          }
+          if (testGgufPath == null || testGgufPath.isEmpty) return;
+
+          final probeApi = DynamicLibraryTallyNativeApi.open(
+            libraryPath: nativeLibPath,
+          );
+          expect(probeApi.activeEngineCount(), 0);
+
+          final worker = IsolateTallyWorkerClient(
+            libraryPath: nativeLibPath,
+            apiFactory: _crashingRealNativeApiFactory,
+          );
+          addTearDown(() async {
+            await worker.unload();
+            await worker.dispose();
+            expect(worker.hasExited, isTrue);
+            expect(worker.ownedCancelFlagCount, 0);
+            expect(probeApi.activeEngineCount(), 0);
+          });
+
+          final cfg = TallyEngineConfig(
+            modelPath: testGgufPath,
+            nCtx: 256,
+            nBatch: 64,
+            nUbatch: 32,
+            nGpuLayers: 0,
+            minAvailableMemoryBytes: 0,
+          );
+
+          await worker.load(cfg);
+          expect(probeApi.activeEngineCount(), 1);
+
+          for (var round = 1; round <= 2; round++) {
+            await expectLater(
+              worker.infer(
+                systemPrefix: '',
+                prefixHash: '',
+                userSuffix: 'CRASH_REAL_WORKER',
+                maxTokens: 8,
+              ),
+              throwsA(isA<TallyNativeException>()),
+              reason: 'round $round crash must fail pending request',
+            );
+
+            // Next load MUST wait for background epoch reclamation first so we
+            // never hold two live engines simultaneously.
+            await worker.load(cfg);
+            expect(
+              probeApi.activeEngineCount(),
+              1,
+              reason: 'round $round reload must have exactly 1 live engine',
+            );
+
+            final res = await worker.infer(
+              systemPrefix: '',
+              prefixHash: '',
+              userSuffix: 'U:1',
+              gbnfGrammar: 'root ::= "{\\"a\\":1}"',
+              maxTokens: 32,
+            );
+            expect(res.cancelled, isFalse);
+            expect(res.text, '{"a":1}');
+          }
+
+          await worker.unload();
+          expect(probeApi.activeEngineCount(), 0);
         },
       );
     },

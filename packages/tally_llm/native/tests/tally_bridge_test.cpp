@@ -347,6 +347,7 @@ void test_real_tiny_gguf(const char* model_path) {
   err = nullptr;
 
   // 11. Clear KV and reuse cleanly, plus global atomic cancel broadcast.
+  TALLY_CHECK(tally_active_engine_count() == 1);
   tally_engine_clear_kv(engine);
   StreamCollector global_cancel_col;
   global_cancel_col.global_cancel = true;
@@ -372,7 +373,17 @@ void test_real_tiny_gguf(const char* model_path) {
   TALLY_CHECK(std::string(gres.text, gres.text_len) == "{\"a\":1}");
   tally_result_free(&gres);
 
+  // 12. Process-level owner-epoch registry & one-shot atomic extraction.
+  tally_engine_bind_owner_epoch(engine, 42ULL);
+  TALLY_CHECK(tally_engine_destroy_for_epoch(0ULL) == 0);
+  TALLY_CHECK(tally_engine_destroy_for_epoch(99ULL) == 0);
+  TALLY_CHECK(tally_active_engine_count() == 1);
+  TALLY_CHECK(tally_engine_destroy_for_epoch(42ULL) == 1);
+  TALLY_CHECK(tally_active_engine_count() == 0);
+  TALLY_CHECK(tally_engine_destroy_for_epoch(42ULL) == 0);
+  // Subsequent destroy of already-reclaimed handle is a safe no-op.
   tally_engine_destroy(engine);
+  TALLY_CHECK(tally_active_engine_count() == 0);
 }
 
 }  // namespace

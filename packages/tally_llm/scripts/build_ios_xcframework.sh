@@ -48,6 +48,9 @@ _tally_engine_set_prefix
 _tally_engine_generate
 _tally_engine_clear_kv
 _tally_engine_destroy
+_tally_engine_bind_owner_epoch
+_tally_engine_destroy_for_epoch
+_tally_active_engine_count
 _tally_runtime_info
 _tally_free_string
 _tally_result_free

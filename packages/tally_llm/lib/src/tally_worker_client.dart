@@ -18,6 +18,18 @@ typedef TallyNativeApiFactory = TallyNativeApi Function(String? libraryPath);
 /// may inject a custom writer.
 typedef TallyCancelFlagWriter = void Function(Pointer<Int32> flag, int value);
 
+/// Hook invoked after a Worker Isolate exits to reclaim any native engine
+/// handles bound to [ownerEpoch] before a replacement worker can load weights.
+typedef TallyEpochReclaimer = FutureOr<int> Function(int ownerEpoch);
+
+int _reclaimNativeEpochInIsolate(String? libraryPath, int ownerEpoch) {
+  try {
+    return lookupNativeEpochReclaimer(libraryPath: libraryPath)(ownerEpoch);
+  } on TallyNativeException {
+    return 0;
+  }
+}
+
 TallyNativeApi _defaultNativeApiFactory(String? libraryPath) =>
     DynamicLibraryTallyNativeApi.open(libraryPath: libraryPath);
 
@@ -76,13 +88,17 @@ class IsolateTallyWorkerClient implements TallyRuntimeExecutor {
     this.libraryPath,
     this.apiFactory = _defaultNativeApiFactory,
     this.cancelFlagWriter,
+    this.epochReclaimer,
     this.disposeTimeout = const Duration(seconds: 5),
     this.onWorkerExited,
   });
 
+  static int _globalOwnerEpochSeq = 0;
+
   final String? libraryPath;
   final TallyNativeApiFactory apiFactory;
   final TallyCancelFlagWriter? cancelFlagWriter;
+  final TallyEpochReclaimer? epochReclaimer;
   final Duration disposeTimeout;
 
   @override
@@ -95,6 +111,7 @@ class IsolateTallyWorkerClient implements TallyRuntimeExecutor {
   SendPort? _workerSendPort;
   Completer<void>? _exitCompleter;
   Future<void>? _starting;
+  Future<void>? _pendingReclaim;
   Future<void>? _disposing;
   bool _disposed = false;
 
@@ -134,7 +151,30 @@ class IsolateTallyWorkerClient implements TallyRuntimeExecutor {
     _requireCancelWriter()(ptr, value);
   }
 
+  Future<void> _awaitPendingReclaim() async {
+    while (_pendingReclaim != null) {
+      final pending = _pendingReclaim!;
+      try {
+        await pending;
+      } catch (_) {
+        // Reclamation errors are best-effort and must not wedge startup.
+      }
+      if (identical(_pendingReclaim, pending)) {
+        _pendingReclaim = null;
+      }
+    }
+  }
+
   Future<void> _ensureStarted() async {
+    if (_disposed) {
+      throw const TallyNativeException(
+        TallyErrorCode.cancelled,
+        'IsolateTallyWorkerClient has been disposed',
+      );
+    }
+    // Wait for any crashed worker's native engine / Metal buffer reclamation
+    // to finish in the background before spawning a replacement worker.
+    await _awaitPendingReclaim();
     if (_disposed) {
       throw const TallyNativeException(
         TallyErrorCode.cancelled,
@@ -152,6 +192,7 @@ class IsolateTallyWorkerClient implements TallyRuntimeExecutor {
   }
 
   Future<void> _startIsolate() async {
+    final ownerEpoch = ++_globalOwnerEpochSeq;
     final readyCompleter = Completer<SendPort>();
     final exitCompleter = Completer<void>();
     final receivePort = ReceivePort();
@@ -186,7 +227,7 @@ class IsolateTallyWorkerClient implements TallyRuntimeExecutor {
     });
 
     exitPort.listen((Object? _) {
-      _handleWorkerExited(readyCompleter, exitCompleter);
+      _handleWorkerExited(readyCompleter, exitCompleter, ownerEpoch);
     });
 
     try {
@@ -196,6 +237,7 @@ class IsolateTallyWorkerClient implements TallyRuntimeExecutor {
           replyPort: receivePort.sendPort,
           libraryPath: libraryPath,
           apiFactory: apiFactory,
+          ownerEpoch: ownerEpoch,
         ),
         onExit: exitPort.sendPort,
         onError: errorPort.sendPort,
@@ -231,6 +273,7 @@ class IsolateTallyWorkerClient implements TallyRuntimeExecutor {
   void _handleWorkerExited(
     Completer<SendPort> readyCompleter,
     Completer<void> exitCompleter,
+    int exitedOwnerEpoch,
   ) {
     if (!readyCompleter.isCompleted) {
       readyCompleter.completeError(
@@ -267,8 +310,50 @@ class IsolateTallyWorkerClient implements TallyRuntimeExecutor {
     _starting = null;
     _workerEpoch++;
 
-    if (!exitCompleter.isCompleted) {
-      exitCompleter.complete();
+    // Reclaim any native engine handle + Metal buffers still owned by the
+    // exited isolate off the UI thread BEFORE allowing any replacement worker
+    // to load weights or marking exit cleanup complete.
+    final prevReclaim = _pendingReclaim;
+    final libPath = libraryPath;
+    final customReclaimer = epochReclaimer;
+    final shouldReclaimNative =
+        customReclaimer != null || cancelFlagWriter == null;
+
+    Future<void> reclaimFuture;
+    if (shouldReclaimNative) {
+      reclaimFuture = () async {
+        if (prevReclaim != null) {
+          try {
+            await prevReclaim;
+          } catch (_) {}
+        }
+        try {
+          if (customReclaimer != null) {
+            await customReclaimer(exitedOwnerEpoch);
+          } else {
+            await Isolate.run(
+              () => _reclaimNativeEpochInIsolate(libPath, exitedOwnerEpoch),
+            );
+          }
+        } catch (_) {
+          // Best-effort cleanup; never crash the main isolate on exit.
+        }
+      }();
+      _pendingReclaim = reclaimFuture;
+      unawaited(
+        reclaimFuture.whenComplete(() {
+          if (identical(_pendingReclaim, reclaimFuture)) {
+            _pendingReclaim = null;
+          }
+          if (!exitCompleter.isCompleted) {
+            exitCompleter.complete();
+          }
+        }),
+      );
+    } else {
+      if (!exitCompleter.isCompleted) {
+        exitCompleter.complete();
+      }
     }
 
     if (!_disposed) {
@@ -598,11 +683,13 @@ class _WorkerInitMessage {
     required this.replyPort,
     required this.libraryPath,
     required this.apiFactory,
+    required this.ownerEpoch,
   });
 
   final SendPort replyPort;
   final String? libraryPath;
   final TallyNativeApiFactory apiFactory;
+  final int ownerEpoch;
 }
 
 void _workerEntryPoint(_WorkerInitMessage init) {
@@ -672,6 +759,7 @@ void _workerEntryPoint(_WorkerInitMessage init) {
             raw['config']! as Map<Object?, Object?>,
           );
           engineHandle = native.createEngine(cfg);
+          native.bindOwnerEpoch(engineHandle, init.ownerEpoch);
           sendOk(id, null);
           break;
 

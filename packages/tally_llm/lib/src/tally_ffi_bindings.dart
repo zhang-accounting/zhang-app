@@ -204,6 +204,21 @@ typedef _TallyEngineDestroyDart = void Function(
   Pointer<TallyEngineOpaque> handle,
 );
 
+typedef _TallyEngineBindOwnerEpochNative = Void Function(
+  Pointer<TallyEngineOpaque> handle,
+  Uint64 ownerEpoch,
+);
+typedef _TallyEngineBindOwnerEpochDart = void Function(
+  Pointer<TallyEngineOpaque> handle,
+  int ownerEpoch,
+);
+
+typedef _TallyEngineDestroyForEpochNative = Int32 Function(Uint64 ownerEpoch);
+typedef _TallyEngineDestroyForEpochDart = int Function(int ownerEpoch);
+
+typedef _TallyActiveEngineCountNative = Int32 Function();
+typedef _TallyActiveEngineCountDart = int Function();
+
 typedef _TallyAvailableMemoryBytesNative = Uint64 Function();
 typedef _TallyAvailableMemoryBytesDart = int Function();
 
@@ -248,6 +263,9 @@ abstract interface class TallyNativeApi {
   });
   void clearKv(int handle);
   void destroyEngine(int handle);
+  void bindOwnerEpoch(int handle, int ownerEpoch);
+  int destroyEnginesForEpoch(int ownerEpoch);
+  int activeEngineCount();
 }
 
 /// Opens the platform-specific `tally_llm` dynamic library.
@@ -313,6 +331,26 @@ void Function(Pointer<Int32>, int) lookupNativeCancelFlagSetter({
   }
 }
 
+/// Binds `tally_engine_destroy_for_epoch` so the main isolate or a short-lived
+/// cleanup isolate can reclaim any native engine + GPU buffers owned by a
+/// worker isolate that exited unexpectedly.
+int Function(int ownerEpoch) lookupNativeEpochReclaimer({
+  String? libraryPath,
+}) {
+  final lib = openTallyDynamicLibrary(overridePath: libraryPath);
+  try {
+    return lib.lookupFunction<
+      _TallyEngineDestroyForEpochNative,
+      _TallyEngineDestroyForEpochDart
+    >('tally_engine_destroy_for_epoch');
+  } on ArgumentError catch (e) {
+    throw TallyNativeException(
+      TallyErrorCode.unsupportedPlatform,
+      'Missing tally_engine_destroy_for_epoch symbol: $e',
+    );
+  }
+}
+
 /// Real `dart:ffi` implementation bound to `libtally_llm.so` /
 /// `tally_llm_native.framework`.
 class DynamicLibraryTallyNativeApi implements TallyNativeApi {
@@ -365,6 +403,21 @@ class DynamicLibraryTallyNativeApi implements TallyNativeApi {
           .lookupFunction<_TallyEngineDestroyNative, _TallyEngineDestroyDart>(
             'tally_engine_destroy',
           ),
+      _engineBindOwnerEpoch = library
+          .lookupFunction<
+            _TallyEngineBindOwnerEpochNative,
+            _TallyEngineBindOwnerEpochDart
+          >('tally_engine_bind_owner_epoch'),
+      _engineDestroyForEpoch = library
+          .lookupFunction<
+            _TallyEngineDestroyForEpochNative,
+            _TallyEngineDestroyForEpochDart
+          >('tally_engine_destroy_for_epoch'),
+      _activeEngineCount = library
+          .lookupFunction<
+            _TallyActiveEngineCountNative,
+            _TallyActiveEngineCountDart
+          >('tally_active_engine_count'),
       _availableMemoryBytes = library
           .lookupFunction<
             _TallyAvailableMemoryBytesNative,
@@ -412,6 +465,9 @@ class DynamicLibraryTallyNativeApi implements TallyNativeApi {
   final _TallyEngineGenerateDart _engineGenerate;
   final _TallyEngineClearKvDart _engineClearKv;
   final _TallyEngineDestroyDart _engineDestroy;
+  final _TallyEngineBindOwnerEpochDart _engineBindOwnerEpoch;
+  final _TallyEngineDestroyForEpochDart _engineDestroyForEpoch;
+  final _TallyActiveEngineCountDart _activeEngineCount;
   final _TallyAvailableMemoryBytesDart _availableMemoryBytes;
   final _TallyRuntimeInfoDart _runtimeInfo;
   final _TallyFreeStringDart _freeString;
@@ -472,6 +528,7 @@ class DynamicLibraryTallyNativeApi implements TallyNativeApi {
   TallyMemoryQueryResult queryAvailableMemory() {
     return using((Arena arena) {
       final outPtr = arena<Uint64>();
+      outPtr.value = 0;
       final known = _queryAvailableMemory(outPtr) != 0;
       return TallyMemoryQueryResult(known: known, bytes: outPtr.value);
     }, allocator);
@@ -531,6 +588,7 @@ class DynamicLibraryTallyNativeApi implements TallyNativeApi {
       final cfgPtr = arena<TallyConfigStruct>();
       final pathPtr = config.modelPath.toNativeUtf8(allocator: arena);
       final errOut = arena<Pointer<Utf8>>();
+      errOut.value = nullptr;
       cfgPtr.ref
         ..modelPath = pathPtr
         ..nCtx = config.nCtx
@@ -575,7 +633,14 @@ class DynamicLibraryTallyNativeApi implements TallyNativeApi {
         arena,
       );
       final statsPtr = arena<TallyPrefixStatsStruct>();
+      statsPtr.ref
+        ..promptTokens = 0
+        ..cacheHit = 0
+        ..cancelled = 0
+        ..reserved0 = 0
+        ..prefillMs = 0.0;
       final errOut = arena<Pointer<Utf8>>();
+      errOut.value = nullptr;
 
       final cancelPtr = cancelFlagAddress != 0
           ? Pointer<Int32>.fromAddress(cancelFlagAddress)
@@ -637,8 +702,17 @@ class DynamicLibraryTallyNativeApi implements TallyNativeApi {
         grammarLen = grammarAlloc.$2;
       }
       final resultPtr = arena<TallyGenerateResultStruct>();
+      // Explicitly null out heap-owned string pointers immediately so even an
+      // unzeroed custom allocator (e.g. malloc) can never leave garbage
+      // addresses if a subsequent preparation step throws before native call.
+      resultPtr.ref
+        ..text = nullptr
+        ..textLen = 0
+        ..backendName = nullptr;
       final errOut = arena<Pointer<Utf8>>();
+      errOut.value = nullptr;
       NativeCallable<TallyTokenCallbackNative>? callable;
+      var nativeCalled = false;
       try {
         Pointer<NativeFunction<TallyTokenCallbackNative>> cbPtr = nullptr;
         if (onToken != null) {
@@ -662,6 +736,7 @@ class DynamicLibraryTallyNativeApi implements TallyNativeApi {
             ? Pointer<Int32>.fromAddress(cancelFlagAddress)
             : nullptr;
 
+        nativeCalled = true;
         final rc = _engineGenerate(
           Pointer<TallyEngineOpaque>.fromAddress(handle),
           suffixPtr,
@@ -712,7 +787,9 @@ class DynamicLibraryTallyNativeApi implements TallyNativeApi {
         );
       } finally {
         callable?.close();
-        _resultFree(resultPtr);
+        if (nativeCalled) {
+          _resultFree(resultPtr);
+        }
       }
     }, allocator);
   }
@@ -728,4 +805,22 @@ class DynamicLibraryTallyNativeApi implements TallyNativeApi {
     if (handle == 0) return;
     _engineDestroy(Pointer<TallyEngineOpaque>.fromAddress(handle));
   }
+
+  @override
+  void bindOwnerEpoch(int handle, int ownerEpoch) {
+    if (handle == 0) return;
+    _engineBindOwnerEpoch(
+      Pointer<TallyEngineOpaque>.fromAddress(handle),
+      ownerEpoch,
+    );
+  }
+
+  @override
+  int destroyEnginesForEpoch(int ownerEpoch) {
+    if (ownerEpoch == 0) return 0;
+    return _engineDestroyForEpoch(ownerEpoch);
+  }
+
+  @override
+  int activeEngineCount() => _activeEngineCount();
 }

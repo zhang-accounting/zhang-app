@@ -32,12 +32,18 @@ class TallyLifecycleController with WidgetsBindingObserver {
     this.idleUnloadDelay = defaultIdleUnloadDelay,
     TallyBackgroundTaskBridge? backgroundTaskBridge,
     DateTime Function()? clock,
+    AppLifecycleState? Function()? lifecycleStateProvider,
     bool autoAttach = false,
   }) : _backgroundTaskBridge =
            backgroundTaskBridge ?? MethodChannelTallyBackgroundTaskBridge(),
-       _clock = clock ?? DateTime.now {
+       _clock = clock ?? DateTime.now,
+       _lifecycleStateProvider =
+           lifecycleStateProvider ??
+           (() => WidgetsBinding.instance.lifecycleState) {
     if (backend is NativeTallyBackend) {
-      (backend as NativeTallyBackend).onActivity = _activityCallback;
+      final nativeBackend = backend as NativeTallyBackend;
+      nativeBackend.claimLifecycleOwner(_lifecycleOwner);
+      nativeBackend.onActivity = _activityCallback;
     }
     if (autoAttach) {
       attach();
@@ -54,6 +60,11 @@ class TallyLifecycleController with WidgetsBindingObserver {
   final Duration idleUnloadDelay;
   final TallyBackgroundTaskBridge _backgroundTaskBridge;
   final DateTime Function() _clock;
+  final AppLifecycleState? Function() _lifecycleStateProvider;
+
+  /// Unique identity token representing this controller instance when managing
+  /// [NativeTallyBackend]'s background suspension gate.
+  final Object _lifecycleOwner = Object();
 
   /// Stored callback instance so [dispose] unbinds reliably via [identical].
   late final VoidCallback _activityCallback = recordActivity;
@@ -62,7 +73,6 @@ class TallyLifecycleController with WidgetsBindingObserver {
   Timer? _idleTimer;
   DateTime? _backgroundDeadline;
   int _backgroundEpoch = 0;
-  int _nextBgTaskToken = 0;
   int? _activeBgTaskToken;
   bool _isBackgrounded = false;
   bool _attached = false;
@@ -73,11 +83,33 @@ class TallyLifecycleController with WidgetsBindingObserver {
   bool get hasPendingBackgroundUnload => _backgroundTimer?.isActive ?? false;
   bool get hasPendingIdleUnload => _idleTimer?.isActive ?? false;
 
-  /// Registers this controller with [WidgetsBinding.instance].
+  /// Registers this controller with [WidgetsBinding.instance] and immediately
+  /// synchronizes against the current [AppLifecycleState] so a controller
+  /// attached while the app is already backgrounded still enforces the
+  /// background suspension gate and unload schedule.
   void attach() {
     if (_attached || _disposed) return;
     WidgetsBinding.instance.addObserver(this);
     _attached = true;
+    if (backend is NativeTallyBackend) {
+      final nativeBackend = backend as NativeTallyBackend;
+      nativeBackend.claimLifecycleOwner(_lifecycleOwner);
+      nativeBackend.onActivity = _activityCallback;
+    }
+    final currentState = _lifecycleStateProvider();
+    switch (currentState) {
+      case AppLifecycleState.paused:
+      case AppLifecycleState.hidden:
+      case AppLifecycleState.detached:
+        _onBackgrounded();
+        break;
+      case AppLifecycleState.resumed:
+        _onResumed();
+        break;
+      case AppLifecycleState.inactive:
+      case null:
+        break;
+    }
   }
 
   /// Unregisters from [WidgetsBinding.instance] without disposing timers.
@@ -150,7 +182,10 @@ class TallyLifecycleController with WidgetsBindingObserver {
     // so neither an initially unloaded backend nor a freshly unloaded backend
     // can start loading weights in the background.
     if (backend is NativeTallyBackend) {
-      (backend as NativeTallyBackend).setBackgroundSuspended(true);
+      (backend as NativeTallyBackend).setBackgroundSuspended(
+        true,
+        owner: _lifecycleOwner,
+      );
     }
 
     final epoch = ++_backgroundEpoch;
@@ -172,7 +207,9 @@ class TallyLifecycleController with WidgetsBindingObserver {
       return;
     }
 
-    final token = ++_nextBgTaskToken;
+    // Allocate a process-wide monotonic token so recreating controllers can
+    // never collide with an in-flight native reply from a prior controller.
+    final token = allocateTallyBackgroundTaskToken();
     _activeBgTaskToken = token;
 
     // Arm the Dart grace timer immediately so FakeAsync and non-iOS platforms
@@ -291,7 +328,10 @@ class TallyLifecycleController with WidgetsBindingObserver {
   void _onResumed() {
     _isBackgrounded = false;
     if (backend is NativeTallyBackend) {
-      (backend as NativeTallyBackend).setBackgroundSuspended(false);
+      (backend as NativeTallyBackend).setBackgroundSuspended(
+        false,
+        owner: _lifecycleOwner,
+      );
     }
 
     _backgroundEpoch++;
@@ -374,7 +414,10 @@ class TallyLifecycleController with WidgetsBindingObserver {
     }
     if (backend is NativeTallyBackend) {
       final nativeBackend = backend as NativeTallyBackend;
-      nativeBackend.setBackgroundSuspended(false);
+      // Never lift background suspension on disposal: tearing down an old
+      // controller must neither impersonate a foreground resume nor override a
+      // newer controller that has taken over ownership.
+      nativeBackend.releaseLifecycleOwner(_lifecycleOwner);
       if (identical(nativeBackend.onActivity, _activityCallback)) {
         nativeBackend.onActivity = null;
       }

@@ -331,9 +331,31 @@ class _IsolateFakeNativeApi implements TallyNativeApi {
     }
     _engines.remove(handle);
   }
+
+  @override
+  void bindOwnerEpoch(int handle, int ownerEpoch) {
+    _engines[handle]?.ownerEpoch = ownerEpoch;
+  }
+
+  @override
+  int destroyEnginesForEpoch(int ownerEpoch) {
+    if (ownerEpoch == 0) return 0;
+    final toRemove = [
+      for (final entry in _engines.entries)
+        if (entry.value.ownerEpoch == ownerEpoch) entry.key,
+    ];
+    for (final h in toRemove) {
+      _engines.remove(h);
+    }
+    return toRemove.length;
+  }
+
+  @override
+  int activeEngineCount() => _engines.length;
 }
 
 class _FakeEngineState {
+  int ownerEpoch = 0;
   String? prefixHash;
   String pinnedPrefix = '';
   int nKeep = 0;
@@ -349,12 +371,18 @@ class _FakeBackgroundTaskBridge implements TallyBackgroundTaskBridge {
   final List<int> begunTokens = [];
   final List<int> endedTokens = [];
   final Map<int, void Function(int)> _expiryCallbacks = {};
-  final Map<int, Completer<TallyBackgroundTaskGrant>> deferredGrants = {};
+  final List<Completer<TallyBackgroundTaskGrant>> _deferredBeginQueue = [];
+
+  void deferNextBegin(Completer<TallyBackgroundTaskGrant> completer) {
+    _deferredBeginQueue.add(completer);
+  }
 
   bool hasActiveCallback(int token) => _expiryCallbacks.containsKey(token);
 
   void triggerExpiration([int? token]) {
-    final target = token ?? (_expiryCallbacks.keys.isNotEmpty ? _expiryCallbacks.keys.last : null);
+    final target =
+        token ??
+        (_expiryCallbacks.keys.isNotEmpty ? _expiryCallbacks.keys.last : null);
     if (target == null) return;
     final cb = _expiryCallbacks.remove(target);
     cb?.call(target);
@@ -369,8 +397,8 @@ class _FakeBackgroundTaskBridge implements TallyBackgroundTaskBridge {
     begunTokens.add(token);
     _expiryCallbacks[token] = onExpired;
 
-    final deferred = deferredGrants[token];
-    if (deferred != null) {
+    if (_deferredBeginQueue.isNotEmpty) {
+      final deferred = _deferredBeginQueue.removeAt(0);
       final result = await deferred.future;
       if (!result.granted) {
         _expiryCallbacks.remove(token);
@@ -1271,7 +1299,8 @@ void main() {
           //    t=5s (well before 15s) and ends the matching token after unload.
           controller.didChangeAppLifecycleState(AppLifecycleState.paused);
           async.flushMicrotasks();
-          expect(bg.begunTokens, [1]);
+          expect(bg.begunTokens, hasLength(1));
+          final pausedToken = bg.begunTokens.single;
 
           async.elapse(const Duration(seconds: 4));
           expect(exec.unloadCount, 0);
@@ -1279,7 +1308,7 @@ void main() {
           async.elapse(const Duration(seconds: 1));
           expect(exec.unloadCount, 1);
           expect(backend.status, TallyBackendStatus.unloaded);
-          expect(bg.endedTokens, [1]);
+          expect(bg.endedTokens, [pausedToken]);
 
           // 4. After unloading in background, new infer is still blocked until
           //    resumed.
@@ -1307,7 +1336,7 @@ void main() {
 
           final bg = _FakeBackgroundTaskBridge(grant: true);
           final deferredA = Completer<TallyBackgroundTaskGrant>();
-          bg.deferredGrants[1] = deferredA;
+          bg.deferNextBegin(deferredA);
 
           final controller = TallyLifecycleController(
             backend: fake,
@@ -1315,36 +1344,182 @@ void main() {
             clock: () => async.getClock(DateTime(2026, 12, 26, 12)).now(),
           );
 
-          // Pause A -> token 1 pending.
+          // Pause A -> tokenA pending.
           controller.didChangeAppLifecycleState(AppLifecycleState.paused);
           async.flushMicrotasks();
-          expect(bg.begunTokens, [1]);
+          expect(bg.begunTokens, hasLength(1));
+          final tokenA = bg.begunTokens[0];
 
-          // Resume -> ends token 1, then pause B -> token 2 granted immediately.
+          // Resume -> ends tokenA, then pause B -> tokenB granted immediately.
           controller.didChangeAppLifecycleState(AppLifecycleState.resumed);
           controller.didChangeAppLifecycleState(AppLifecycleState.paused);
           async.flushMicrotasks();
-          expect(bg.begunTokens, [1, 2]);
-          expect(bg.hasActiveCallback(2), isTrue);
+          expect(bg.begunTokens, hasLength(2));
+          final tokenB = bg.begunTokens[1];
+          expect(tokenB, greaterThan(tokenA));
+          expect(bg.hasActiveCallback(tokenB), isTrue);
 
           // Now A's delayed begin reply arrives with granted=true: MUST end
-          // ONLY token 1 and keep token 2's callback intact!
+          // ONLY tokenA and keep tokenB's callback intact!
           deferredA.complete(
-            const TallyBackgroundTaskGrant(granted: true, token: 1),
+            TallyBackgroundTaskGrant(granted: true, token: tokenA),
           );
           async.flushMicrotasks();
-          expect(bg.endedTokens, everyElement(equals(1)));
-          expect(bg.hasActiveCallback(2), isTrue);
+          expect(bg.endedTokens, everyElement(equals(tokenA)));
+          expect(bg.hasActiveCallback(tokenB), isTrue);
           expect(fake.unloadCount, 0);
 
-          // Token 2 expires -> unloads cleanly and ends token 2.
-          bg.triggerExpiration(2);
+          // Token B expires -> unloads cleanly and ends tokenB.
+          bg.triggerExpiration(tokenB);
           async.flushMicrotasks();
           expect(fake.unloadCount, 1);
           expect(fake.status, TallyBackendStatus.unloaded);
-          expect(bg.endedTokens, contains(2));
+          expect(bg.endedTokens, contains(tokenB));
 
           controller.dispose();
+        });
+      },
+    );
+
+    test(
+      'controller attached after app is already paused syncs background gate, '
+      'and disposing a superseded controller never lifts suspension',
+      () {
+        TestWidgetsFlutterBinding.ensureInitialized();
+        fakeAsync((async) {
+          var currentLifecycle = AppLifecycleState.paused;
+          final exec = _SyncTimerExecutor();
+          final backend = NativeTallyBackend(
+            configProvider: () => const TallyEngineConfig(modelPath: '/m.gguf'),
+            executor: exec,
+          );
+          final bg = _FakeBackgroundTaskBridge(grant: true);
+
+          // Load model first before attaching any controller.
+          backend.ensureLoaded();
+          async.flushMicrotasks();
+          expect(backend.status, TallyBackendStatus.ready);
+          expect(backend.isBackgroundSuspended, isFalse);
+
+          // Controller A is created and attached AFTER app is already paused.
+          final controllerA = TallyLifecycleController(
+            backend: backend,
+            backgroundTaskBridge: bg,
+            lifecycleStateProvider: () => currentLifecycle,
+            clock: () => async.getClock(DateTime(2026, 12, 26, 12)).now(),
+            autoAttach: true,
+          );
+          async.flushMicrotasks();
+          expect(controllerA.isAttached, isTrue);
+          expect(backend.isBackgroundSuspended, isTrue);
+          expect(controllerA.hasPendingBackgroundUnload, isTrue);
+
+          // Controller B is created and attached while still paused, taking
+          // over lifecycle ownership before Controller A is disposed.
+          final controllerB = TallyLifecycleController(
+            backend: backend,
+            backgroundTaskBridge: bg,
+            lifecycleStateProvider: () => currentLifecycle,
+            clock: () => async.getClock(DateTime(2026, 12, 26, 12)).now(),
+            autoAttach: true,
+          );
+          async.flushMicrotasks();
+
+          // Disposing superseded Controller A must NOT lift suspension or
+          // clobber Controller B's activity hook.
+          controllerA.dispose();
+          expect(backend.isBackgroundSuspended, isTrue);
+          expect(backend.onActivity, isNotNull);
+
+          // Unload fires after 15s grace under Controller B.
+          async.elapse(const Duration(seconds: 15));
+          expect(exec.unloadCount, 1);
+          expect(backend.status, TallyBackendStatus.unloaded);
+
+          // Still suspended in background: new infer is blocked.
+          TallyInferenceResponse? blocked;
+          backend.infer(buildRequest('sys', 'usr')).then((r) => blocked = r);
+          async.flushMicrotasks();
+          expect(blocked?.cancelled, isTrue);
+          expect(exec.loadCount, 1);
+
+          // Even disposing Controller B while still paused must NOT impersonate
+          // a foreground resume; only a controller attaching/resuming in
+          // foreground restores loads.
+          controllerB.dispose();
+          expect(backend.isBackgroundSuspended, isTrue);
+
+          currentLifecycle = AppLifecycleState.resumed;
+          final controllerC = TallyLifecycleController(
+            backend: backend,
+            backgroundTaskBridge: bg,
+            lifecycleStateProvider: () => currentLifecycle,
+            autoAttach: true,
+          );
+          expect(backend.isBackgroundSuspended, isFalse);
+          controllerC.dispose();
+        });
+      },
+    );
+
+    test(
+      'recreated controllers share monotonic tokens and native task table so '
+      'delayed begin reply from disposed controller A never ends controller B',
+      () {
+        fakeAsync((async) {
+          final fake = FakeTallyBackend();
+          fake.warmUp('sys');
+          async.flushMicrotasks();
+
+          final sharedBridge = _FakeBackgroundTaskBridge(grant: true);
+          final deferredA = Completer<TallyBackgroundTaskGrant>();
+          sharedBridge.deferNextBegin(deferredA);
+
+          final controllerA = TallyLifecycleController(
+            backend: fake,
+            backgroundTaskBridge: sharedBridge,
+            clock: () => async.getClock(DateTime(2026, 12, 26, 12)).now(),
+          );
+
+          // Controller A pauses -> tokenA in flight, then A is disposed before
+          // native begin reply returns.
+          controllerA.didChangeAppLifecycleState(AppLifecycleState.paused);
+          async.flushMicrotasks();
+          final tokenA = sharedBridge.begunTokens.single;
+          controllerA.dispose();
+
+          // Recreated Controller B pauses -> gets strictly greater tokenB and
+          // is granted immediately in the same native task table.
+          final controllerB = TallyLifecycleController(
+            backend: fake,
+            backgroundTaskBridge: sharedBridge,
+            clock: () => async.getClock(DateTime(2026, 12, 26, 12)).now(),
+          );
+          controllerB.didChangeAppLifecycleState(AppLifecycleState.paused);
+          async.flushMicrotasks();
+          expect(sharedBridge.begunTokens, hasLength(2));
+          final tokenB = sharedBridge.begunTokens[1];
+          expect(tokenB, greaterThan(tokenA));
+          expect(sharedBridge.hasActiveCallback(tokenB), isTrue);
+
+          // Controller A's delayed begin reply now resolves: MUST end ONLY
+          // tokenA and leave Controller B's tokenB intact!
+          deferredA.complete(
+            TallyBackgroundTaskGrant(granted: true, token: tokenA),
+          );
+          async.flushMicrotasks();
+          expect(sharedBridge.endedTokens, everyElement(equals(tokenA)));
+          expect(sharedBridge.hasActiveCallback(tokenB), isTrue);
+          expect(fake.unloadCount, 0);
+
+          // Controller B's token expires -> unloads cleanly.
+          sharedBridge.triggerExpiration(tokenB);
+          async.flushMicrotasks();
+          expect(fake.unloadCount, 1);
+          expect(fake.status, TallyBackendStatus.unloaded);
+          expect(sharedBridge.endedTokens, contains(tokenB));
+
+          controllerB.dispose();
         });
       },
     );
@@ -1483,6 +1658,59 @@ void main() {
         );
 
         expect(switched, isTrue);
+        expect(outcome.isCancelled, isTrue);
+        expect(outcome.mapping, isNull);
+        expect(exec.inferCount, 0);
+      },
+    );
+
+    test(
+      'plain cancel() triggered via onActivity during warmUp finally aborts '
+      'runTallyContractPipeline before infer',
+      () async {
+        final exec = _SyncTimerExecutor();
+        final backend = NativeTallyBackend(
+          configProvider: () => const TallyEngineConfig(modelPath: '/m.gguf'),
+          executor: exec,
+        );
+        await backend.ensureLoaded();
+
+        var cancelled = false;
+        backend.onActivity = () {
+          if (!cancelled) {
+            cancelled = true;
+            unawaited(backend.cancel());
+          }
+        };
+
+        final accounts = [
+          Account(
+            name: 'Expenses:Food',
+            status: AccountStatus.open,
+            amount: CalculatedAmount(
+              calculated: Amount(Decimal.zero, 'CNY'),
+              detail: {'CNY': Decimal.zero},
+            ),
+          ),
+          Account(
+            name: 'Assets:Cash',
+            status: AccountStatus.open,
+            amount: CalculatedAmount(
+              calculated: Amount(Decimal.zero, 'CNY'),
+              detail: {'CNY': Decimal.zero},
+            ),
+          ),
+        ];
+
+        final outcome = await runTallyContractPipeline(
+          backend: backend,
+          rawText: 'coffee 10',
+          accounts: accounts,
+          today: DateTime(2026, 12, 26),
+          intent: CreateIntent(),
+        );
+
+        expect(cancelled, isTrue);
         expect(outcome.isCancelled, isTrue);
         expect(outcome.mapping, isNull);
         expect(exec.inferCount, 0);

@@ -139,6 +139,7 @@ class NativeTallyBackend implements TallyInferenceBackend {
   int _busyOps = 0;
   int _inferSeq = 0;
   int? _activeInferSeq;
+  Object? _lifecycleOwner;
   bool _backgroundSuspended = false;
   bool _disposed = false;
 
@@ -151,12 +152,42 @@ class NativeTallyBackend implements TallyInferenceBackend {
   @override
   int get sessionGeneration => _ledgerGeneration;
 
+  @override
+  int get operationGeneration => _operationGeneration;
+
   bool get isBackgroundSuspended => _backgroundSuspended;
+
+  /// Registers [owner] as the active lifecycle controller managing background
+  /// suspension so disposing a superseded controller cannot lift suspension.
+  void claimLifecycleOwner(Object owner) {
+    if (_disposed) return;
+    _lifecycleOwner = owner;
+  }
+
+  /// Releases lifecycle controller ownership if [owner] is still the active
+  /// holder. Never lifts [_backgroundSuspended] on disposal so tearing down a
+  /// controller while the app is still backgrounded cannot impersonate a
+  /// foreground resume.
+  void releaseLifecycleOwner(Object owner) {
+    if (identical(_lifecycleOwner, owner)) {
+      _lifecycleOwner = null;
+    }
+  }
 
   /// Closes or re-opens new `load`/`warmUp`/`infer` entry points while the app
   /// is backgrounded so weights can never be loaded in the background.
-  void setBackgroundSuspended(bool suspended) {
-    if (_disposed || _backgroundSuspended == suspended) return;
+  ///
+  /// When [owner] is supplied and another controller has already claimed
+  /// ownership via [claimLifecycleOwner], the stale controller's update is
+  /// ignored.
+  void setBackgroundSuspended(bool suspended, {Object? owner}) {
+    if (_disposed) return;
+    if (owner != null &&
+        _lifecycleOwner != null &&
+        !identical(_lifecycleOwner, owner)) {
+      return;
+    }
+    if (_backgroundSuspended == suspended) return;
     _backgroundSuspended = suspended;
     if (suspended) {
       _operationGeneration++;

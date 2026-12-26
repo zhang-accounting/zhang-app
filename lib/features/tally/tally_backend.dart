@@ -127,6 +127,11 @@ abstract interface class TallyInferenceBackend {
   /// bound to the same ledger session.
   int get sessionGeneration;
 
+  /// Monotonically incremented on [cancel], [clearKvCache], [unload], and
+  /// background suspension so multi-step pipelines also abort before `infer`
+  /// when a plain `cancel()` fires between `warmUp` and `infer`.
+  int get operationGeneration;
+
   /// Pre-fills and pins [systemPrefix] into the runtime KV cache so subsequent
   /// transactions in the same ledger skip system-prompt prefill.
   Future<TallyWarmUpResult> warmUp(String systemPrefix, {String? prefixHash});
@@ -185,6 +190,7 @@ class FakeTallyBackend implements TallyInferenceBackend {
   String? _warmedPrefix;
   String? _warmedPrefixHash;
   int _sessionGeneration = 0;
+  int _operationGeneration = 0;
   final Set<_FakeRequestToken> _inFlight = <_FakeRequestToken>{};
 
   /// Recorded diagnostics for test assertions.
@@ -203,6 +209,9 @@ class FakeTallyBackend implements TallyInferenceBackend {
 
   @override
   int get sessionGeneration => _sessionGeneration;
+
+  @override
+  int get operationGeneration => _operationGeneration;
 
   @override
   Future<TallyWarmUpResult> warmUp(
@@ -310,6 +319,7 @@ class FakeTallyBackend implements TallyInferenceBackend {
 
   @override
   Future<void> cancel() async {
+    _operationGeneration++;
     for (final token in _inFlight) {
       token.cancelled = true;
     }
@@ -319,6 +329,7 @@ class FakeTallyBackend implements TallyInferenceBackend {
   Future<void> clearKvCache() async {
     clearKvCacheCount++;
     _sessionGeneration++;
+    _operationGeneration++;
     _warmedPrefix = null;
     _warmedPrefixHash = null;
   }
@@ -327,6 +338,7 @@ class FakeTallyBackend implements TallyInferenceBackend {
   Future<void> unload() async {
     unloadCount++;
     _sessionGeneration++;
+    _operationGeneration++;
     for (final token in _inFlight) {
       token.cancelled = true;
     }

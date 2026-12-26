@@ -197,6 +197,25 @@ TALLY_API void tally_engine_clear_kv(tally_engine* handle);
 TALLY_API void tally_engine_destroy(tally_engine* handle);
 
 /**
+ * Associates a live engine handle with a non-zero worker owner epoch so an
+ * unexpected isolate termination can reclaim the native engine and GPU buffers
+ * via tally_engine_destroy_for_epoch().
+ */
+TALLY_API void tally_engine_bind_owner_epoch(tally_engine* handle,
+                                             uint64_t owner_epoch);
+
+/**
+ * Atomically extracts and destroys all live engines bound to owner_epoch
+ * (ignoring owner_epoch == 0). Shares one-shot ownership extraction with
+ * tally_engine_destroy() so double-free is impossible. Returns the number of
+ * destroyed engines.
+ */
+TALLY_API int32_t tally_engine_destroy_for_epoch(uint64_t owner_epoch);
+
+/** Returns the number of currently live engine handles in this process. */
+TALLY_API int32_t tally_active_engine_count(void);
+
+/**
  * Returns a heap-allocated JSON string describing runtime backend capabilities,
  * architecture ABI, Metal/FlashAttn/Q8_0 KV support, thread recommendations,
  * and available memory WITHOUT initializing GPU devices or shaders.

@@ -5,20 +5,32 @@ set -euo pipefail
 # ggml-org/llama.cpp archive.
 #
 # Supply-chain & concurrency guarantees:
+# - Normalizes all paths to absolute paths before any directory changes.
 # - Validates version file keys strictly (unique match + format regex).
 # - Caches the compressed tarball archive and ALWAYS verifies its SHA-256 on
-#   every invocation before extracting into an immutable content-addressed
-#   release directory.
-# - Verifies a full-tree SHA-256 manifest (.tally_manifest.sha256) plus core
-#   source paths before reusing any cached tree; missing or mutated files
-#   trigger an automatic clean re-extraction from the verified archive.
-# - Publishes DEST_DIR via an atomic rename(2) symlink switch so concurrent
-#   readers never observe DEST_DIR disappearing mid-build and existing readers
-#   on prior immutable releases remain intact.
+#   every invocation.
+# - Verifies the extracted tree directly against the SHA-256-verified archive
+#   (all directories, regular-file SHA-256 digests, and symlink targets) via
+#   verify_llama_tree.py; any missing, extra, mutated, or retargeted entry
+#   triggers automatic clean re-extraction.
+# - Publishes into immutable release directories and flips symlinks exclusively
+#   via atomic POSIX rename(2) (`os.replace`); refuses non-atomic fallbacks and
+#   NEVER moves or deletes a pre-existing real directory out from under active
+#   readers.
+
+if ! command -v python3 >/dev/null 2>&1; then
+  echo "Error: python3 is required for archive-derived verification and atomic publication" >&2
+  exit 1
+fi
+
+abs_path() {
+  python3 -c 'import os, sys; print(os.path.abspath(sys.argv[1]))' "$1"
+}
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PKG_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
-VERSION_FILE="${TALLY_LLAMA_VERSION_FILE:-${PKG_DIR}/native/llama_cpp_version.cmake}"
+VERIFY_TREE_SCRIPT="${SCRIPT_DIR}/verify_llama_tree.py"
+VERSION_FILE="$(abs_path "${TALLY_LLAMA_VERSION_FILE:-${PKG_DIR}/native/llama_cpp_version.cmake}")"
 
 parse_unique_cmake_var() {
   local key="$1"
@@ -45,50 +57,14 @@ compute_sha256() {
   elif command -v shasum >/dev/null 2>&1; then
     shasum -a 256 "${file}" | awk '{print $1}'
   else
-    echo "Error: neither sha256sum nor shasum is installed" >&2
-    exit 1
+    python3 -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "${file}"
   fi
-}
-
-generate_tree_manifest() {
-  local root="$1"
-  local manifest="$2"
-  (
-    cd "${root}"
-    if command -v sha256sum >/dev/null 2>&1; then
-      find . -type f ! -name "${STAMP_NAME}" ! -name ".tally_manifest.sha256" -exec sha256sum {} + > "${manifest}"
-    else
-      find . -type f ! -name "${STAMP_NAME}" ! -name ".tally_manifest.sha256" -exec shasum -a 256 {} + > "${manifest}"
-    fi
-  )
-}
-
-verify_tree_manifest() {
-  local root="$1"
-  local manifest="${root}/.tally_manifest.sha256"
-  [[ -d "${root}" && -f "${root}/${STAMP_NAME}" && -s "${manifest}" ]] || return 1
-  [[ -f "${root}/CMakeLists.txt" && -f "${root}/include/llama.h" && -f "${root}/src/llama.cpp" && -f "${root}/ggml/CMakeLists.txt" && -f "${root}/ggml/include/ggml.h" ]] || return 1
-  (
-    cd "${root}"
-    if command -v sha256sum >/dev/null 2>&1; then
-      sha256sum -c --quiet "${manifest}" >/dev/null 2>&1
-    else
-      shasum -a 256 -c -q "${manifest}" >/dev/null 2>&1
-    fi
-  )
 }
 
 atomic_replace_symlink() {
   local tmp_link="$1"
   local dest_link="$2"
-  if command -v python3 >/dev/null 2>&1; then
-    python3 -c 'import os, sys; os.replace(sys.argv[1], sys.argv[2])' "${tmp_link}" "${dest_link}"
-  elif mv -Tf "${tmp_link}" "${dest_link}" 2>/dev/null; then
-    :
-  else
-    ln -sfn "$(readlink "${tmp_link}")" "${dest_link}"
-    rm -f "${tmp_link}"
-  fi
+  python3 -c 'import os, sys; os.replace(sys.argv[1], sys.argv[2])' "${tmp_link}" "${dest_link}"
 }
 
 FORCE_EXTRACT="false"
@@ -112,9 +88,10 @@ COMMIT="$(parse_unique_cmake_var TALLY_LLAMA_CPP_COMMIT '^[0-9a-f]{40}$')"
 EXPECTED_SHA256="$(parse_unique_cmake_var TALLY_LLAMA_CPP_TARBALL_SHA256 '^[0-9a-f]{64}$')"
 URL="${TALLY_LLAMA_DOWNLOAD_URL:-https://github.com/ggml-org/llama.cpp/archive/${COMMIT}.tar.gz}"
 
-CACHE_ROOT="${TALLY_LLAMA_CACHE_DIR:-${PKG_DIR}/native/.llama-cpp-cache}"
+CACHE_ROOT="$(abs_path "${TALLY_LLAMA_CACHE_DIR:-${PKG_DIR}/native/.llama-cpp-cache}")"
 ARCHIVE_PATH="${CACHE_ROOT}/llama.cpp-${COMMIT}.tar.gz"
-DEST_DIR="${DEST_ARG:-${CACHE_ROOT}/llama.cpp-${COMMIT}}"
+DEFAULT_DEST="${CACHE_ROOT}/current-${TAG}-${COMMIT:0:12}"
+DEST_DIR="$(abs_path "${DEST_ARG:-${DEFAULT_DEST}}")"
 DEST_PARENT="$(dirname "${DEST_DIR}")"
 RELEASES_DIR="${DEST_PARENT}/.llama-releases"
 STAMP_NAME=".tally_verified_${COMMIT}_${EXPECTED_SHA256}"
@@ -183,41 +160,60 @@ if [[ "${ARCHIVE_OK}" != "true" ]]; then
   TMP_TAR=""
 fi
 
-if [[ "${FORCE_EXTRACT}" != "true" ]] && verify_tree_manifest "${DEST_DIR}"; then
-  echo "${DEST_DIR}"
-  exit 0
+# Reuse an existing tree ONLY when it passes strict full-tree verification
+# directly against the SHA-256-verified tarball (checking every directory,
+# regular-file SHA-256 digest, and symlink target). Always return the resolved
+# immutable directory path so consumers never race against future symlink flips.
+if [[ "${FORCE_EXTRACT}" != "true" && -d "${DEST_DIR}" ]]; then
+  RESOLVED_DIR="$(python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "${DEST_DIR}")"
+  if python3 "${VERIFY_TREE_SCRIPT}" \
+      --archive "${ARCHIVE_PATH}" \
+      --tree "${RESOLVED_DIR}" \
+      --stamp "${STAMP_NAME}" >/dev/null 2>&1; then
+    echo "${RESOLVED_DIR}"
+    exit 0
+  fi
 fi
 
-# Extract into a private temporary directory, verify core structure, record a
-# full-tree SHA-256 manifest, publish as an immutable release directory, and
-# atomically flip the DEST_DIR symlink so concurrent readers never see DEST_DIR
-# disappear and existing readers keep their immutable release intact.
+# Extract into a private temporary directory, write verification stamp, verify
+# strictly against the tarball, and publish as an immutable release directory.
 TMP_EXTRACT="$(mktemp -d "${RELEASES_DIR}/extract-${COMMIT}.XXXXXX")"
 tar -xzf "${ARCHIVE_PATH}" -C "${TMP_EXTRACT}"
 
 EXTRACTED_DIR="$(find "${TMP_EXTRACT}" -mindepth 1 -maxdepth 1 -type d | head -n1)"
-if [[ -z "${EXTRACTED_DIR}" || ! -f "${EXTRACTED_DIR}/CMakeLists.txt" || ! -f "${EXTRACTED_DIR}/include/llama.h" || ! -f "${EXTRACTED_DIR}/src/llama.cpp" || ! -f "${EXTRACTED_DIR}/ggml/CMakeLists.txt" || ! -f "${EXTRACTED_DIR}/ggml/include/ggml.h" ]]; then
-  echo "Error: extracted archive missing expected llama.cpp sources" >&2
+if [[ -z "${EXTRACTED_DIR}" ]]; then
+  echo "Error: extracted archive did not contain a top-level source directory" >&2
   exit 1
 fi
 
-generate_tree_manifest "${EXTRACTED_DIR}" "${EXTRACTED_DIR}/.tally_manifest.sha256"
 printf '%s %s\n' "${COMMIT}" "${EXPECTED_SHA256}" > "${EXTRACTED_DIR}/${STAMP_NAME}"
 
+python3 "${VERIFY_TREE_SCRIPT}" \
+  --archive "${ARCHIVE_PATH}" \
+  --tree "${EXTRACTED_DIR}" \
+  --stamp "${STAMP_NAME}"
+
 RELEASE_SUFFIX="$(basename "${TMP_EXTRACT}" | sed 's/^extract-//')"
-IMMUTABLE_DIR="${RELEASES_DIR}/llama.cpp-${RELEASE_SUFFIX}"
+IMMUTABLE_DIR="${RELEASES_DIR}/src-${TAG}-${RELEASE_SUFFIX}"
 mv "${EXTRACTED_DIR}" "${IMMUTABLE_DIR}"
+
+# Never move or remove a pre-existing non-symlink real directory out from under
+# concurrent readers. If DEST_DIR is a legacy real directory, leave it untouched
+# for existing readers and return the fresh immutable release directory directly
+# (also updating a sidecar symlink atomically).
+if [[ -e "${DEST_DIR}" && ! -L "${DEST_DIR}" ]]; then
+  SIDECAR_LINK="${DEST_DIR}.current"
+  TMP_LINK="$(mktemp -u "${DEST_PARENT}/.llama-link-${COMMIT}.XXXXXX")"
+  ln -s "${IMMUTABLE_DIR}" "${TMP_LINK}"
+  atomic_replace_symlink "${TMP_LINK}" "${SIDECAR_LINK}"
+  TMP_LINK=""
+  echo "${IMMUTABLE_DIR}"
+  exit 0
+fi
 
 TMP_LINK="$(mktemp -u "${DEST_PARENT}/.llama-link-${COMMIT}.XXXXXX")"
 ln -s "${IMMUTABLE_DIR}" "${TMP_LINK}"
-
-# Migrate any legacy non-symlink directory without removing it out from under
-# active readers.
-if [[ -e "${DEST_DIR}" && ! -L "${DEST_DIR}" ]]; then
-  mv "${DEST_DIR}" "${RELEASES_DIR}/legacy-${RELEASE_SUFFIX}"
-fi
-
 atomic_replace_symlink "${TMP_LINK}" "${DEST_DIR}"
 TMP_LINK=""
 
-echo "${DEST_DIR}"
+echo "${IMMUTABLE_DIR}"

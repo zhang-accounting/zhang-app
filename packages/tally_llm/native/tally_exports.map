@@ -13,6 +13,9 @@
     tally_engine_generate;
     tally_engine_clear_kv;
     tally_engine_destroy;
+    tally_engine_bind_owner_epoch;
+    tally_engine_destroy_for_epoch;
+    tally_active_engine_count;
     tally_runtime_info;
     tally_free_string;
     tally_result_free;

@@ -63,7 +63,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: packages/tally_llm/native/build-linux
-          key: tally-linux-ffi-${{ env.TALLY_CACHE_GEN }}-${{ steps.toolchain.outputs.id }}-${{ hashFiles('packages/tally_llm/native/llama_cpp_version.cmake', 'packages/tally_llm/native/CMakeLists.txt', 'packages/tally_llm/native/tally_bridge.h', 'packages/tally_llm/native/tally_utf8.h', 'packages/tally_llm/native/tally_bridge.cpp', 'packages/tally_llm/native/tally_exports.map', 'packages/tally_llm/native/tests/tally_bridge_test.cpp', 'packages/tally_llm/scripts/fetch_llama_cpp.sh') }}
+          key: tally-linux-ffi-${{ env.TALLY_CACHE_GEN }}-${{ steps.toolchain.outputs.id }}-${{ hashFiles('packages/tally_llm/native/llama_cpp_version.cmake', 'packages/tally_llm/native/CMakeLists.txt', 'packages/tally_llm/native/tally_bridge.h', 'packages/tally_llm/native/tally_utf8.h', 'packages/tally_llm/native/tally_bridge.cpp', 'packages/tally_llm/native/tally_exports.map', 'packages/tally_llm/native/tests/tally_bridge_test.cpp', 'packages/tally_llm/scripts/fetch_llama_cpp.sh', 'packages/tally_llm/scripts/verify_llama_tree.py') }}
       - name: fetch and SHA-256 verify pinned llama.cpp source
         run: |
           LLAMA_DIR=$(packages/tally_llm/scripts/fetch_llama_cpp.sh --force-extract "$RUNNER_TEMP/llama-src")
@@ -129,7 +129,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: packages/tally_llm/android/.cxx
-          key: tally-android-cxx-${{ env.TALLY_CACHE_GEN }}-${{ steps.toolchain.outputs.id }}-${{ hashFiles('packages/tally_llm/native/llama_cpp_version.cmake', 'packages/tally_llm/native/CMakeLists.txt', 'packages/tally_llm/native/tally_bridge.h', 'packages/tally_llm/native/tally_utf8.h', 'packages/tally_llm/native/tally_bridge.cpp', 'packages/tally_llm/native/tally_exports.map', 'packages/tally_llm/android/build.gradle', 'packages/tally_llm/scripts/fetch_llama_cpp.sh') }}
+          key: tally-android-cxx-${{ env.TALLY_CACHE_GEN }}-${{ steps.toolchain.outputs.id }}-${{ hashFiles('packages/tally_llm/native/llama_cpp_version.cmake', 'packages/tally_llm/native/CMakeLists.txt', 'packages/tally_llm/native/tally_bridge.h', 'packages/tally_llm/native/tally_utf8.h', 'packages/tally_llm/native/tally_bridge.cpp', 'packages/tally_llm/native/tally_exports.map', 'packages/tally_llm/android/build.gradle', 'packages/tally_llm/scripts/fetch_llama_cpp.sh', 'packages/tally_llm/scripts/verify_llama_tree.py') }}
       - name: fetch and SHA-256 verify pinned llama.cpp source
         run: |
           LLAMA_DIR=$(packages/tally_llm/scripts/fetch_llama_cpp.sh --force-extract "$RUNNER_TEMP/llama-src")
@@ -278,7 +278,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: packages/tally_llm/ios/tally_llm/Frameworks/tally_llm_native.xcframework
-          key: tally-ios-xcfw-${{ env.TALLY_CACHE_GEN }}-${{ steps.toolchain.outputs.id }}-${{ hashFiles('packages/tally_llm/native/llama_cpp_version.cmake', 'packages/tally_llm/native/CMakeLists.txt', 'packages/tally_llm/native/tally_bridge.h', 'packages/tally_llm/native/tally_utf8.h', 'packages/tally_llm/native/tally_bridge.cpp', 'packages/tally_llm/scripts/build_ios_xcframework.sh', 'packages/tally_llm/scripts/fetch_llama_cpp.sh') }}
+          key: tally-ios-xcfw-${{ env.TALLY_CACHE_GEN }}-${{ steps.toolchain.outputs.id }}-${{ hashFiles('packages/tally_llm/native/llama_cpp_version.cmake', 'packages/tally_llm/native/CMakeLists.txt', 'packages/tally_llm/native/tally_bridge.h', 'packages/tally_llm/native/tally_utf8.h', 'packages/tally_llm/native/tally_bridge.cpp', 'packages/tally_llm/scripts/build_ios_xcframework.sh', 'packages/tally_llm/scripts/fetch_llama_cpp.sh', 'packages/tally_llm/scripts/verify_llama_tree.py') }}
       - name: build iOS tally_llm_native.xcframework (Metal default.metallib + Accelerate)
         if: steps.xcfw-cache.outputs.cache-hit != 'true'
         run: |
@@ -298,7 +298,7 @@ jobs:
           METALLIB="$FW_DIR/default.metallib"
           test -f "$FW" || { echo "::error::Missing embedded tally_llm_native.framework in Runner.app"; exit 1; }
           test -s "$METALLIB" || { echo "::error::Missing precompiled default.metallib in tally_llm_native.framework"; exit 1; }
-          for SYM in _tally_abi_version _tally_cancel_flag_set _tally_cancel_flag_get _tally_signal_global_cancel _tally_query_available_memory _tally_available_memory_bytes _tally_engine_create _tally_engine_set_prefix _tally_engine_generate _tally_runtime_info; do
+          for SYM in _tally_abi_version _tally_cancel_flag_set _tally_cancel_flag_get _tally_signal_global_cancel _tally_query_available_memory _tally_available_memory_bytes _tally_engine_create _tally_engine_set_prefix _tally_engine_generate _tally_engine_bind_owner_epoch _tally_engine_destroy_for_epoch _tally_active_engine_count _tally_runtime_info; do
             nm -gU "$FW" | grep -q "$SYM" || { echo "::error::Missing exported symbol $SYM in $FW"; exit 1; }
           done
           echo "=== iOS unsigned bundle sizes ==="

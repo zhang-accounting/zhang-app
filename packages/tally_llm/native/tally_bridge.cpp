@@ -17,6 +17,7 @@
 #include <new>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 #if defined(__APPLE__)
@@ -47,6 +48,8 @@ constexpr uint32_t kDefaultUbatchSize = 256;
 thread_local int32_t g_last_error_code = TALLY_OK;
 std::once_flag g_backend_init_once;
 std::atomic<uint64_t> g_global_cancel_epoch{0};
+std::mutex g_engine_registry_mutex;
+std::unordered_map<tally_engine*, uint64_t> g_active_engines;
 
 struct LlamaModelDeleter {
   void operator()(llama_model* m) const noexcept {
@@ -712,6 +715,11 @@ tally_engine* tally_engine_create(const tally_config* cfg, char** err_out) {
     engine->backend_name = (ngl > 0 && metal_ok) ? "metal" : "cpu";
     engine->model = std::move(model);
     engine->ctx = std::move(ctx);
+    tally_engine* raw = engine.get();
+    {
+      std::lock_guard<std::mutex> lock(g_engine_registry_mutex);
+      g_active_engines.emplace(raw, 0ULL);
+    }
     return engine.release();
   } catch (const std::exception& ex) {
     set_error_cstr(TALLY_ERR_INTERNAL, ex.what(), err_out);
@@ -1192,8 +1200,64 @@ void tally_engine_clear_kv(tally_engine* handle) {
 void tally_engine_destroy(tally_engine* handle) {
   if (handle == nullptr) return;
   try {
-    delete handle;
+    bool owned = false;
+    {
+      std::lock_guard<std::mutex> lock(g_engine_registry_mutex);
+      auto it = g_active_engines.find(handle);
+      if (it != g_active_engines.end()) {
+        g_active_engines.erase(it);
+        owned = true;
+      }
+    }
+    if (owned) {
+      delete handle;
+    }
   } catch (...) {
+  }
+}
+
+void tally_engine_bind_owner_epoch(tally_engine* handle, uint64_t owner_epoch) {
+  if (handle == nullptr) return;
+  try {
+    std::lock_guard<std::mutex> lock(g_engine_registry_mutex);
+    auto it = g_active_engines.find(handle);
+    if (it != g_active_engines.end()) {
+      it->second = owner_epoch;
+    }
+  } catch (...) {
+  }
+}
+
+int32_t tally_engine_destroy_for_epoch(uint64_t owner_epoch) {
+  if (owner_epoch == 0) return 0;
+  try {
+    std::vector<tally_engine*> to_destroy;
+    {
+      std::lock_guard<std::mutex> lock(g_engine_registry_mutex);
+      for (auto it = g_active_engines.begin(); it != g_active_engines.end();) {
+        if (it->second == owner_epoch) {
+          to_destroy.push_back(it->first);
+          it = g_active_engines.erase(it);
+        } else {
+          ++it;
+        }
+      }
+    }
+    for (tally_engine* engine : to_destroy) {
+      delete engine;
+    }
+    return static_cast<int32_t>(to_destroy.size());
+  } catch (...) {
+    return 0;
+  }
+}
+
+int32_t tally_active_engine_count(void) {
+  try {
+    std::lock_guard<std::mutex> lock(g_engine_registry_mutex);
+    return static_cast<int32_t>(g_active_engines.size());
+  } catch (...) {
+    return -1;
   }
 }
 

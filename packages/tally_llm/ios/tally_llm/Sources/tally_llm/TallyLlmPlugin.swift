@@ -72,14 +72,21 @@ public final class TallyLlmPlugin: NSObject, FlutterPlugin {
       withName: "tally_llm_grace_unload_\(token)"
     ) { [weak self] in
       // UIKit invokes expirationHandler synchronously on the main thread just
-      // before suspending or terminating the app. Synchronously broadcast a
-      // lock-free atomic cancellation signal to any in-flight native compute,
-      // notify Dart with the matching token, and immediately end THIS exact
-      // UIBackgroundTaskIdentifier without dispatching async or blocking on Dart.
-      tally_signal_global_cancel()
+      // before suspending or terminating the app. First verify that this
+      // exact (token, taskId) entry is still the live active task before
+      // broadcasting native cancellation or notifying Dart, and always end
+      // taskId synchronously without dispatching async or blocking on Dart.
       if let self = self {
+        guard taskId != .invalid, self.activeTasks[token] == taskId else {
+          if taskId != .invalid {
+            UIApplication.shared.endBackgroundTask(taskId)
+          }
+          return
+        }
+        self.activeTasks.removeValue(forKey: token)
+        tally_signal_global_cancel()
         self.channel.invokeMethod("onBackgroundTaskExpired", arguments: token)
-        self.endBackgroundTask(token: token)
+        UIApplication.shared.endBackgroundTask(taskId)
       } else if taskId != .invalid {
         UIApplication.shared.endBackgroundTask(taskId)
       }
