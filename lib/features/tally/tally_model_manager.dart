@@ -516,6 +516,10 @@ typedef TallyGgufVerifier = Future<TallyGgufVerificationResult> Function(
 /// Injectable file deletion hook (defaults to `file.delete()`).
 typedef TallyFileUnlinker = Future<void> Function(File file);
 
+/// Injectable source file opener used by bounded streaming copy (defaults to
+/// `file.open(mode: FileMode.read)`).
+typedef TallySourceFileOpener = Future<RandomAccessFile> Function(File file);
+
 enum _TallyOpKind { none, initializing, downloading, importing, deleting }
 
 class _StorageWriteFailure implements Exception {
@@ -534,7 +538,11 @@ class _FileSizeExceededException implements Exception {
 /// Manages on-demand resumable downloading, streaming Isolate SHA-256
 /// verification, iOS iCloud backup exclusion, local `.gguf` import, and safe
 /// deletion of the pinned Tally model under strict single-writer and
-/// process-wide per-directory serialization.
+/// per-directory serialization.
+///
+/// Assumes single-isolate (application main UI isolate) lifecycle management:
+/// per-directory FIFO locks, `.part` ownership generations, and active staging
+/// registrations are shared within the Dart isolate.
 class TallyModelManager extends ValueNotifier<TallyModelState> {
   TallyModelManager({
     required SharedPreferences prefs,
@@ -546,6 +554,7 @@ class TallyModelManager extends ValueNotifier<TallyModelState> {
     TallyBackupExcluder? backupExcluder,
     TallyDeviceSupportChecker? deviceSupportChecker,
     TallyPartFileWriterFactory? partFileWriterFactory,
+    TallySourceFileOpener? sourceFileOpener,
     TallyGgufVerifier? verifier,
     TallyFileUnlinker? fileUnlinker,
     TallyBeforeDeleteHook? onBeforeDeleteModel,
@@ -564,6 +573,7 @@ class TallyModelManager extends ValueNotifier<TallyModelState> {
            deviceSupportChecker ?? DefaultTallyDeviceSupportChecker(),
        _partFileWriterFactory =
            partFileWriterFactory ?? RandomAccessPartFileWriter.open,
+       _sourceFileOpener = sourceFileOpener ?? _defaultOpenSourceFile,
        _verifier = verifier ?? verifyGgufFileInIsolate,
        _fileUnlinker = fileUnlinker ?? _defaultUnlinkFile,
        _clock = clock ?? DateTime.now,
@@ -585,13 +595,88 @@ class TallyModelManager extends ValueNotifier<TallyModelState> {
 
   static int _nextInstanceId = 0;
 
-  /// Process-wide per-directory FIFO lock so a newly created manager pointing
-  /// at the same model directory never races with an already-disposed manager's
-  /// unwinding operation (M5).
+  /// Isolate-wide per-physical-directory FIFO lock so a newly created manager
+  /// pointing at the same physical model directory (including path aliases such
+  /// as `/support/.` or symlinks) never races with another manager's in-flight
+  /// operation (M5).
   static final Map<String, Future<void>> _directoryLocks = {};
+
+  /// Isolate-wide `.part` file ownership generation keyed by canonical physical
+  /// directory path so a superseded manager or cancellation can never delete
+  /// another manager's active/paused `.part` file (M5).
+  static final Map<String, int> _partOwnersByDir = {};
+  static int _nextPartOwnerGen = 0;
+
+  /// Isolate-wide set of canonical paths for active private staging files so
+  /// startup/delete orphan reclamation never touches a live copy (M11).
+  static final Set<String> _activeStagingPaths = {};
 
   static Future<void> _defaultUnlinkFile(File file) async {
     await file.delete();
+  }
+
+  static Future<RandomAccessFile> _defaultOpenSourceFile(File file) =>
+      file.open(mode: FileMode.read);
+
+  static String _canonicalDirectoryKey(String dirPath) {
+    final normalizedAbs = Uri.file(Directory(dirPath).absolute.path)
+        .normalizePath()
+        .toFilePath();
+    final resolved = _resolveWithExistingAncestor(normalizedAbs);
+    var canonical = Uri.file(resolved).normalizePath().toFilePath();
+    final sep = Platform.pathSeparator;
+    while (canonical.length > 1 &&
+        (canonical.endsWith(sep) || canonical.endsWith('/'))) {
+      canonical = canonical.substring(0, canonical.length - 1);
+    }
+    return canonical;
+  }
+
+  static String _resolveWithExistingAncestor(String normalizedAbsPath) {
+    var current = Directory(normalizedAbsPath);
+    final tail = <String>[];
+    final sep = Platform.pathSeparator;
+    while (true) {
+      try {
+        if (current.existsSync()) {
+          var base = current.resolveSymbolicLinksSync();
+          for (final segment in tail.reversed) {
+            if (segment.isEmpty) continue;
+            base = base.endsWith(sep) ? '$base$segment' : '$base$sep$segment';
+          }
+          return base;
+        }
+      } catch (_) {
+        return normalizedAbsPath;
+      }
+      final parent = current.parent;
+      if (parent.path == current.path) {
+        return normalizedAbsPath;
+      }
+      var trimmed = current.path;
+      while (trimmed.length > 1 &&
+          (trimmed.endsWith(sep) || trimmed.endsWith('/'))) {
+        trimmed = trimmed.substring(0, trimmed.length - 1);
+      }
+      final lastSep = trimmed.lastIndexOf(sep);
+      if (lastSep < 0) return normalizedAbsPath;
+      tail.add(trimmed.substring(lastSep + 1));
+      current = parent;
+    }
+  }
+
+  static String _canonicalFilePath(String filePath) {
+    final normalizedAbs = Uri.file(File(filePath).absolute.path)
+        .normalizePath()
+        .toFilePath();
+    final sep = Platform.pathSeparator;
+    final lastSep = normalizedAbs.lastIndexOf(sep);
+    if (lastSep < 0) return normalizedAbs;
+    final parentKey = _canonicalDirectoryKey(
+      normalizedAbs.substring(0, lastSep == 0 ? 1 : lastSep),
+    );
+    final name = normalizedAbs.substring(lastSep + 1);
+    return parentKey.endsWith(sep) ? '$parentKey$name' : '$parentKey$sep$name';
   }
 
   static Dio _createDefaultDio() => Dio(
@@ -612,11 +697,13 @@ class TallyModelManager extends ValueNotifier<TallyModelState> {
   final TallyBackupExcluder _backupExcluder;
   final TallyDeviceSupportChecker _deviceSupportChecker;
   final TallyPartFileWriterFactory _partFileWriterFactory;
+  final TallySourceFileOpener _sourceFileOpener;
   final TallyGgufVerifier _verifier;
   final TallyFileUnlinker _fileUnlinker;
   final Duration progressThrottle;
   final DateTime Function() _clock;
   final List<TallyBeforeDeleteHook> _beforeDeleteHooks = [];
+  final Map<String, int> _ownedPartGenByDir = {};
 
   /// Strict single-writer mutex state. [_activeOp] and [_activeOpFuture] are
   /// ALWAYS published together synchronously via [_startExclusiveOp] BEFORE
@@ -673,12 +760,13 @@ class TallyModelManager extends ValueNotifier<TallyModelState> {
     }();
   }
 
-  /// Acquires the process-wide FIFO lock for canonical directory [dirPath] (M5).
+  /// Acquires the isolate-wide FIFO lock for the canonical physical directory
+  /// corresponding to [dirPath] (M5).
   Future<T> _withDirectoryLock<T>(
     String dirPath,
     Future<T> Function() action,
   ) async {
-    final key = File(dirPath).absolute.path;
+    final key = _canonicalDirectoryKey(dirPath);
     final previous = _directoryLocks[key] ?? Future<void>.value();
     final release = Completer<void>();
     final chained = previous.whenComplete(() => release.future);
@@ -696,6 +784,76 @@ class TallyModelManager extends ValueNotifier<TallyModelState> {
       }
       if (identical(_directoryLocks[key], chained)) {
         _directoryLocks.remove(key);
+      }
+    }
+  }
+
+  int _claimPartOwnership(String dirKey) {
+    final gen = ++_nextPartOwnerGen;
+    _partOwnersByDir[dirKey] = gen;
+    _ownedPartGenByDir[dirKey] = gen;
+    return gen;
+  }
+
+  void _releasePartOwnership(String dirKey, {int? expectedGen}) {
+    final currentOwner = _partOwnersByDir[dirKey];
+    if (expectedGen != null) {
+      if (currentOwner == expectedGen) {
+        _partOwnersByDir.remove(dirKey);
+      }
+      if (_ownedPartGenByDir[dirKey] == expectedGen) {
+        _ownedPartGenByDir.remove(dirKey);
+      }
+      return;
+    }
+    if (currentOwner == null || currentOwner == _ownedPartGenByDir[dirKey]) {
+      _partOwnersByDir.remove(dirKey);
+    }
+    _ownedPartGenByDir.remove(dirKey);
+  }
+
+  bool _canDeletePart(String dirKey, {int? expectedGen}) {
+    final currentOwner = _partOwnersByDir[dirKey];
+    if (expectedGen != null) {
+      return currentOwner == null || currentOwner == expectedGen;
+    }
+    if (currentOwner == null) return true;
+    return _ownedPartGenByDir[dirKey] == currentOwner;
+  }
+
+  Future<void> _deleteOwnedPartBestEffort(
+    String dirKey,
+    File partFile, {
+    int? expectedGen,
+  }) async {
+    if (!_canDeletePart(dirKey, expectedGen: expectedGen)) return;
+    await _safeDeleteBestEffort(partFile);
+    _releasePartOwnership(dirKey, expectedGen: expectedGen);
+  }
+
+  /// Reclaims unowned `<fileName>.staging.*` files left behind by interrupted
+  /// imports for this model spec inside [modelDir]. Must be called while
+  /// holding [_withDirectoryLock] (M11).
+  Future<void> _reclaimOrphanStagingFiles(
+    Directory modelDir, {
+    bool failOnError = false,
+  }) async {
+    if (!await modelDir.exists()) return;
+    final prefix = '${value.spec.fileName}.staging.';
+    final sep = Platform.pathSeparator;
+    await for (final entity in modelDir.list(followLinks: false)) {
+      if (entity is! File) continue;
+      final path = entity.path;
+      final lastSep = path.lastIndexOf(sep);
+      final name = lastSep >= 0 ? path.substring(lastSep + 1) : path;
+      if (!name.startsWith(prefix)) continue;
+      if (_activeStagingPaths.contains(_canonicalFilePath(path))) continue;
+      if (failOnError) {
+        await _fileUnlinker(entity);
+      } else {
+        try {
+          await _fileUnlinker(entity);
+        } catch (_) {}
       }
     }
   }
@@ -809,6 +967,12 @@ class TallyModelManager extends ValueNotifier<TallyModelState> {
 
       await _withDirectoryLock<void>(modelDir.path, () async {
         if (_isOpStale(token)) return;
+        final dirKey = _canonicalDirectoryKey(modelDir.path);
+        // M11: Reclaim any orphan staging files left by interrupted imports
+        // for this model while holding the directory lock.
+        await _reclaimOrphanStagingFiles(modelDir);
+        if (_isOpStale(token)) return;
+
         final spec = value.spec;
         final finalFile = _finalFileIn(modelDir);
 
@@ -825,6 +989,9 @@ class TallyModelManager extends ValueNotifier<TallyModelState> {
             );
             if (_isOpStale(token)) return;
             if (!removed) {
+              // M7: Reset _initialized so plain initialize() can retry once
+              // storage permissions recover.
+              _initialized = false;
               // H2: Never preserve an unverified/corrupt path in installedFilePath.
               _emitIfCurrent(
                 token,
@@ -883,6 +1050,9 @@ class TallyModelManager extends ValueNotifier<TallyModelState> {
               if (removed) {
                 await _trySetVerifiedReceipt(null);
                 await _trySetInstalledSource(null);
+              } else {
+                // M7: Reset _initialized so plain initialize() can retry cleanup.
+                _initialized = false;
               }
               if (_isOpStale(token)) return;
               _emitIfCurrent(
@@ -943,6 +1113,7 @@ class TallyModelManager extends ValueNotifier<TallyModelState> {
             );
             if (_isOpStale(token)) return;
             if (!excluded) {
+              _initialized = false;
               _hasVerifiedPendingBackupExclusion = true;
               _emitIfCurrent(
                 token,
@@ -981,6 +1152,7 @@ class TallyModelManager extends ValueNotifier<TallyModelState> {
           final partLen = await partFile.length();
           if (_isOpStale(token)) return;
           if (partLen > 0 && partLen < spec.expectedBytes) {
+            _claimPartOwnership(dirKey);
             _hasVerifiedPendingBackupExclusion = false;
             _emitIfCurrent(
               token,
@@ -996,7 +1168,7 @@ class TallyModelManager extends ValueNotifier<TallyModelState> {
             );
             return;
           }
-          await _safeDeleteBestEffort(partFile);
+          await _deleteOwnedPartBestEffort(dirKey, partFile);
         }
 
         _hasVerifiedPendingBackupExclusion = false;
@@ -1300,9 +1472,15 @@ class TallyModelManager extends ValueNotifier<TallyModelState> {
     }
   }
 
-  /// Cancels any active/paused download (or in-flight import) and deletes `.part`.
+  /// Cancels any active/paused download (or in-flight import) and deletes any
+  /// owned `.part` file without racing another manager on the same directory.
   ///
-  /// Never leaves an installed `.gguf` on disk while reporting `notDownloaded` (M6).
+  /// When an active download/import is running, cancellation is consumed by
+  /// that operation BEFORE it releases the directory lock (M5/M6): pre-commit
+  /// cancellations restore an operable state (never leaving the UI stuck in
+  /// `downloading`/`verifying`), while post-commit cancellations roll back via
+  /// unified safe deletion and never overwrite a rollback/directory error with
+  /// `notDownloaded`.
   Future<void> cancelAndDiscard() async {
     if (_disposed) return;
     if (_activeOp == _TallyOpKind.downloading ||
@@ -1315,66 +1493,169 @@ class TallyModelManager extends ValueNotifier<TallyModelState> {
       if (active != null) {
         await active;
       }
+      // M5/M6: Active operation cleaned up inside its existing directory lock
+      // and emitted its exact terminal state (or rollback error). Never queue
+      // a second directory lock acquisition or overwrite that terminal state.
+      return;
     }
     if (_disposed || _activeOp != _TallyOpKind.none || _pendingDeletes > 0) {
       return;
     }
 
     await _startExclusiveOp<void>(_TallyOpKind.deleting, (int token) async {
-      Directory? dir;
+      Directory dir;
       try {
         dir = await _resolveModelDirectory(create: false);
-      } catch (_) {
-        // Best-effort cleanup when directory is unavailable.
+      } catch (e) {
+        // M6: Never infer the official file is absent when directory lookup fails.
+        if (value.stage != TallyModelStage.ready &&
+            value.stage != TallyModelStage.unsupported) {
+          _hasVerifiedPendingBackupExclusion = false;
+          _emitIfCurrent(
+            token,
+            value.copyWith(
+              stage: TallyModelStage.error,
+              bytesPerSecond: 0.0,
+              installedFilePath: null,
+              errorKind: TallyModelErrorKind.storageError,
+              errorDetail: e.toString(),
+            ),
+          );
+        }
+        return;
       }
       if (_isOpStale(token)) return;
-      if (dir != null) {
-        final targetDir = dir;
-        await _withDirectoryLock<void>(targetDir.path, () async {
+      final dirKey = _canonicalDirectoryKey(dir.path);
+      await _withDirectoryLock<void>(dir.path, () async {
+        if (_isOpStale(token)) return;
+        await _deleteOwnedPartBestEffort(dirKey, _partFileIn(dir));
+        bool officialExists;
+        try {
+          officialExists = await _finalFileIn(dir).exists();
+        } catch (e) {
           if (_isOpStale(token)) return;
-          await _safeDeleteBestEffort(_partFileIn(targetDir));
-          // M6: Never emit notDownloaded if a committed official .gguf still
-          // exists on disk.
-          final officialExists = await _finalFileIn(targetDir).exists();
-          if (_isOpStale(token)) return;
-          if (!officialExists &&
-              value.stage != TallyModelStage.ready &&
+          if (value.stage != TallyModelStage.ready &&
               value.stage != TallyModelStage.unsupported) {
             _hasVerifiedPendingBackupExclusion = false;
             _emitIfCurrent(
               token,
               value.copyWith(
-                stage: TallyModelStage.notDownloaded,
-                downloadedBytes: 0,
+                stage: TallyModelStage.error,
                 bytesPerSecond: 0.0,
                 installedFilePath: null,
-                errorKind: null,
-                errorDetail: null,
+                errorKind: TallyModelErrorKind.storageError,
+                errorDetail: e.toString(),
               ),
             );
           }
-        });
-        return;
-      }
-      if (value.stage != TallyModelStage.ready &&
-          value.stage != TallyModelStage.unsupported) {
-        _hasVerifiedPendingBackupExclusion = false;
-        _emitIfCurrent(
-          token,
-          value.copyWith(
-            stage: TallyModelStage.notDownloaded,
-            downloadedBytes: 0,
-            bytesPerSecond: 0.0,
-            installedFilePath: null,
-            errorKind: null,
-            errorDetail: null,
-          ),
-        );
-      }
+          return;
+        }
+        if (_isOpStale(token)) return;
+        if (!officialExists &&
+            value.stage != TallyModelStage.ready &&
+            value.stage != TallyModelStage.unsupported) {
+          _hasVerifiedPendingBackupExclusion = false;
+          _emitIfCurrent(
+            token,
+            value.copyWith(
+              stage: TallyModelStage.notDownloaded,
+              downloadedBytes: 0,
+              bytesPerSecond: 0.0,
+              installedFilePath: null,
+              errorKind: null,
+              errorDetail: null,
+            ),
+          );
+        }
+      });
     });
   }
 
+  Future<void> _emitCancelledDownloadState({
+    required Directory modelDir,
+    required TallyModelState preOpState,
+    required bool preOpHasVerifiedPendingBackup,
+  }) async {
+    if (_disposed || _pendingDeletes > 0) return;
+    bool officialExists;
+    try {
+      officialExists = await _finalFileIn(modelDir).exists();
+    } catch (e) {
+      _hasVerifiedPendingBackupExclusion = false;
+      _emit(
+        value.copyWith(
+          stage: TallyModelStage.error,
+          downloadedBytes: 0,
+          bytesPerSecond: 0.0,
+          installedFilePath: null,
+          errorKind: TallyModelErrorKind.storageError,
+          errorDetail: e.toString(),
+        ),
+      );
+      return;
+    }
+    if (_disposed || _pendingDeletes > 0) return;
+    if (officialExists) {
+      if (preOpState.stage == TallyModelStage.ready) {
+        _hasVerifiedPendingBackupExclusion = preOpHasVerifiedPendingBackup;
+        _emit(
+          preOpState.copyWith(
+            bytesPerSecond: 0.0,
+            preferences: value.preferences,
+          ),
+        );
+      } else if (preOpState.stage == TallyModelStage.error) {
+        _hasVerifiedPendingBackupExclusion = preOpHasVerifiedPendingBackup;
+        _emit(
+          preOpState.copyWith(
+            downloadedBytes: 0,
+            bytesPerSecond: 0.0,
+            preferences: value.preferences,
+          ),
+        );
+      } else {
+        _hasVerifiedPendingBackupExclusion = false;
+        _emit(
+          value.copyWith(
+            stage: TallyModelStage.error,
+            downloadedBytes: 0,
+            bytesPerSecond: 0.0,
+            installedFilePath: null,
+            errorKind: TallyModelErrorKind.storageError,
+            errorDetail: 'Existing model file prevents discarding state',
+          ),
+        );
+      }
+      return;
+    }
+
+    _hasVerifiedPendingBackupExclusion = false;
+    _emit(
+      value.copyWith(
+        stage: TallyModelStage.notDownloaded,
+        downloadedBytes: 0,
+        bytesPerSecond: 0.0,
+        installedFilePath: null,
+        errorKind: null,
+        errorDetail: null,
+      ),
+    );
+  }
+
+  void _emitCancelledImportState({
+    required TallyModelState preOpState,
+    required bool preOpHasVerifiedPendingBackup,
+  }) {
+    if (_disposed || _pendingDeletes > 0) return;
+    _hasVerifiedPendingBackupExclusion = preOpHasVerifiedPendingBackup;
+    _emit(
+      preOpState.copyWith(bytesPerSecond: 0.0, preferences: value.preferences),
+    );
+  }
+
   Future<void> _runDownload(int token) async {
+    final preOpState = value;
+    final preOpHasVerifiedPendingBackup = _hasVerifiedPendingBackupExclusion;
     final spec = value.spec;
     final prefs = value.preferences;
     final url = spec.resolveUrl(prefs.sourceMode, customUrl: prefs.customUrl);
@@ -1397,9 +1678,9 @@ class TallyModelManager extends ValueNotifier<TallyModelState> {
     try {
       modelDir = await _resolveModelDirectory(create: true);
     } catch (e) {
+      if (_disposed || _pendingDeletes > 0) return;
       _hasVerifiedPendingBackupExclusion = false;
-      _emitIfCurrent(
-        token,
+      _emit(
         value.copyWith(
           stage: TallyModelStage.error,
           bytesPerSecond: 0.0,
@@ -1410,29 +1691,66 @@ class TallyModelManager extends ValueNotifier<TallyModelState> {
       );
       return;
     }
-    if (_isOpStale(token) || _cancelling || _pausing) return;
+    if (_disposed || _pendingDeletes > 0 || _pausing) return;
 
     await _withDirectoryLock<void>(modelDir.path, () async {
-      if (_isOpStale(token) || _cancelling || _pausing) return;
+      final dirKey = _canonicalDirectoryKey(modelDir.path);
+      if (_isOpStale(token) || _cancelling) {
+        await _deleteOwnedPartBestEffort(dirKey, _partFileIn(modelDir));
+        await _emitCancelledDownloadState(
+          modelDir: modelDir,
+          preOpState: preOpState,
+          preOpHasVerifiedPendingBackup: preOpHasVerifiedPendingBackup,
+        );
+        return;
+      }
+      if (_pausing) return;
       await _runDownloadLocked(
         token: token,
+        dirKey: dirKey,
         modelDir: modelDir,
         spec: spec,
         prefs: prefs,
         url: url,
+        preOpState: preOpState,
+        preOpHasVerifiedPendingBackup: preOpHasVerifiedPendingBackup,
       );
     });
   }
 
   Future<void> _runDownloadLocked({
     required int token,
+    required String dirKey,
     required Directory modelDir,
     required TallyModelSpec spec,
     required TallyModelPreferences prefs,
     required String url,
+    required TallyModelState preOpState,
+    required bool preOpHasVerifiedPendingBackup,
   }) async {
+    final partFile = _partFileIn(modelDir);
+    final finalFile = _finalFileIn(modelDir);
+    int? claimedPartOwnerGen;
+
+    Future<void> finishCancelledBeforeCommit() async {
+      await _deleteOwnedPartBestEffort(
+        dirKey,
+        partFile,
+        expectedGen: claimedPartOwnerGen,
+      );
+      await _emitCancelledDownloadState(
+        modelDir: modelDir,
+        preOpState: preOpState,
+        preOpHasVerifiedPendingBackup: preOpHasVerifiedPendingBackup,
+      );
+    }
+
     final dirExcluded = await _ensureExcludedFromBackup(modelDir.path);
-    if (_isOpStale(token) || _cancelling || _pausing) return;
+    if (_isOpStale(token) || _cancelling) {
+      await finishCancelledBeforeCommit();
+      return;
+    }
+    if (_pausing) return;
     if (!dirExcluded) {
       // H2: Pre-download directory exclusion failure is NOT a verified model
       // pending backup retry; explicitly clear installedFilePath.
@@ -1450,13 +1768,16 @@ class TallyModelManager extends ValueNotifier<TallyModelState> {
       return;
     }
 
-    final partFile = _partFileIn(modelDir);
-    final finalFile = _finalFileIn(modelDir);
+    claimedPartOwnerGen = _claimPartOwnership(dirKey);
 
     var existingBytes = 0;
     if (await partFile.exists()) {
       final len = await partFile.length();
-      if (_isOpStale(token) || _cancelling || _pausing) return;
+      if (_isOpStale(token) || _cancelling) {
+        await finishCancelledBeforeCommit();
+        return;
+      }
+      if (_pausing) return;
       if (len > 0 && len < spec.expectedBytes) {
         existingBytes = len;
       } else {
@@ -1481,17 +1802,7 @@ class TallyModelManager extends ValueNotifier<TallyModelState> {
 
     while (true) {
       if (_isOpStale(token) || _cancelling) {
-        await _safeDeleteBestEffort(partFile);
-        _emitIfCurrent(
-          token,
-          value.copyWith(
-            stage: TallyModelStage.notDownloaded,
-            downloadedBytes: 0,
-            bytesPerSecond: 0.0,
-            errorKind: null,
-            errorDetail: null,
-          ),
-        );
+        await finishCancelledBeforeCommit();
         return;
       }
       if (_pausing) {
@@ -1575,17 +1886,7 @@ class TallyModelManager extends ValueNotifier<TallyModelState> {
           _cancelRequest(cancelToken, 'http_416');
           await _cancelStreamQuietly(responseBody.stream);
           if (_isOpStale(token) || _cancelling) {
-            await _safeDeleteBestEffort(partFile);
-            _emitIfCurrent(
-              token,
-              value.copyWith(
-                stage: TallyModelStage.notDownloaded,
-                downloadedBytes: 0,
-                bytesPerSecond: 0.0,
-                errorKind: null,
-                errorDetail: null,
-              ),
-            );
+            await finishCancelledBeforeCommit();
             return;
           }
           if (_pausing) {
@@ -1641,7 +1942,11 @@ class TallyModelManager extends ValueNotifier<TallyModelState> {
           if (parsedRange == null || parsedRange.start != existingBytes) {
             _cancelRequest(cancelToken, 'invalid_content_range');
             await _cancelStreamQuietly(responseBody.stream);
-            await _safeDeleteBestEffort(partFile);
+            await _deleteOwnedPartBestEffort(
+              dirKey,
+              partFile,
+              expectedGen: claimedPartOwnerGen,
+            );
             _emitIfCurrent(
               token,
               value.copyWith(
@@ -1658,7 +1963,11 @@ class TallyModelManager extends ValueNotifier<TallyModelState> {
               parsedRange.total! > spec.expectedBytes) {
             _cancelRequest(cancelToken, 'content_range_too_large');
             await _cancelStreamQuietly(responseBody.stream);
-            await _safeDeleteBestEffort(partFile);
+            await _deleteOwnedPartBestEffort(
+              dirKey,
+              partFile,
+              expectedGen: claimedPartOwnerGen,
+            );
             _emitIfCurrent(
               token,
               value.copyWith(
@@ -1684,7 +1993,11 @@ class TallyModelManager extends ValueNotifier<TallyModelState> {
           if (announcedLength != null && announcedLength > spec.expectedBytes) {
             _cancelRequest(cancelToken, 'content_length_too_large');
             await _cancelStreamQuietly(responseBody.stream);
-            await _safeDeleteBestEffort(partFile);
+            await _deleteOwnedPartBestEffort(
+              dirKey,
+              partFile,
+              expectedGen: claimedPartOwnerGen,
+            );
             _emitIfCurrent(
               token,
               value.copyWith(
@@ -1897,17 +2210,7 @@ class TallyModelManager extends ValueNotifier<TallyModelState> {
         }
 
         if (_cancelling || _isOpStale(token)) {
-          await _safeDeleteBestEffort(partFile);
-          _emitIfCurrent(
-            token,
-            value.copyWith(
-              stage: TallyModelStage.notDownloaded,
-              downloadedBytes: 0,
-              bytesPerSecond: 0.0,
-              errorKind: null,
-              errorDetail: null,
-            ),
-          );
+          await finishCancelledBeforeCommit();
           return;
         }
 
@@ -1951,12 +2254,16 @@ class TallyModelManager extends ValueNotifier<TallyModelState> {
         );
 
         if (_isOpStale(token) || _cancelling) {
-          await _safeDeleteBestEffort(partFile);
+          await finishCancelledBeforeCommit();
           return;
         }
 
         if (!verification.ok) {
-          await _safeDeleteBestEffort(partFile);
+          await _deleteOwnedPartBestEffort(
+            dirKey,
+            partFile,
+            expectedGen: claimedPartOwnerGen,
+          );
           _emitIfCurrent(
             token,
             value.copyWith(
@@ -1977,11 +2284,12 @@ class TallyModelManager extends ValueNotifier<TallyModelState> {
           await _runBeforeDeleteHooks();
         }
         if (_isOpStale(token) || _cancelling) {
-          await _safeDeleteBestEffort(partFile);
+          await finishCancelledBeforeCommit();
           return;
         }
 
         await partFile.rename(finalFile.path);
+        _releasePartOwnership(dirKey, expectedGen: claimedPartOwnerGen);
 
         final installedSource = TallyInstalledSource.fromDownloadSource(
           prefs.sourceMode,
@@ -2004,6 +2312,10 @@ class TallyModelManager extends ValueNotifier<TallyModelState> {
           } catch (_) {}
         }
         await _safeCloseWriterQuietly(writer);
+        if (_cancelling || _isOpStale(token)) {
+          await finishCancelledBeforeCommit();
+          return;
+        }
         final persistedLen = await partFile.exists()
             ? await partFile.length()
             : 0;
@@ -2034,7 +2346,11 @@ class TallyModelManager extends ValueNotifier<TallyModelState> {
         await _safeCloseWriterQuietly(writer);
 
         if (abortedTooLarge) {
-          await _safeDeleteBestEffort(partFile);
+          await _deleteOwnedPartBestEffort(
+            dirKey,
+            partFile,
+            expectedGen: claimedPartOwnerGen,
+          );
           _emitIfCurrent(
             token,
             value.copyWith(
@@ -2049,17 +2365,7 @@ class TallyModelManager extends ValueNotifier<TallyModelState> {
         }
 
         if (_cancelling || _isOpStale(token)) {
-          await _safeDeleteBestEffort(partFile);
-          _emitIfCurrent(
-            token,
-            value.copyWith(
-              stage: TallyModelStage.notDownloaded,
-              downloadedBytes: 0,
-              bytesPerSecond: 0.0,
-              errorKind: null,
-              errorDetail: null,
-            ),
-          );
+          await finishCancelledBeforeCommit();
           return;
         }
 
@@ -2111,7 +2417,11 @@ class TallyModelManager extends ValueNotifier<TallyModelState> {
         await _safeCloseWriterQuietly(writer);
 
         if (abortedTooLarge) {
-          await _safeDeleteBestEffort(partFile);
+          await _deleteOwnedPartBestEffort(
+            dirKey,
+            partFile,
+            expectedGen: claimedPartOwnerGen,
+          );
           _emitIfCurrent(
             token,
             value.copyWith(
@@ -2125,17 +2435,7 @@ class TallyModelManager extends ValueNotifier<TallyModelState> {
           return;
         }
         if (_cancelling || _isOpStale(token)) {
-          await _safeDeleteBestEffort(partFile);
-          _emitIfCurrent(
-            token,
-            value.copyWith(
-              stage: TallyModelStage.notDownloaded,
-              downloadedBytes: 0,
-              bytesPerSecond: 0.0,
-              errorKind: null,
-              errorDetail: null,
-            ),
-          );
+          await finishCancelledBeforeCommit();
           return;
         }
         if (_pausing) {
@@ -2203,11 +2503,20 @@ class TallyModelManager extends ValueNotifier<TallyModelState> {
   }
 
   Future<void> _runImport(int token) async {
+    final preOpState = value;
+    final preOpHasVerifiedPendingBackup = _hasVerifiedPendingBackupExclusion;
     final spec = value.spec;
     TallyPickedFile? picked;
     try {
       picked = await _filePicker.pickGgufFile(maxBytes: spec.expectedBytes);
     } on TallyStorageException catch (e) {
+      if (_isOpStale(token) || _cancelling) {
+        _emitCancelledImportState(
+          preOpState: preOpState,
+          preOpHasVerifiedPendingBackup: preOpHasVerifiedPendingBackup,
+        );
+        return;
+      }
       _emitIfCurrent(
         token,
         value.copyWith(
@@ -2221,6 +2530,13 @@ class TallyModelManager extends ValueNotifier<TallyModelState> {
       );
       return;
     } catch (e) {
+      if (_isOpStale(token) || _cancelling) {
+        _emitCancelledImportState(
+          preOpState: preOpState,
+          preOpHasVerifiedPendingBackup: preOpHasVerifiedPendingBackup,
+        );
+        return;
+      }
       _emitIfCurrent(
         token,
         value.copyWith(
@@ -2236,16 +2552,20 @@ class TallyModelManager extends ValueNotifier<TallyModelState> {
     if (picked == null) return;
 
     final pickedFile = File(picked.path);
-    File? stagingFile;
+    var committed = false;
     try {
       // M4: Check disposed/stale INSIDE try/finally so a late picker result
       // always deletes its temporary staging copy before returning.
       if (_isOpStale(token) || _cancelling) {
+        _emitCancelledImportState(
+          preOpState: preOpState,
+          preOpHasVerifiedPendingBackup: preOpHasVerifiedPendingBackup,
+        );
         return;
       }
 
-      final previousStage = value.stage;
-      final previousBytes = value.downloadedBytes;
+      final previousStage = preOpState.stage;
+      final previousBytes = preOpState.downloadedBytes;
       _emitIfCurrent(
         token,
         value.copyWith(
@@ -2257,93 +2577,179 @@ class TallyModelManager extends ValueNotifier<TallyModelState> {
       );
 
       final modelDir = await _resolveModelDirectory(create: true);
-      if (_isOpStale(token) || _cancelling) return;
+      if (_isOpStale(token) || _cancelling) {
+        _emitCancelledImportState(
+          preOpState: preOpState,
+          preOpHasVerifiedPendingBackup: preOpHasVerifiedPendingBackup,
+        );
+        return;
+      }
 
       await _withDirectoryLock<void>(modelDir.path, () async {
-        if (_isOpStale(token) || _cancelling) return;
+        if (_isOpStale(token) || _cancelling) {
+          _emitCancelledImportState(
+            preOpState: preOpState,
+            preOpHasVerifiedPendingBackup: preOpHasVerifiedPendingBackup,
+          );
+          return;
+        }
+
+        // M11: Enforce iCloud backup exclusion on modelDir BEFORE creating any
+        // 271.5 MiB private staging file inside Application Support.
+        final dirExcluded = await _ensureExcludedFromBackup(modelDir.path);
+        if (_isOpStale(token) || _cancelling) {
+          _emitCancelledImportState(
+            preOpState: preOpState,
+            preOpHasVerifiedPendingBackup: preOpHasVerifiedPendingBackup,
+          );
+          return;
+        }
+        if (!dirExcluded) {
+          _hasVerifiedPendingBackupExclusion = false;
+          _emitIfCurrent(
+            token,
+            value.copyWith(
+              stage: TallyModelStage.error,
+              bytesPerSecond: 0.0,
+              installedFilePath: null,
+              errorKind: TallyModelErrorKind.backupExclusionFailed,
+              errorDetail: null,
+            ),
+          );
+          return;
+        }
+
+        final dirKey = _canonicalDirectoryKey(modelDir.path);
         final finalFile = _finalFileIn(modelDir);
-        stagingFile = _privateStagingFileIn(modelDir, token);
+        File? stagingFile = _privateStagingFileIn(modelDir, token);
+        final stagingPathKey = _canonicalFilePath(stagingFile.path);
+        _activeStagingPaths.add(stagingPathKey);
 
-        // M3: Copy boundedly into an operation-private staging file inside
-        // modelDir and close it completely BEFORE computing SHA-256 so the
-        // source file cannot be mutated between verification and install.
         try {
-          await _copyFileBounded(
-            source: pickedFile,
-            destination: stagingFile!,
-            maxBytes: spec.expectedBytes,
+          // M3: Copy boundedly into an operation-private staging file inside
+          // modelDir and close it completely BEFORE computing SHA-256 so the
+          // source file cannot be mutated between verification and install.
+          try {
+            await _copyFileBounded(
+              source: pickedFile,
+              destination: stagingFile,
+              maxBytes: spec.expectedBytes,
+              token: token,
+            );
+          } on _OperationCancelledException {
+            _emitCancelledImportState(
+              preOpState: preOpState,
+              preOpHasVerifiedPendingBackup: preOpHasVerifiedPendingBackup,
+            );
+            return;
+          } on _FileSizeExceededException {
+            _emitIfCurrent(
+              token,
+              value.copyWith(
+                stage: TallyModelStage.error,
+                downloadedBytes: previousStage == TallyModelStage.paused
+                    ? previousBytes
+                    : 0,
+                bytesPerSecond: 0.0,
+                errorKind: TallyModelErrorKind.sizeMismatch,
+                errorDetail: null,
+              ),
+            );
+            return;
+          }
+
+          if (_isOpStale(token) || _cancelling) {
+            _emitCancelledImportState(
+              preOpState: preOpState,
+              preOpHasVerifiedPendingBackup: preOpHasVerifiedPendingBackup,
+            );
+            return;
+          }
+
+          final verification = await _verifier(
+            TallyGgufVerificationRequest(
+              path: stagingFile.path,
+              expectedBytes: spec.expectedBytes,
+              expectedSha256: spec.expectedSha256,
+            ),
+          );
+          if (_isOpStale(token) || _cancelling) {
+            _emitCancelledImportState(
+              preOpState: preOpState,
+              preOpHasVerifiedPendingBackup: preOpHasVerifiedPendingBackup,
+            );
+            return;
+          }
+
+          if (!verification.ok) {
+            _emitIfCurrent(
+              token,
+              value.copyWith(
+                stage: TallyModelStage.error,
+                downloadedBytes: previousStage == TallyModelStage.paused
+                    ? previousBytes
+                    : 0,
+                bytesPerSecond: 0.0,
+                errorKind:
+                    verification.errorKind ??
+                    TallyModelErrorKind.checksumMismatch,
+                errorDetail: null,
+              ),
+            );
+            return;
+          }
+
+          // Pre-commit check: run before-delete hooks if replacing an existing
+          // official file, then re-verify token before atomic same-volume rename.
+          if (await finalFile.exists()) {
+            await _runBeforeDeleteHooks();
+          }
+          if (_isOpStale(token) || _cancelling) {
+            _emitCancelledImportState(
+              preOpState: preOpState,
+              preOpHasVerifiedPendingBackup: preOpHasVerifiedPendingBackup,
+            );
+            return;
+          }
+
+          // Commit point: atomic rename inside modelDir.
+          await stagingFile.rename(finalFile.path);
+          committed = true;
+          stagingFile = null;
+          await _safeDeleteBestEffort(_partFileIn(modelDir));
+          _partOwnersByDir.remove(dirKey);
+          _ownedPartGenByDir.remove(dirKey);
+
+          await _finalizeCommittedModel(
             token: token,
+            modelDir: modelDir,
+            finalFile: finalFile,
+            spec: spec,
+            installedSource: TallyInstalledSource.localImport,
           );
-        } on _OperationCancelledException {
-          return;
-        } on _FileSizeExceededException {
-          _emitIfCurrent(
-            token,
-            value.copyWith(
-              stage: TallyModelStage.error,
-              downloadedBytes: previousStage == TallyModelStage.paused
-                  ? previousBytes
-                  : 0,
-              bytesPerSecond: 0.0,
-              errorKind: TallyModelErrorKind.sizeMismatch,
-              errorDetail: null,
-            ),
-          );
-          return;
+        } finally {
+          if (stagingFile != null) {
+            await _safeDeleteBestEffort(stagingFile);
+          }
+          _activeStagingPaths.remove(stagingPathKey);
         }
-
-        if (_isOpStale(token) || _cancelling) return;
-
-        final verification = await _verifier(
-          TallyGgufVerificationRequest(
-            path: stagingFile!.path,
-            expectedBytes: spec.expectedBytes,
-            expectedSha256: spec.expectedSha256,
-          ),
-        );
-        if (_isOpStale(token) || _cancelling) return;
-
-        if (!verification.ok) {
-          _emitIfCurrent(
-            token,
-            value.copyWith(
-              stage: TallyModelStage.error,
-              downloadedBytes: previousStage == TallyModelStage.paused
-                  ? previousBytes
-                  : 0,
-              bytesPerSecond: 0.0,
-              errorKind:
-                  verification.errorKind ??
-                  TallyModelErrorKind.checksumMismatch,
-              errorDetail: null,
-            ),
-          );
-          return;
-        }
-
-        // Pre-commit check: run before-delete hooks if replacing an existing
-        // official file, then re-verify token before atomic same-volume rename.
-        if (await finalFile.exists()) {
-          await _runBeforeDeleteHooks();
-        }
-        if (_isOpStale(token) || _cancelling) return;
-
-        // Commit point: atomic rename inside modelDir.
-        await stagingFile!.rename(finalFile.path);
-        stagingFile = null;
-        await _safeDeleteBestEffort(_partFileIn(modelDir));
-
-        await _finalizeCommittedModel(
-          token: token,
-          modelDir: modelDir,
-          finalFile: finalFile,
-          spec: spec,
-          installedSource: TallyInstalledSource.localImport,
-        );
       });
     } on _OperationCancelledException {
+      if (!committed) {
+        _emitCancelledImportState(
+          preOpState: preOpState,
+          preOpHasVerifiedPendingBackup: preOpHasVerifiedPendingBackup,
+        );
+      }
       return;
     } catch (e) {
+      if (!committed && (_isOpStale(token) || _cancelling)) {
+        _emitCancelledImportState(
+          preOpState: preOpState,
+          preOpHasVerifiedPendingBackup: preOpHasVerifiedPendingBackup,
+        );
+        return;
+      }
       _emitIfCurrent(
         token,
         value.copyWith(
@@ -2354,9 +2760,6 @@ class TallyModelManager extends ValueNotifier<TallyModelState> {
         ),
       );
     } finally {
-      if (stagingFile != null) {
-        await _safeDeleteBestEffort(stagingFile!);
-      }
       if (picked.isTemporaryCopy) {
         await _safeDeleteBestEffort(pickedFile);
       }
@@ -2375,16 +2778,18 @@ class TallyModelManager extends ValueNotifier<TallyModelState> {
     required TallyModelSpec spec,
     required TallyInstalledSource installedSource,
   }) async {
-    final installedStat = await finalFile.stat();
-    await _trySetVerifiedReceipt(
-      TallyVerifiedFileReceipt(
-        modelId: spec.id,
-        fileName: spec.fileName,
-        sizeBytes: spec.expectedBytes,
-        modifiedMillis: installedStat.modified.millisecondsSinceEpoch,
-        sha256: spec.expectedSha256,
-      ),
-    );
+    try {
+      final installedStat = await finalFile.stat();
+      await _trySetVerifiedReceipt(
+        TallyVerifiedFileReceipt(
+          modelId: spec.id,
+          fileName: spec.fileName,
+          sizeBytes: spec.expectedBytes,
+          modifiedMillis: installedStat.modified.millisecondsSinceEpoch,
+          sha256: spec.expectedSha256,
+        ),
+      );
+    } catch (_) {}
     await _trySetInstalledSource(installedSource);
 
     final excluded = await _ensureExcludedFromBackup(
@@ -2407,9 +2812,24 @@ class TallyModelManager extends ValueNotifier<TallyModelState> {
         ignoreStale: true,
       );
       if (rolledBack) {
-        await _trySetVerifiedReceipt(null);
-        await _trySetInstalledSource(null);
+        final receiptCleared = await _trySetVerifiedReceipt(null);
+        final sourceCleared = await _trySetInstalledSource(null);
         _hasVerifiedPendingBackupExclusion = false;
+        if (!receiptCleared || !sourceCleared) {
+          _emit(
+            value.copyWith(
+              stage: TallyModelStage.error,
+              downloadedBytes: 0,
+              bytesPerSecond: 0.0,
+              installedFilePath: null,
+              errorKind: TallyModelErrorKind.storageError,
+              errorDetail:
+                  'Rolled back model but failed to clear saved preferences',
+              preferences: value.preferences.copyWith(installedSource: null),
+            ),
+          );
+          return;
+        }
         _emit(
           value.copyWith(
             stage: TallyModelStage.notDownloaded,
@@ -2542,6 +2962,7 @@ class TallyModelManager extends ValueNotifier<TallyModelState> {
 
         return await _withDirectoryLock<bool>(dir.path, () async {
           if (_isOpStale(token)) return false;
+          final dirKey = _canonicalDirectoryKey(dir.path);
           final finalFile = _finalFileIn(dir);
           final partFile = _partFileIn(dir);
 
@@ -2588,6 +3009,28 @@ class TallyModelManager extends ValueNotifier<TallyModelState> {
               );
               return false;
             }
+          }
+          _partOwnersByDir.remove(dirKey);
+          _ownedPartGenByDir.remove(dirKey);
+
+          // M11: Reclaim any unowned orphan staging files left by interrupted
+          // imports so deleting the model truly frees all disk space.
+          try {
+            await _reclaimOrphanStagingFiles(dir, failOnError: true);
+          } catch (e) {
+            _hasVerifiedPendingBackupExclusion = false;
+            _emitIfCurrent(
+              token,
+              value.copyWith(
+                stage: TallyModelStage.error,
+                downloadedBytes: 0,
+                bytesPerSecond: 0.0,
+                installedFilePath: null,
+                errorKind: TallyModelErrorKind.storageError,
+                errorDetail: e.toString(),
+              ),
+            );
+            return false;
           }
 
           // M7: Files are gone from disk; if clearing persisted preferences
@@ -2692,7 +3135,7 @@ class TallyModelManager extends ValueNotifier<TallyModelState> {
     required int maxBytes,
     required int token,
   }) async {
-    final reader = await source.open(mode: FileMode.read);
+    final reader = await _sourceFileOpener(source);
     TallyPartFileWriter? writer;
     try {
       writer = await _partFileWriterFactory(destination, FileMode.write);
