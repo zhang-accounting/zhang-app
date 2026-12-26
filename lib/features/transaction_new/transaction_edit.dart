@@ -448,6 +448,7 @@ class EntryPrefill {
     required this.fit,
     required this.base,
     this.target,
+    this.sessionToken,
     this.datetime,
     this.payee = '',
     this.narration = '',
@@ -455,10 +456,15 @@ class EntryPrefill {
   });
 
   /// Edit of [target] (`PUT` to its id).
-  factory EntryPrefill.edit(EditTarget target, SimpleFit fit) => EntryPrefill(
+  factory EntryPrefill.edit(
+    EditTarget target,
+    SimpleFit fit, {
+    LedgerSessionToken? sessionToken,
+  }) => EntryPrefill(
     fit: fit,
     base: CreateTransactionRequest.fromJournal(target.tx),
     target: target,
+    sessionToken: sessionToken,
     datetime: target.tx.datetime,
     payee: target.tx.payee,
     narration: target.tx.narration ?? '',
@@ -466,9 +472,14 @@ class EntryPrefill {
   );
 
   /// Copy of [tx] as a new transaction dated "now".
-  factory EntryPrefill.copy(JournalTransaction tx, SimpleFit fit) => EntryPrefill(
+  factory EntryPrefill.copy(
+    JournalTransaction tx,
+    SimpleFit fit, {
+    LedgerSessionToken? sessionToken,
+  }) => EntryPrefill(
     fit: fit,
     base: copyBaseOf(tx),
+    sessionToken: sessionToken,
     payee: tx.payee,
     narration: tx.narration ?? '',
     tags: tx.tags,
@@ -481,6 +492,9 @@ class EntryPrefill {
 
   /// Transaction replaced on save; `null` = create.
   final EditTarget? target;
+
+  /// Originating ledger session token captured when this edit/copy was pushed.
+  final LedgerSessionToken? sessionToken;
 
   String? get editId => target?.id;
 

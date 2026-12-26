@@ -27,6 +27,12 @@ TallyInferenceBackend createDefaultNativeTallyBackend(
 ) {
   return NativeTallyBackend(
     configProvider: () {
+      if (modelManager.isModelAccessSuspended) {
+        throw const TallyNativeException(
+          TallyErrorCode.cancelled,
+          'Tally model file access is suspended during deletion or replacement',
+        );
+      }
       final path = modelManager.value.installedFilePath;
       if (path == null || path.isEmpty) {
         throw const TallyNativeException(
@@ -55,6 +61,13 @@ class TallyRuntime {
       onBeginDelete: _onBeginDelete,
       onEndDelete: _onEndDelete,
     );
+    // Synchronously inherit any already-active model deletion/replacement
+    // suspension so a runtime constructed mid-deletion never loads a stale
+    // model path from disk.
+    if (modelManager.isModelAccessSuspended && backend is TallyDeletionGate) {
+      (backend as TallyDeletionGate).setDeletionSuspended(true);
+      _heldDeleteGates++;
+    }
     if (attachLifecycle) {
       this.lifecycle.attach();
     }

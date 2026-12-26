@@ -40,6 +40,7 @@ import 'package:zhang_app/features/tally/tally_settings_section.dart';
 import 'package:zhang_app/features/tally/tally_smart_fill_bar.dart';
 import 'package:zhang_app/features/transaction_new/advanced_draft.dart';
 import 'package:zhang_app/features/transaction_new/advanced_entry_screen.dart';
+import 'package:zhang_app/features/transaction_new/entry_form.dart';
 import 'package:zhang_app/features/transaction_new/entry_mode.dart';
 import 'package:zhang_app/features/transaction_new/new_transaction_screen.dart';
 import 'package:zhang_app/features/transaction_new/transaction_edit.dart';
@@ -118,6 +119,15 @@ class _AlwaysSupportedChecker implements TallyDeviceSupportChecker {
   @override
   Future<TallyDeviceSupportResult> checkSupport() async =>
       const TallyDeviceSupportResult.supported();
+}
+
+class _StaticFilePicker implements TallyFilePicker {
+  _StaticFilePicker(this.picked);
+
+  final TallyPickedFile? picked;
+
+  @override
+  Future<TallyPickedFile?> pickGgufFile({int? maxBytes}) async => picked;
 }
 
 /// Custom [FakeTallyBackend] that can pause `warmUp` or `infer` on a
@@ -2441,13 +2451,16 @@ void main() {
             ),
           ],
         );
+        final tokenA = ProviderScope.containerOf(
+          tester.element(find.byType(FloatingActionButton)),
+        ).read(ledgerSessionTokenProvider);
         final fit = simpleFitFor(copiedTx, _syntheticAccounts)!;
-        final prefill = EntryPrefill.copy(copiedTx, fit);
+        final prefill = EntryPrefill.copy(copiedTx, fit, sessionToken: tokenA);
 
         unawaited(
           host.container
               .read(routerProvider)
-              .push(AppRoutes.newTransaction, extra: prefill),
+              .push(AppRoutes.newTransactionPrefilled, extra: prefill),
         );
         await tester.pumpAndSettle();
 
@@ -3397,5 +3410,750 @@ void main() {
         expect(find.byKey(const Key('tally.sentinel.banner')), findsOneWidget);
       },
     );
+
+    testWidgets(
+      '30. H2: simple copy & edit pre-first-frame ledger switch and missing sessionToken show zero A fields and send 0 requests to B',
+      (tester) async {
+        tester.view.physicalSize = const Size(1170, 2532);
+        tester.view.devicePixelRatio = 3.0;
+        addTearDown(tester.view.reset);
+
+        SharedPreferences.setMockInitialValues({});
+        final prefs = await SharedPreferences.getInstance();
+        final manager = _TestTallyModelManager(
+          prefs: prefs,
+          initialState: _notDownloadedState(),
+        );
+        addTearDown(manager.dispose);
+
+        const profileA = ServerProfile(
+          id: 'ledger-a',
+          name: 'Ledger A',
+          baseUrl: 'https://ledger-a.example.com',
+        );
+        const profileB = ServerProfile(
+          id: 'ledger-b',
+          name: 'Ledger B',
+          baseUrl: 'https://ledger-b.example.com',
+        );
+        final requestsToB = <String>[];
+        final adapter = FakeAdapter((options) {
+          if (options.uri.host == 'ledger-b.example.com') {
+            requestsToB.add('${options.method} ${options.uri.path}');
+          }
+          if (options.uri.path.endsWith('/api/info')) {
+            return jsonResponse({
+              'data': {
+                'title': options.uri.host == 'ledger-a.example.com'
+                    ? 'Ledger A'
+                    : 'Ledger B',
+                'version': '0.3.0',
+                'buildDate': '2026-10-15',
+                'format': 'zhang',
+              },
+            });
+          }
+          if (options.uri.path.endsWith('/api/transactions/preview')) {
+            return jsonResponse({
+              'data': fixtureData('transaction_preview.json'),
+            });
+          }
+          if (options.uri.path.contains('/api/transactions') &&
+              (options.method == 'POST' || options.method == 'PUT')) {
+            return jsonResponse({
+              'data': {'id': 'tx-100', 'version': 'v1'},
+            });
+          }
+          return jsonResponse({'data': {}});
+        });
+
+        final host = await pumpAppHost(
+          tester,
+          initial: const ProfilesState(
+            profiles: [profileA, profileB],
+            activeId: 'ledger-a',
+          ),
+          retry: zhangRetryPolicy,
+          overrides: [
+            sharedPreferencesProvider.overrideWithValue(prefs),
+            secretStoreProvider.overrideWithValue(InMemorySecretStore()),
+            appVersionProvider.overrideWith((ref) async => '1.1.0 (115)'),
+            journalRepositoryProvider.overrideWith((ref) {
+              final p = ref.watch(activeProfileProvider) ?? profileA;
+              final dio = ZhangApiClient.createDio(p)
+                ..httpClientAdapter = adapter;
+              return JournalRepository(ZhangApiClient(p, dio: dio));
+            }),
+            ledgerClockOffsetProvider.overrideWith(
+              (ref) async => Duration.zero,
+            ),
+            pickerAccountsProvider.overrideWith(
+              (ref) async => _syntheticAccounts,
+            ),
+            ledgerOptionsProvider.overrideWith(
+              (ref) async => const LedgerOptions({'operating_currency': 'CNY'}),
+            ),
+            commoditiesProvider.overrideWith(
+              (ref) async => {
+                'CNY': Commodity(
+                  name: 'CNY',
+                  precision: 2,
+                  prefix: '¥',
+                  totalAmount: Decimal.zero,
+                ),
+              },
+            ),
+            transactionHistoryProvider.overrideWith(_StubHistory.new),
+            forNewTransactionProvider.overrideWith(
+              (ref) async =>
+                  const ForNewTransaction(payees: [], accountNames: []),
+            ),
+            tallyModelManagerInstanceProvider.overrideWithValue(manager),
+          ],
+        );
+
+        final txA = JournalTransaction(
+          id: 'tx-ledger-a-1',
+          sequence: 1,
+          datetime: DateTime(2026, 12, 26, 10),
+          payee: 'Secret Ledger A Bakery',
+          narration: 'Croissant',
+          version: 'v-a1',
+          postings: [
+            JournalPosting(
+              account: 'Expenses:Food:Coffee',
+              unit: Amount(Decimal.parse('32'), 'CNY'),
+              inferredUnit: Amount(Decimal.parse('32'), 'CNY'),
+              accountBefore: Amount(Decimal.zero, 'CNY'),
+              accountAfter: Amount(Decimal.parse('32'), 'CNY'),
+            ),
+            JournalPosting(
+              account: 'Assets:WeChat',
+              unit: Amount(Decimal.parse('-32'), 'CNY'),
+              inferredUnit: Amount(Decimal.parse('-32'), 'CNY'),
+              accountBefore: Amount(Decimal.parse('500'), 'CNY'),
+              accountAfter: Amount(Decimal.parse('468'), 'CNY'),
+            ),
+          ],
+        );
+        final fitA = simpleFitFor(txA, _syntheticAccounts)!;
+
+        // 1. Simple copy: push under Ledger A, then switch to Ledger B BEFORE
+        // the first pump.
+        final tokenA = ProviderScope.containerOf(
+          tester.element(find.byType(FloatingActionButton)),
+        ).read(ledgerSessionTokenProvider);
+        final router = host.container.read(routerProvider);
+        unawaited(
+          router.push(
+            AppRoutes.newTransactionPrefilled,
+            extra: EntryPrefill.copy(txA, fitA, sessionToken: tokenA),
+          ),
+        );
+        await host.container
+            .read(profilesProvider.notifier)
+            .activate('ledger-b');
+        expect(tokenA.isActive, isFalse);
+        await tester.pumpAndSettle();
+
+        expect(find.byType(NewTransactionScreen), findsNothing);
+        expect(find.text('Secret Ledger A Bakery'), findsNothing);
+
+        // 2. Simple edit via GoRouter AND direct MaterialPageRoute with revoked
+        // tokenA: must reject immediately without rendering A's fields.
+        unawaited(
+          router.push(
+            AppRoutes.newTransactionPrefilled,
+            extra: EntryPrefill.edit(
+              EditTarget(txA),
+              fitA,
+              sessionToken: tokenA,
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+        expect(find.byType(NewTransactionScreen), findsNothing);
+        expect(find.text('Secret Ledger A Bakery'), findsNothing);
+
+        unawaited(
+          Navigator.of(rootNavigatorKey.currentContext!).push<void>(
+            MaterialPageRoute(
+              builder: (_) => NewTransactionScreen(
+                prefill: EntryPrefill.edit(
+                  EditTarget(txA),
+                  fitA,
+                  sessionToken: tokenA,
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+        expect(find.byType(NewTransactionScreen), findsNothing);
+        expect(find.text('Secret Ledger A Bakery'), findsNothing);
+
+        // 3. Missing sessionToken on both simple prefill and advanced args:
+        // rejected before displaying any carried fields.
+        unawaited(
+          Navigator.of(rootNavigatorKey.currentContext!).push<void>(
+            MaterialPageRoute(
+              builder: (_) =>
+                  NewTransactionScreen(prefill: EntryPrefill.copy(txA, fitA)),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+        expect(find.byType(NewTransactionScreen), findsNothing);
+        expect(find.text('Secret Ledger A Bakery'), findsNothing);
+
+        unawaited(
+          Navigator.of(rootNavigatorKey.currentContext!).push<void>(
+            MaterialPageRoute(
+              builder: (_) =>
+                  AdvancedEntryScreen(args: AdvancedEntryArgs.copy(txA)),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+        expect(find.byType(AdvancedEntryScreen), findsNothing);
+        expect(find.text('Secret Ledger A Bakery'), findsNothing);
+
+        expect(
+          requestsToB.where((r) => r.contains('/api/transactions')),
+          isEmpty,
+        );
+      },
+    );
+
+    testWidgets(
+      '31. H3-Advanced: stale manual Advanced callback captured before simple smart-fill completion is rejected and never creates a mixed draft',
+      (tester) async {
+        final backend = _ControllableFakeBackend(ignoreCancel: true);
+        backend.inferGate = Completer<String>();
+
+        await _pumpEntryScreen(
+          tester,
+          modelState: _readyState(),
+          backend: backend,
+        );
+
+        // Build initial manual draft (Shopping, 50 CNY).
+        await tester.tap(
+          find.byKey(const Key('add.category.Expenses:Shopping')),
+        );
+        await tester.pump();
+        await tester.tap(find.byKey(const Key('add.key.5')));
+        await tester.tap(find.byKey(const Key('add.key.0')));
+        await tester.pump();
+
+        // Start in-flight smart-fill returning Coffee 10 USD.
+        await tester.enterText(
+          find.byKey(const Key('tally.smartFill.input')),
+          'Corner Cafe 10 USD',
+        );
+        await tester.pump();
+        await tester.tap(find.byKey(const Key('tally.smartFill.submit')));
+        await tester.pump();
+
+        // Capture pre-prefill manual Advanced callback (bound to old revision).
+        final staleModeBar = tester.widget<SegmentedButton<EntryMode?>>(
+          find.byType(SegmentedButton<EntryMode?>),
+        );
+        final staleOnSelectionChanged = staleModeBar.onSelectionChanged!;
+
+        // Complete smart-fill and drain microtasks WITHOUT pumping a rebuild so
+        // the captured callback still holds old `r` (Shopping, CNY) while
+        // `_form` now holds new (Coffee, 10, USD).
+        backend.inferGate!.complete(
+          jsonEncode({
+            'date': '2026-12-26',
+            'time': null,
+            'flag': '*',
+            'payee': 'Corner Cafe',
+            'narration': 'Cold brew',
+            'postings': [
+              {
+                'account': 'Expenses:Food:Coffee',
+                'amount': '10.00',
+                'currency': 'USD',
+              },
+              {
+                'account': 'Assets:WeChat',
+                'amount': '-10.00',
+                'currency': 'USD',
+              },
+            ],
+            'tags': [],
+            'links': [],
+            'meta': {},
+            'confidence': 'high',
+            'suggested_account': null,
+            'note': null,
+          }),
+        );
+        await tester.runAsync(() async {
+          await Future<void>.delayed(const Duration(milliseconds: 20));
+        });
+
+        // Trigger stale manual Advanced callback -> MUST be rejected!
+        staleOnSelectionChanged({null});
+        await tester.pumpAndSettle();
+
+        expect(find.byType(AdvancedEntryScreen), findsNothing);
+        expect(find.byType(NewTransactionScreen), findsOneWidget);
+
+        // Once repainted with the fresh revision, tapping Advanced opens a
+        // consistent Coffee 10 USD draft (no Shopping / CNY mix).
+        await tester.tap(find.text('Advanced'));
+        await tester.pumpAndSettle();
+
+        expect(find.byType(AdvancedEntryScreen), findsOneWidget);
+        final adv = tester.widget<AdvancedEntryScreen>(
+          find.byType(AdvancedEntryScreen),
+        );
+        final postings = adv.args!.draft.postings;
+        expect(
+          postings.any(
+            (p) =>
+                p.account == 'Expenses:Food:Coffee' &&
+                p.commodity == 'USD' &&
+                Decimal.parse(p.amount) == Decimal.fromInt(10),
+          ),
+          isTrue,
+        );
+        expect(postings.every((p) => p.commodity == 'USD'), isTrue);
+      },
+    );
+
+    testWidgets(
+      '32. M4 reverse ordering: inference completing while SSE account refresh is in flight waits for fresh accounts, and closed explicit funding never falls back to default Y',
+      (tester) async {
+        final backend = _ControllableFakeBackend();
+        backend.inferGate = Completer<String>();
+
+        Completer<List<Account>>? accountsRefreshGate;
+        final h = await _pumpEntryScreen(
+          tester,
+          modelState: _readyState(),
+          backend: backend,
+          accountsLoader: () {
+            final gate = accountsRefreshGate;
+            if (gate != null) return gate.future;
+            return Future.value(_syntheticAccounts);
+          },
+        );
+        await tester.pumpAndSettle();
+
+        // Start inference referencing Assets:WeChat while it is open.
+        await tester.enterText(
+          find.byKey(const Key('tally.smartFill.input')),
+          'Coffee 32 CNY with WeChat',
+        );
+        await tester.pump();
+        await tester.tap(find.byKey(const Key('tally.smartFill.submit')));
+        await tester.pump();
+
+        // Trigger an SSE-style account refresh that is STILL IN FLIGHT (so
+        // Riverpod `.value` still holds the stale list with Assets:WeChat open).
+        accountsRefreshGate = Completer<List<Account>>();
+        final container = ProviderScope.containerOf(
+          tester.element(find.byType(NewTransactionScreen)),
+        );
+        container.invalidate(pickerAccountsProvider);
+        await tester.pump();
+
+        // Reverse ordering: inference finishes BEFORE the account refresh!
+        backend.inferGate!.complete(
+          jsonEncode({
+            'date': '2026-12-26',
+            'time': null,
+            'flag': '*',
+            'payee': 'Corner Cafe',
+            'narration': 'Latte',
+            'postings': [
+              {
+                'account': 'Expenses:Food:Coffee',
+                'amount': '32.00',
+                'currency': 'CNY',
+              },
+              {
+                'account': 'Assets:WeChat',
+                'amount': '-32.00',
+                'currency': 'CNY',
+              },
+            ],
+            'tags': [],
+            'links': [],
+            'meta': {},
+            'confidence': 'high',
+            'suggested_account': null,
+            'note': null,
+          }),
+        );
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 20));
+
+        // Must still be waiting for the in-flight account refresh rather than
+        // prefilling from the stale cached open list.
+        expect(
+          find.byKey(const Key('tally.prefill.summaryBanner')),
+          findsNothing,
+        );
+        expect(find.byType(AdvancedEntryScreen), findsNothing);
+
+        // Now complete the account refresh closing Assets:WeChat (keeping
+        // Assets:Bank:Checking open).
+        accountsRefreshGate.complete([
+          for (final a in _syntheticAccounts)
+            if (a.name == 'Assets:WeChat')
+              _acc('Assets:WeChat', alias: 'WeChat Pay', open: false)
+            else
+              a,
+        ]);
+        await tester.pumpAndSettle();
+
+        // Must route to AdvancedEntryScreen with unresolved funding leg instead
+        // of silently substituting Assets:Bank:Checking!
+        expect(find.byType(AdvancedEntryScreen), findsOneWidget);
+        final adv = tester.widget<AdvancedEntryScreen>(
+          find.byType(AdvancedEntryScreen),
+        );
+        expect(adv.args?.draft.postings.length, 2);
+        expect(adv.args?.draft.postings[0].account, 'Expenses:Food:Coffee');
+        expect(adv.args?.draft.postings[1].account, isNull);
+        expect(
+          h.adapter.requests.where(
+            (r) => r.uri.path.contains('/api/transactions'),
+          ),
+          isEmpty,
+        );
+
+        // Also assert directly that `resolveFunding` forbids default fallback
+        // whenever an explicitly chosen funding account becomes closed.
+        final explicitClosedForm = const EntryForm().withFunding(
+          'Assets:WeChat',
+        );
+        expect(
+          resolveFunding(
+            explicitClosedForm,
+            isOpen: (a) => a == 'Assets:Bank:Checking',
+            index: SuggestionIndex.empty,
+            openAccounts: const ['Assets:Bank:Checking'],
+          ),
+          isNull,
+        );
+      },
+    );
+
+    testWidgets(
+      '33. M4 transfer: two-leg transfer with one closed account routes to AdvancedDraft with closed leg account null',
+      (tester) async {
+        final backend = FakeTallyBackend(
+          queuedResponses: [
+            jsonEncode({
+              'date': '2026-12-26',
+              'time': null,
+              'flag': '*',
+              'payee': 'Self Transfer',
+              'narration': 'Top up closed card',
+              'postings': [
+                {
+                  'account': 'Assets:WeChat',
+                  'amount': '-500.00',
+                  'currency': 'CNY',
+                },
+                {
+                  'account': 'Assets:Bank:Closed',
+                  'amount': '500.00',
+                  'currency': 'CNY',
+                },
+              ],
+              'tags': [],
+              'links': [],
+              'meta': {},
+              'confidence': 'high',
+              'suggested_account': null,
+              'note': null,
+            }),
+          ],
+        );
+
+        final accountsWithClosedBank = <Account>[
+          ..._syntheticAccounts,
+          _acc('Assets:Bank:Closed', alias: 'Old Bank', open: false),
+        ];
+
+        final h = await _pumpEntryScreen(
+          tester,
+          modelState: _readyState(),
+          backend: backend,
+          accountsLoader: () async => accountsWithClosedBank,
+        );
+        await tester.pumpAndSettle();
+
+        await tester.enterText(
+          find.byKey(const Key('tally.smartFill.input')),
+          'Transfer 500 CNY from WeChat to Old Bank',
+        );
+        await tester.pump();
+        await tester.tap(find.byKey(const Key('tally.smartFill.submit')));
+        await tester.pumpAndSettle();
+
+        // Must route to AdvancedEntryScreen rather than misclassifying the
+        // transfer as an Expense with a missing category!
+        expect(find.byType(AdvancedEntryScreen), findsOneWidget);
+        final adv = tester.widget<AdvancedEntryScreen>(
+          find.byType(AdvancedEntryScreen),
+        );
+        expect(adv.args?.draft.postings.length, 2);
+        expect(adv.args?.draft.postings[0].account, 'Assets:WeChat');
+        expect(adv.args?.draft.postings[1].account, isNull);
+        expect(
+          h.adapter.requests.where(
+            (r) => r.uri.path.contains('/api/transactions'),
+          ),
+          isEmpty,
+        );
+      },
+    );
+
+    test('34. M5: runtime constructed mid-delete, during replacement, or during failed cleanup synchronously inherits suspension gate with 0 executor calls and restores in finally', () async {
+      final tempDir = await Directory.systemTemp.createTemp(
+        'tally_late_runtime_gate_test_',
+      );
+      addTearDown(() async {
+        if (tempDir.existsSync()) {
+          await tempDir.delete(recursive: true);
+        }
+      });
+
+      final modelDir = Directory(
+        '${tempDir.path}${Platform.pathSeparator}${TallyModelRegistry.relativeModelDir}',
+      )..createSync(recursive: true);
+      final payload = Uint8List.fromList([
+        ...TallyModelRegistry.ggufMagicBytes,
+        ...utf8.encode('synthetic-gguf-payload-for-late-runtime-gate-test'),
+      ]);
+      final digest = sha256.convert(payload).toString();
+      final spec = TallyModelSpec(
+        id: 'tally-late-gate-test',
+        displayName: 'Tally Late Gate Test',
+        quantization: 'Q4_K_M',
+        repo: 'test/model',
+        revision: 'v1.0.0',
+        fileName: 'tally-late-gate.gguf',
+        expectedBytes: payload.length,
+        expectedSha256: digest,
+        huggingFaceUrl: 'https://models.example.com/tally-late-gate.gguf',
+        mirrorUrl: 'https://mirror.example.com/tally-late-gate.gguf',
+      );
+      final modelFile = File(
+        '${modelDir.path}${Platform.pathSeparator}${spec.fileName}',
+      )..writeAsBytesSync(payload);
+
+      // --- Subcase A: Cold-start delete, runtime constructed AFTER unlinkStarted ---
+      SharedPreferences.setMockInitialValues({});
+      final prefsA = await SharedPreferences.getInstance();
+      final unlinkStartedA = Completer<void>();
+      final releaseUnlinkA = Completer<void>();
+
+      final managerA = TallyModelManager(
+        prefs: prefsA,
+        spec: spec,
+        supportDirectoryProvider: () async => tempDir,
+        backupExcluder: _FakeBackupExcluder(),
+        deviceSupportChecker: _AlwaysSupportedChecker(),
+        fileUnlinker: (file) async {
+          if (!unlinkStartedA.isCompleted) unlinkStartedA.complete();
+          await releaseUnlinkA.future;
+          await file.delete();
+        },
+        autoInitialize: false,
+      );
+      addTearDown(managerA.dispose);
+
+      await managerA.initialize();
+      expect(managerA.value.stage, TallyModelStage.ready);
+
+      // Start deleteModel BEFORE any TallyRuntime exists!
+      final deleteFutureA = managerA.deleteModel();
+      await unlinkStartedA.future;
+      expect(managerA.isModelAccessSuspended, isTrue);
+
+      // Construct TallyRuntime AFTER deletion is already paused at unlink.
+      final executorA = _CountingExecutor();
+      final backendA = NativeTallyBackend(
+        configProvider: () => TallyEngineConfig(
+          modelPath: modelFile.path,
+          nCtx: 2048,
+          minAvailableMemoryBytes: 0,
+        ),
+        executor: executorA,
+      );
+      final runtimeA = TallyRuntime(
+        modelManager: managerA,
+        backend: backendA,
+        attachLifecycle: false,
+      );
+      addTearDown(runtimeA.dispose);
+
+      expect(backendA.isDeletionSuspended, isTrue);
+      await expectLater(
+        backendA.ensureLoaded(),
+        throwsA(
+          isA<TallyNativeException>().having(
+            (e) => e.code,
+            'code',
+            TallyErrorCode.cancelled,
+          ),
+        ),
+      );
+      expect((await backendA.warmUp('SYS')).cancelled, isTrue);
+      expect(
+        (await backendA.infer(
+          const TallyInferenceRequest(
+            prompt: TallyChatMlPrompt(
+              systemPrompt: 'SYS',
+              userPrompt: 'Coffee 32 CNY',
+              systemPrefix: 'SYS',
+              userSuffix: 'Coffee 32 CNY',
+              systemPrefixHash: 'h1',
+            ),
+          ),
+        )).cancelled,
+        isTrue,
+      );
+      expect(executorA.loadCount, 0);
+      expect(executorA.setPrefixCount, 0);
+      expect(executorA.inferCount, 0);
+
+      // Release unlink -> final state published, THEN gate restored!
+      releaseUnlinkA.complete();
+      expect(await deleteFutureA, isTrue);
+      expect(managerA.value.stage, TallyModelStage.notDownloaded);
+      expect(managerA.isModelAccessSuspended, isFalse);
+      expect(backendA.isDeletionSuspended, isFalse);
+
+      // --- Subcase B: Failed unlink cleanup restores gate in finally ---
+      modelFile.writeAsBytesSync(payload);
+      final unlinkStartedB = Completer<void>();
+      final releaseFailB = Completer<void>();
+      final managerB = TallyModelManager(
+        prefs: prefsA,
+        spec: spec,
+        supportDirectoryProvider: () async => tempDir,
+        backupExcluder: _FakeBackupExcluder(),
+        deviceSupportChecker: _AlwaysSupportedChecker(),
+        fileUnlinker: (file) async {
+          if (!unlinkStartedB.isCompleted) unlinkStartedB.complete();
+          await releaseFailB.future;
+          throw const FileSystemException('simulated permission denied');
+        },
+        autoInitialize: false,
+      );
+      addTearDown(managerB.dispose);
+
+      await managerB.initialize();
+      expect(managerB.value.stage, TallyModelStage.ready);
+
+      final deleteFutureB = managerB.deleteModel();
+      await unlinkStartedB.future;
+      expect(managerB.isModelAccessSuspended, isTrue);
+
+      final executorB = _CountingExecutor();
+      final backendB = NativeTallyBackend(
+        configProvider: () => TallyEngineConfig(
+          modelPath: modelFile.path,
+          nCtx: 2048,
+          minAvailableMemoryBytes: 0,
+        ),
+        executor: executorB,
+      );
+      final runtimeB = TallyRuntime(
+        modelManager: managerB,
+        backend: backendB,
+        attachLifecycle: false,
+      );
+      addTearDown(runtimeB.dispose);
+      expect(backendB.isDeletionSuspended, isTrue);
+      expect((await backendB.warmUp('SYS')).cancelled, isTrue);
+      expect(executorB.loadCount, 0);
+
+      releaseFailB.complete();
+      expect(await deleteFutureB, isFalse);
+      expect(managerB.value.stage, TallyModelStage.error);
+      expect(managerB.isModelAccessSuspended, isFalse);
+      expect(backendB.isDeletionSuspended, isFalse);
+
+      // --- Subcase C: Local import replacing an existing model suspends late runtime ---
+      final sourceFile = File(
+        '${tempDir.path}${Platform.pathSeparator}replacement-source.gguf',
+      )..writeAsBytesSync(payload);
+      final replacePaused = Completer<void>();
+      final releaseReplace = Completer<void>();
+
+      final managerC = TallyModelManager(
+        prefs: prefsA,
+        spec: spec,
+        supportDirectoryProvider: () async => tempDir,
+        filePicker: _StaticFilePicker(
+          TallyPickedFile(
+            path: sourceFile.path,
+            displayName: 'replacement-source.gguf',
+          ),
+        ),
+        backupExcluder: _FakeBackupExcluder(),
+        deviceSupportChecker: _AlwaysSupportedChecker(),
+        onBeforeDeleteModel: () async {
+          if (!replacePaused.isCompleted) replacePaused.complete();
+          await releaseReplace.future;
+        },
+        autoInitialize: false,
+      );
+      addTearDown(managerC.dispose);
+
+      await managerC.initialize();
+      expect(managerC.value.stage, TallyModelStage.ready);
+
+      final importFuture = managerC.importLocalFile();
+      await replacePaused.future;
+      expect(managerC.isModelAccessSuspended, isTrue);
+
+      final executorC = _CountingExecutor();
+      final backendC = NativeTallyBackend(
+        configProvider: () => TallyEngineConfig(
+          modelPath: modelFile.path,
+          nCtx: 2048,
+          minAvailableMemoryBytes: 0,
+        ),
+        executor: executorC,
+      );
+      final runtimeC = TallyRuntime(
+        modelManager: managerC,
+        backend: backendC,
+        attachLifecycle: false,
+      );
+      addTearDown(runtimeC.dispose);
+
+      expect(backendC.isDeletionSuspended, isTrue);
+      await expectLater(
+        backendC.ensureLoaded(),
+        throwsA(
+          isA<TallyNativeException>().having(
+            (e) => e.code,
+            'code',
+            TallyErrorCode.cancelled,
+          ),
+        ),
+      );
+      expect((await backendC.warmUp('SYS')).cancelled, isTrue);
+      expect(executorC.loadCount, 0);
+
+      releaseReplace.complete();
+      await importFuture;
+      expect(managerC.value.stage, TallyModelStage.ready);
+      expect(managerC.isModelAccessSuspended, isFalse);
+      expect(backendC.isDeletionSuspended, isFalse);
+    });
   });
 }

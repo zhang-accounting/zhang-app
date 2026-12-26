@@ -72,10 +72,16 @@ import 'widgets/tags_sheet.dart';
 /// (S08): fields the form does not show are kept ([overlaySimpleEntry]);
 /// an edit keeps its mode. Pops with [EntrySaved] once saved.
 class NewTransactionScreen extends ConsumerStatefulWidget {
-  const NewTransactionScreen({super.key, this.initialMode = EntryMode.expense, this.prefill});
+  const NewTransactionScreen({
+    super.key,
+    this.initialMode = EntryMode.expense,
+    this.prefill,
+    this.sessionToken,
+  });
 
   final EntryMode initialMode;
   final EntryPrefill? prefill;
+  final LedgerSessionToken? sessionToken;
 
   @override
   ConsumerState<NewTransactionScreen> createState() => _NewTransactionScreenState();
@@ -138,10 +144,12 @@ class _NewTransactionScreenState extends ConsumerState<NewTransactionScreen> {
 
   /// The ledger session this screen was opened against. Revoked synchronously
   /// by `LedgerSessionHost` on profile switch so drafts can never be parsed,
-  /// previewed, or submitted to another ledger.
-  late final LedgerSessionToken _boundSessionToken = ref.read(
-    ledgerSessionTokenProvider,
-  );
+  /// previewed, or submitted to another ledger. When [widget.prefill] carries
+  /// edit/copy data without a source token, bind an immediately revoked token
+  /// so unauthenticated cross-session data can never render or submit.
+  late final LedgerSessionToken _boundSessionToken = widget.prefill != null
+      ? (widget.prefill!.sessionToken ?? (LedgerSessionToken()..revoke()))
+      : (widget.sessionToken ?? ref.read(ledgerSessionTokenProvider));
   late final ServerProfile? _boundProfile =
       _boundSessionToken.profile ?? ref.read(activeProfileProvider);
   bool _sessionInvalidated = false;
@@ -580,8 +588,30 @@ class _NewTransactionScreenState extends ConsumerState<NewTransactionScreen> {
       // Re-validate and re-map against the LATEST open accounts so any account
       // closed while inference was in flight (e.g. via SSE reload) is never
       // written to the simple form or silently substituted with a default.
+      // When Riverpod is actively refreshing `pickerAccountsProvider`, `.value`
+      // still holds the previous list, so await the in-flight refresh and
+      // re-verify all session/concurrency guards afterwards.
       final ir = outcome.validation.ir;
-      final latestAccounts = _fresh(ref.read(pickerAccountsProvider));
+      List<Account>? latestAccounts;
+      if (ir != null) {
+        final accountsAsync = ref.read(pickerAccountsProvider);
+        if (accountsAsync.isLoading || accountsAsync.isRefreshing) {
+          try {
+            latestAccounts = await ref.read(pickerAccountsProvider.future);
+          } catch (_) {
+            latestAccounts = null;
+          }
+          if (!mounted ||
+              !_isBoundSession ||
+              !isParseStillCurrent() ||
+              _submitting ||
+              _openingAdvanced) {
+            return;
+          }
+        } else {
+          latestAccounts = _fresh(accountsAsync);
+        }
+      }
       final TallyFormMappingResult? mapping;
       if (ir == null || latestAccounts == null) {
         mapping = null;
@@ -1043,7 +1073,8 @@ class _NewTransactionScreenState extends ConsumerState<NewTransactionScreen> {
 
   /// The multi-posting editor with what was entered so far (S06: no input
   /// is lost). Closes this screen too once it saved.
-  Future<void> _openAdvanced(_Resolved r) async {
+  Future<void> _openAdvanced(_Resolved r, {required int expectedRevision}) async {
+    if (expectedRevision != _draftRevision) return;
     if (!_isBoundSession || _submitting || _asking || _openingAdvanced) return;
     _openingAdvanced = true;
     // Synchronously cancel any in-flight smart-fill parse so a late multi-leg
@@ -1295,6 +1326,7 @@ class _NewTransactionScreenState extends ConsumerState<NewTransactionScreen> {
     ref.watch(ledgerClockProvider); // "today" follows the ledger's clock
     final tallyModel = ref.watch(tallyModelManagerProvider);
     final r = _resolved = _resolve();
+    final boundRevision = _draftRevision;
     _scheduleSilentWarmUp(r, tallyModel);
     final showSmartFillBar = !_editing && tallyModel.isActiveForInference;
     final showOnboardingAction =
@@ -1375,7 +1407,7 @@ class _NewTransactionScreenState extends ConsumerState<NewTransactionScreen> {
                       : (s) {
                           final mode = s.single;
                           if (mode == null) {
-                            _openAdvanced(r);
+                            _openAdvanced(r, expectedRevision: boundRevision);
                             return;
                           }
                           setState(() {

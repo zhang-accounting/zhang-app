@@ -183,9 +183,12 @@ class _AdvancedEntryScreenState extends ConsumerState<AdvancedEntryScreen> {
   /// The ledger session this editor was opened against (captured when pushed
   /// in [AdvancedEntryArgs.sessionToken] so a profile switch before the very
   /// first build immediately invalidates the route instead of binding it to
-  /// the new ledger).
-  late final LedgerSessionToken _boundSessionToken =
-      widget.args?.sessionToken ?? ref.read(ledgerSessionTokenProvider);
+  /// the new ledger). When [widget.args] carries ledger data without a source
+  /// token, default to an immediately revoked token so unauthenticated cross-
+  /// session data can never render or submit.
+  late final LedgerSessionToken _boundSessionToken = widget.args != null
+      ? (widget.args!.sessionToken ?? (LedgerSessionToken()..revoke()))
+      : ref.read(ledgerSessionTokenProvider);
   late final ServerProfile? _boundProfile =
       _boundSessionToken.profile ?? ref.read(activeProfileProvider);
   bool _sessionInvalidated = false;

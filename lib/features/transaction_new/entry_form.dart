@@ -219,6 +219,9 @@ String? resolveFunding(
 }) {
   bool ok(String? a) => a != null && form.mode.allowsFunding(a) && isOpen(a);
   if (form.mode == EntryMode.transfer) return null;
+  if (form.fundingExplicit && form.funding != null) {
+    return ok(form.funding) ? form.funding : null;
+  }
   if (ok(form.funding)) return form.funding;
   final leaf = form.categoryAccount;
   final category = form.category;

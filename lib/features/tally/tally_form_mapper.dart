@@ -292,6 +292,20 @@ TallySimpleFormMapping? _tryMapSimple(
     );
   }
 
+  bool isTransferAccountType(String account) {
+    final type = AccountType.ofAccount(account);
+    return type == AccountType.assets || type == AccountType.liabilities;
+  }
+
+  // Transfer with one closed/missing leg must NOT be misclassified as an
+  // expense or income entry with a missing category; route to AdvancedDraft so
+  // the closed leg stays `account: null` for explicit re-selection.
+  if (isTransferAccountType(source.account) &&
+      isTransferAccountType(target.account) &&
+      (!sourceOpen || !targetOpen)) {
+    return null;
+  }
+
   // Case 2: One leg is an open funding account (Assets/Liabilities) and the
   // other leg is a sentinel (`__UNCERTAIN__` / `__PROPOSE_NEW__`) or an
   // invalid/closed category account. Keep the simple form, fill amount,

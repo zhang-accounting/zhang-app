@@ -69,7 +69,10 @@ Future<EntrySaved?> editTransaction(
   final fit = simpleFitFor(tx, await _accounts(ref));
   if (!context.mounted || !sessionToken.isActive) return null;
   if (fit != null) {
-    return context.push<EntrySaved>(AppRoutes.newTransaction, extra: EntryPrefill.edit(check.target!, fit));
+    return context.push<EntrySaved>(
+      AppRoutes.newTransactionPrefilled,
+      extra: EntryPrefill.edit(check.target!, fit, sessionToken: sessionToken),
+    );
   }
   return pushAdvancedEntry(
     context,
@@ -84,7 +87,10 @@ Future<void> copyTransaction(BuildContext context, WidgetRef ref, JournalTransac
   final fit = simpleFitFor(tx, await _accounts(ref));
   if (!context.mounted || !sessionToken.isActive) return;
   if (fit != null) {
-    await context.push<EntrySaved>(AppRoutes.newTransaction, extra: EntryPrefill.copy(tx, fit));
+    await context.push<EntrySaved>(
+      AppRoutes.newTransactionPrefilled,
+      extra: EntryPrefill.copy(tx, fit, sessionToken: sessionToken),
+    );
     return;
   }
   await pushAdvancedEntry(

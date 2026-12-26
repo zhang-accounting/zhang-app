@@ -17,6 +17,7 @@ import 'package:zhang_app/data/models/options.dart';
 import 'package:zhang_app/data/models/transaction_preview.dart';
 import 'package:zhang_app/data/models/transaction_request.dart';
 import 'package:zhang_app/data/models/written_transaction.dart';
+import 'package:zhang_app/data/profiles/ledger_session_token.dart';
 import 'package:zhang_app/data/profiles/profile_providers.dart';
 import 'package:zhang_app/data/profiles/server_profile.dart';
 import 'package:zhang_app/data/repositories/journal_repository.dart';
@@ -114,7 +115,11 @@ final _ledgerNow = DateTime(2026, 11, 20, 9, 30);
 
 /// Pumps a home page whose "open" button pushes [screen]; the popped value
 /// is stored in the returned list.
-Future<(_Repo, List<Object?>)> _pump(WidgetTester tester, Widget Function() screen) async {
+Future<(_Repo, List<Object?>)> _pump(
+  WidgetTester tester,
+  Widget Function() screen, {
+  LedgerSessionToken? sessionToken,
+}) async {
   tester.view.physicalSize = const Size(1179, 2556);
   tester.view.devicePixelRatio = 3;
   addTearDown(tester.view.reset);
@@ -122,11 +127,13 @@ Future<(_Repo, List<Object?>)> _pump(WidgetTester tester, Widget Function() scre
   final prefs = await SharedPreferences.getInstance();
   final repo = _Repo();
   final results = <Object?>[];
+  final token = sessionToken ?? LedgerSessionToken(profile: _profile);
   await tester.pumpWidget(
     ProviderScope(
       overrides: [
         sharedPreferencesProvider.overrideWithValue(prefs),
         activeProfileProvider.overrideWithValue(_profile),
+        ledgerSessionTokenProvider.overrideWithValue(token),
         journalRepositoryProvider.overrideWithValue(repo),
         ledgerClockOffsetProvider.overrideWith((ref) async => Duration.zero),
         ledgerClockProvider.overrideWithValue(() => _ledgerNow),
@@ -363,9 +370,13 @@ void main() {
       links: ['receipt-001'],
       flag: '!',
     );
+    final token = LedgerSessionToken(profile: _profile);
     final (repo, results) = await _pump(
       tester,
-      () => AdvancedEntryScreen(args: AdvancedEntryArgs.edit(EditTarget(tx))),
+      () => AdvancedEntryScreen(
+        args: AdvancedEntryArgs.edit(EditTarget(tx), sessionToken: token),
+      ),
+      sessionToken: token,
     );
     repo.listed = tx;
     expect(find.text('Edit transaction'), findsOneWidget);
@@ -398,7 +409,14 @@ void main() {
         {'key': 'note', 'value': 'x'},
       ],
     );
-    final (repo, _) = await _pump(tester, () => AdvancedEntryScreen(args: AdvancedEntryArgs.edit(EditTarget(tx))));
+    final token = LedgerSessionToken(profile: _profile);
+    final (repo, _) = await _pump(
+      tester,
+      () => AdvancedEntryScreen(
+        args: AdvancedEntryArgs.edit(EditTarget(tx), sessionToken: token),
+      ),
+      sessionToken: token,
+    );
     repo.listed = tx;
     expect(find.byKey(const Key('adv.metaKey.0')), findsOneWidget);
     expect(find.byKey(const Key('adv.metaKey.1')), findsOneWidget);
@@ -426,10 +444,14 @@ void main() {
       links: ['receipt-001'],
       flag: '!',
     );
+    final token = LedgerSessionToken(profile: _profile);
     final fit = simpleFitFor(tx, _accounts)!;
     final (repo, results) = await _pump(
       tester,
-      () => NewTransactionScreen(prefill: EntryPrefill.edit(EditTarget(tx), fit)),
+      () => NewTransactionScreen(
+        prefill: EntryPrefill.edit(EditTarget(tx), fit, sessionToken: token),
+      ),
+      sessionToken: token,
     );
     repo.listed = tx;
     expect(find.text('Edit transaction'), findsOneWidget);
@@ -460,9 +482,17 @@ void main() {
       postings: [('Expenses:Clothing', '88.5', 'CNY'), ('Assets:Bank', '-88.5', 'CNY')],
       comments: {1: 'card'},
     );
+    final token = LedgerSessionToken(profile: _profile);
     final (repo, _) = await _pump(
       tester,
-      () => NewTransactionScreen(prefill: EntryPrefill.edit(EditTarget(tx), simpleFitFor(tx, _accounts)!)),
+      () => NewTransactionScreen(
+        prefill: EntryPrefill.edit(
+          EditTarget(tx),
+          simpleFitFor(tx, _accounts)!,
+          sessionToken: token,
+        ),
+      ),
+      sessionToken: token,
     );
     repo.listed = tx;
     await tester.tap(find.byKey(const Key('add.key.backspace')));
@@ -513,7 +543,18 @@ void main() {
       ],
       links: ['order-1'],
     );
-    final (repo, _) = await _pump(tester, () => NewTransactionScreen(prefill: EntryPrefill.copy(tx, simpleFitFor(tx, _accounts)!)));
+    final token = LedgerSessionToken(profile: _profile);
+    final (repo, _) = await _pump(
+      tester,
+      () => NewTransactionScreen(
+        prefill: EntryPrefill.copy(
+          tx,
+          simpleFitFor(tx, _accounts)!,
+          sessionToken: token,
+        ),
+      ),
+      sessionToken: token,
+    );
     expect(find.text('New transaction'), findsOneWidget);
     expect(find.text('Today'), findsOneWidget);
     await tester.tap(find.byKey(const Key('add.key.save')));
@@ -534,7 +575,12 @@ void main() {
 
   testWidgets('edit with a stale id: the preview 404 explains and nothing is written', (tester) async {
     final tx = _journal(postings: [('Expenses:Clothing', '1', 'CNY'), ('Assets:Bank', null, 'CNY')]);
-    final (repo, _) = await _pump(tester, () => AdvancedEntryScreen(args: AdvancedEntryArgs.edit(EditTarget(tx))));
+    final token = LedgerSessionToken(profile: _profile);
+    final (repo, _) = await _pump(
+      tester,
+      () => AdvancedEntryScreen(args: AdvancedEntryArgs.edit(EditTarget(tx), sessionToken: token)),
+      sessionToken: token,
+    );
     repo.listed = tx;
     repo.previewError = const ApiNotFound('there is no transaction tx-7 in the ledger');
     await _enter(tester, 'adv.payee', 'Other');
@@ -546,7 +592,12 @@ void main() {
 
   testWidgets('edit of a transaction that changed meanwhile: nothing previewed or written', (tester) async {
     final tx = _journal(postings: [('Expenses:Clothing', '1', 'CNY'), ('Assets:Bank', null, 'CNY')]);
-    final (repo, _) = await _pump(tester, () => AdvancedEntryScreen(args: AdvancedEntryArgs.edit(EditTarget(tx))));
+    final token = LedgerSessionToken(profile: _profile);
+    final (repo, _) = await _pump(
+      tester,
+      () => AdvancedEntryScreen(args: AdvancedEntryArgs.edit(EditTarget(tx), sessionToken: token)),
+      sessionToken: token,
+    );
     // Another transaction has the id now (ids are places in a file).
     repo.listed = _journal(postings: [('Expenses:Fees', '5', 'CNY'), ('Assets:Bank', null, 'CNY')]);
     await _enter(tester, 'adv.payee', 'Other');
@@ -559,7 +610,12 @@ void main() {
 
   testWidgets('edit with a version: If-Match on the preview and the PUT', (tester) async {
     final tx = _journal(postings: [('Expenses:Clothing', '1', 'CNY'), ('Assets:Bank', null, 'CNY')], version: 'v-9');
-    final (repo, _) = await _pump(tester, () => AdvancedEntryScreen(args: AdvancedEntryArgs.edit(EditTarget(tx))));
+    final token = LedgerSessionToken(profile: _profile);
+    final (repo, _) = await _pump(
+      tester,
+      () => AdvancedEntryScreen(args: AdvancedEntryArgs.edit(EditTarget(tx), sessionToken: token)),
+      sessionToken: token,
+    );
     repo.listed = tx;
     await _enter(tester, 'adv.payee', 'Other');
     await tester.tap(find.byKey(const Key('adv.save')));
@@ -580,7 +636,12 @@ void main() {
     final target = EditTarget(tx, bareMetas: const {
       0: ['lot: 8'],
     });
-    final (repo, _) = await _pump(tester, () => AdvancedEntryScreen(args: AdvancedEntryArgs.edit(target)));
+    final token = LedgerSessionToken(profile: _profile);
+    final (repo, _) = await _pump(
+      tester,
+      () => AdvancedEntryScreen(args: AdvancedEntryArgs.edit(target, sessionToken: token)),
+      sessionToken: token,
+    );
     repo.listed = tx;
     await _pickAccount(tester, 0, 'Expenses:Fees');
     await tester.tap(find.byKey(const Key('adv.save')));
@@ -647,9 +708,13 @@ void main() {
     final target = EditTarget(tx, bareMetas: const {
       0: ['lot: 8'],
     });
+    final token = LedgerSessionToken(profile: _profile);
     final (repo, _) = await _pump(
       tester,
-      () => NewTransactionScreen(prefill: EntryPrefill.edit(target, simpleFitFor(tx, _accounts)!)),
+      () => NewTransactionScreen(
+        prefill: EntryPrefill.edit(target, simpleFitFor(tx, _accounts)!, sessionToken: token),
+      ),
+      sessionToken: token,
     );
     repo.listed = tx;
     await tester.tap(find.byKey(const Key('add.category.Expenses:Fees')));

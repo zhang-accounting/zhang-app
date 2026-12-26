@@ -15,6 +15,7 @@ import 'package:zhang_app/data/models/options.dart';
 import 'package:zhang_app/data/models/transaction_preview.dart';
 import 'package:zhang_app/data/models/transaction_request.dart';
 import 'package:zhang_app/data/models/written_transaction.dart';
+import 'package:zhang_app/data/profiles/ledger_session_token.dart';
 import 'package:zhang_app/data/profiles/profile_providers.dart';
 import 'package:zhang_app/data/profiles/server_profile.dart';
 import 'package:zhang_app/data/repositories/journal_repository.dart';
@@ -101,6 +102,7 @@ class _FakeJournalRepository extends JournalRepository {
 Future<(_FakeJournalRepository, SharedPreferences)> _pump(
   WidgetTester tester, {
   NewTransactionScreen Function()? screen,
+  LedgerSessionToken? sessionToken,
 }) async {
   tester.view.physicalSize = const Size(1179, 2556);
   tester.view.devicePixelRatio = 3;
@@ -108,11 +110,13 @@ Future<(_FakeJournalRepository, SharedPreferences)> _pump(
   SharedPreferences.setMockInitialValues({});
   final prefs = await SharedPreferences.getInstance();
   final repo = _FakeJournalRepository();
+  final token = sessionToken ?? LedgerSessionToken(profile: _profile);
   await tester.pumpWidget(
     ProviderScope(
       overrides: [
         sharedPreferencesProvider.overrideWithValue(prefs),
         activeProfileProvider.overrideWithValue(_profile),
+        ledgerSessionTokenProvider.overrideWithValue(token),
         journalRepositoryProvider.overrideWithValue(repo),
         ledgerClockOffsetProvider.overrideWith((ref) async => Duration.zero),
         pickerAccountsProvider.overrideWith((ref) async => _accounts),
@@ -491,6 +495,7 @@ void main() {
   testWidgets('an unchanged prefilled amount keeps the ledger\'s decimals; a currency switch checks them', (
     tester,
   ) async {
+    final token = LedgerSessionToken(profile: _profile);
     final prefill = EntryPrefill(
       fit: SimpleFit(
         mode: EntryMode.expense,
@@ -500,9 +505,10 @@ void main() {
         target: 'Expenses:Clothing',
       ),
       base: CreateTransactionRequest(datetime: DateTime(2026, 10, 1, 12), payee: 'Market', postings: const []),
+      sessionToken: token,
       payee: 'Market',
     );
-    await _pump(tester, screen: () => NewTransactionScreen(prefill: prefill));
+    await _pump(tester, screen: () => NewTransactionScreen(prefill: prefill), sessionToken: token);
     String? hint() => tester.widgetList<Text>(find.byKey(const Key('add.hint'))).singleOrNull?.data;
 
     expect(_amountText(tester), '¥12.345');
