@@ -149,7 +149,7 @@ abstract class AppLocalizations {
   /// No description provided for @advTitle.
   ///
   /// In en, this message translates to:
-  /// **'New transaction (advanced)'**
+  /// **'Advanced entry'**
   String get advTitle;
 
   /// No description provided for @settingsTitle.
@@ -3185,7 +3185,7 @@ abstract class AppLocalizations {
   /// No description provided for @tallySmartFillHint.
   ///
   /// In en, this message translates to:
-  /// **'Quick entry, e.g. \"Coffee 32 CNY with WeChat\"…'**
+  /// **'Quick entry, e.g. \"Coffee 32 CNY\"…'**
   String get tallySmartFillHint;
 
   /// No description provided for @tallySmartFillPasteTooltip.

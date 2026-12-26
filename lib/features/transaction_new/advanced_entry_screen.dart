@@ -14,6 +14,8 @@ import '../../data/models/amount.dart';
 import '../../data/models/commodity.dart';
 import '../../data/models/transaction_preview.dart';
 import '../../data/models/transaction_request.dart';
+import '../../data/profiles/profile_providers.dart';
+import '../../data/profiles/server_profile.dart';
 import '../../data/repositories/journal_repository.dart';
 import '../../data/repositories/ledger_data_providers.dart';
 import '../../data/repositories/ledger_revision.dart';
@@ -177,6 +179,13 @@ class _AdvancedEntryScreenState extends ConsumerState<AdvancedEntryScreen> {
   /// the simple form's when it opened this editor.
   late final CreateIntent _intent = widget.args?.intent ?? CreateIntent();
 
+  /// The ledger profile this editor was opened against. Switching ledgers
+  /// invalidates and closes the stale editor so drafts never leak across
+  /// profiles.
+  late final ServerProfile? _boundProfile = ref.read(activeProfileProvider);
+  bool _sessionInvalidated = false;
+  bool _closingForSessionChange = false;
+
   bool _submitting = false;
 
   /// The requote question is open.
@@ -192,6 +201,38 @@ class _AdvancedEntryScreenState extends ConsumerState<AdvancedEntryScreen> {
       !(widget.args?.hasNumericAnchorWarning ?? false);
 
   bool get _editing => widget.args?.isEdit ?? false;
+
+  bool get _isBoundSession =>
+      !_sessionInvalidated &&
+      ref.read(activeProfileProvider) == _boundProfile;
+
+  void _handleLedgerSessionChanged() {
+    if (_sessionInvalidated) return;
+    _sessionInvalidated = true;
+    _allowPop = true;
+    _payee.clear();
+    _narration.clear();
+    _links.clear();
+    _tags = const [];
+    _tallyNotice = null;
+    _hasNumericAnchorWarning = false;
+    _showSmartFillBanner = false;
+  }
+
+  void _scheduleSessionCloseIfCurrent() {
+    if (!_sessionInvalidated || _closingForSessionChange) return;
+    if (ModalRoute.of(context)?.isCurrent != true) return;
+    _closingForSessionChange = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      final nav = Navigator.of(context);
+      if (nav.canPop()) {
+        nav.pop();
+      } else {
+        GoRouter.maybeOf(context)?.go(AppRoutes.home);
+      }
+    });
+  }
 
   @override
   void dispose() {
@@ -332,7 +373,7 @@ class _AdvancedEntryScreenState extends ConsumerState<AdvancedEntryScreen> {
 
   /// [acceptWarnings]: the user chose "Save anyway" for preview warnings.
   Future<void> _submit({bool acceptWarnings = false}) async {
-    if (_submitting || _asking) return;
+    if (!_isBoundSession || _submitting || _asking) return;
     final draft = _snapshot();
     if (validateAdvanced(draft, rules: _rules).isNotEmpty) return;
     // A retry of an entry dated "now" keeps the time of the attempt the
@@ -350,9 +391,10 @@ class _AdvancedEntryScreenState extends ConsumerState<AdvancedEntryScreen> {
         _asking = true; // the dialog is modal; this also stops a queued second tap
         final go = await confirmRequotedMetas(context, target, requoted);
         _asking = false;
-        if (!go || !mounted) return;
+        if (!go || !mounted || !_isBoundSession) return;
       }
     }
+    if (!_isBoundSession) return;
     setState(() {
       _submitting = true;
       _error = null;
@@ -426,6 +468,16 @@ class _AdvancedEntryScreenState extends ConsumerState<AdvancedEntryScreen> {
   @override
   Widget build(BuildContext context) {
     final l10n = context.l10n;
+    final currentProfile = ref.watch(activeProfileProvider);
+    if (currentProfile != _boundProfile) {
+      _handleLedgerSessionChanged();
+      _scheduleSessionCloseIfCurrent();
+      return const PopScope(canPop: true, child: Scaffold());
+    }
+    if (_sessionInvalidated) {
+      _scheduleSessionCloseIfCurrent();
+      return const PopScope(canPop: true, child: Scaffold());
+    }
     ref.watch(ledgerClockProvider);
     ref.watch(ledgerOptionsProvider);
     final commodities = ref.watch(commoditiesProvider).value ?? const <String, Commodity>{};

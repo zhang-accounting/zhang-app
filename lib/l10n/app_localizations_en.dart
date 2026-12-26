@@ -34,7 +34,7 @@ class AppLocalizationsEn extends AppLocalizations {
   String get editTransactionTitle => 'Edit transaction';
 
   @override
-  String get advTitle => 'New transaction (advanced)';
+  String get advTitle => 'Advanced entry';
 
   @override
   String get settingsTitle => 'Settings';
@@ -1822,8 +1822,7 @@ class AppLocalizationsEn extends AppLocalizations {
   String get tallyErrorFilePick => 'Could not read the selected file.';
 
   @override
-  String get tallySmartFillHint =>
-      'Quick entry, e.g. \"Coffee 32 CNY with WeChat\"…';
+  String get tallySmartFillHint => 'Quick entry, e.g. \"Coffee 32 CNY\"…';
 
   @override
   String get tallySmartFillPasteTooltip => 'Paste from clipboard';

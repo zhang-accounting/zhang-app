@@ -247,7 +247,7 @@ void main() {
 
     await tester.tap(find.byKey(const Key('add.mode.advanced')));
     await tester.pumpAndSettle();
-    expect(find.text('New transaction (advanced)'), findsOneWidget);
+    expect(find.text('Advanced entry'), findsOneWidget);
     expect(tester.widget<TextField>(find.byKey(const Key('adv.payee'))).controller!.text, 'Mall');
     expect(find.descendant(of: find.byKey(const Key('adv.account.0')), matching: find.text('Assets:WeChat')), findsOneWidget);
     expect(find.descendant(of: find.byKey(const Key('adv.account.1')), matching: find.text('Expenses:Clothing')), findsOneWidget);

@@ -32,6 +32,7 @@ import 'package:zhang_app/features/tally/tally_backend.dart';
 import 'package:zhang_app/features/tally/tally_model_manager.dart';
 import 'package:zhang_app/features/tally/tally_model_registry.dart';
 import 'package:zhang_app/features/tally/tally_models.dart';
+import 'package:zhang_app/features/tally/tally_native_backend.dart';
 import 'package:zhang_app/features/tally/tally_runtime_providers.dart';
 import 'package:zhang_app/features/tally/tally_smart_fill_bar.dart';
 import 'package:zhang_app/features/transaction_new/advanced_entry_screen.dart';
@@ -39,7 +40,9 @@ import 'package:zhang_app/features/transaction_new/new_transaction_screen.dart';
 import 'package:zhang_app/features/transaction_new/transaction_history.dart';
 import 'package:zhang_app/l10n/l10n.dart';
 import 'package:zhang_app/ledger_session.dart';
+import 'package:zhang_app/main.dart' show zhangRetryPolicy;
 
+import '../../helpers/app_host.dart';
 import '../../helpers/fake_adapter.dart';
 import '../../helpers/fixtures.dart';
 
@@ -113,7 +116,11 @@ class _AlwaysSupportedChecker implements TallyDeviceSupportChecker {
 /// Custom [FakeTallyBackend] that can pause `warmUp` or `infer` on a
 /// [Completer] to test mid-flight cancellation deterministically.
 class _ControllableFakeBackend extends FakeTallyBackend {
-  _ControllableFakeBackend();
+  _ControllableFakeBackend({this.ignoreCancel = false});
+
+  /// When `true`, simulates a late worker completion that arrives even after
+  /// cooperative `cancel()` was requested.
+  final bool ignoreCancel;
 
   Completer<void>? warmUpGate;
   Completer<String>? inferGate;
@@ -141,7 +148,7 @@ class _ControllableFakeBackend extends FakeTallyBackend {
       recordedRequests.add(request);
       onToken?.call('{"date":');
       final out = await gate.future;
-      if (cancelCalls > 0) {
+      if (!ignoreCancel && cancelCalls > 0) {
         return const TallyInferenceResponse(rawOutput: '', cancelled: true);
       }
       return TallyInferenceResponse(rawOutput: out, cancelled: false);
@@ -153,13 +160,91 @@ class _ControllableFakeBackend extends FakeTallyBackend {
   Future<void> cancel() async {
     cancelCalls++;
     await super.cancel();
-    if (warmUpGate != null && !warmUpGate!.isCompleted) {
-      warmUpGate!.complete();
-    }
-    if (inferGate != null && !inferGate!.isCompleted) {
-      inferGate!.complete('');
+    if (!ignoreCancel) {
+      if (warmUpGate != null && !warmUpGate!.isCompleted) {
+        warmUpGate!.complete();
+      }
+      if (inferGate != null && !inferGate!.isCompleted) {
+        inferGate!.complete('');
+      }
     }
   }
+}
+
+class _ThrowingClearKvBackend extends FakeTallyBackend {
+  @override
+  Future<void> clearKvCache() async {
+    clearKvCacheCount++;
+    throw StateError('worker clear_kv failed');
+  }
+}
+
+class _FailingExecutor implements TallyRuntimeExecutor {
+  _FailingExecutor(this.loadError);
+
+  final TallyNativeException loadError;
+
+  @override
+  VoidCallback? onWorkerExited;
+
+  @override
+  Future<TallyMemoryQueryResult> queryAvailableMemory() async =>
+      const TallyMemoryQueryResult(known: true, bytes: 1024 * 1024 * 1024);
+
+  @override
+  Future<int> availableMemoryBytes() async => 1024 * 1024 * 1024;
+
+  @override
+  Future<TallyRuntimeInfo> runtimeInfo() async => const TallyRuntimeInfo(
+    abiVersion: 2,
+    backendName: 'metal',
+    archAbi: 'arm64',
+    metalSupported: true,
+    flashAttnSupported: true,
+    kvQ8Supported: true,
+    isSimulator: false,
+    availableMemoryBytes: 1024 * 1024 * 1024,
+    recommendedThreads: 4,
+    recommendedThreadsBatch: 4,
+    recommendedGpuLayers: 99,
+    llamaCppTag: 'b5000',
+  );
+
+  @override
+  Future<void> load(TallyEngineConfig config) async {
+    throw loadError;
+  }
+
+  @override
+  Future<TallyPrefixStats> setPrefix(
+    String systemPrefix,
+    String prefixHash,
+  ) async =>
+      const TallyPrefixStats(promptTokens: 0, cacheHit: false, prefillMs: 0);
+
+  @override
+  Future<TallyGenerationResult> infer({
+    required String systemPrefix,
+    required String prefixHash,
+    required String userSuffix,
+    String? gbnfGrammar,
+    int maxTokens = 512,
+    void Function(String token)? onToken,
+  }) async {
+    throw loadError;
+  }
+
+  @override
+  Future<void> cancel() async {}
+
+  @override
+  Future<void> clearKv() async {}
+
+  @override
+  Future<void> unload() async {}
+
+  @override
+  Future<void> dispose() async {}
 }
 
 class _Harness {
@@ -1407,6 +1492,724 @@ void main() {
           find.byKey(const Key('tally.amount.warningIcon')),
           findsOneWidget,
         );
+      },
+    );
+
+    testWidgets(
+      '14. H1: switching ledger via Settings opened from entry screen closes stale draft and sends 0 requests to ledger B',
+      (tester) async {
+        tester.view.physicalSize = const Size(1170, 2532);
+        tester.view.devicePixelRatio = 3.0;
+        addTearDown(tester.view.reset);
+
+        SharedPreferences.setMockInitialValues({});
+        final prefs = await SharedPreferences.getInstance();
+
+        const ledgerA = ServerProfile(
+          id: 'ledger-a',
+          name: 'Ledger A',
+          baseUrl: 'https://ledger-a.example.com',
+        );
+        const ledgerB = ServerProfile(
+          id: 'ledger-b',
+          name: 'Ledger B',
+          baseUrl: 'https://ledger-b.example.com',
+        );
+
+        final requestsToB = <String>[];
+        final adapter = FakeAdapter((options) {
+          if (options.uri.host == 'ledger-b.example.com') {
+            requestsToB.add('${options.method} ${options.uri.path}');
+          }
+          if (options.uri.path.endsWith('/api/info')) {
+            return jsonResponse({
+              'data': {
+                'title': options.uri.host == 'ledger-a.example.com'
+                    ? 'Ledger A'
+                    : 'Ledger B',
+                'version': '0.3.0',
+                'buildDate': '2026-10-15',
+                'format': 'zhang',
+              },
+            });
+          }
+          if (options.uri.path.endsWith('/api/transactions/preview')) {
+            return jsonResponse({
+              'data': fixtureData('transaction_preview.json'),
+            });
+          }
+          if (options.uri.path.endsWith('/api/transactions') &&
+              options.method == 'POST') {
+            return jsonResponse({
+              'data': {'id': 'tx-leaked', 'version': 'v1'},
+            });
+          }
+          return jsonResponse({'data': {}});
+        });
+
+        final manager = _TestTallyModelManager(
+          prefs: prefs,
+          initialState: _notDownloadedState(),
+        );
+        addTearDown(manager.dispose);
+
+        final host = await pumpAppHost(
+          tester,
+          initial: const ProfilesState(
+            profiles: [ledgerA, ledgerB],
+            activeId: 'ledger-a',
+          ),
+          retry: zhangRetryPolicy,
+          overrides: [
+            sharedPreferencesProvider.overrideWithValue(prefs),
+            secretStoreProvider.overrideWithValue(InMemorySecretStore()),
+            appVersionProvider.overrideWith((ref) async => '1.1.0 (115)'),
+            journalRepositoryProvider.overrideWith((ref) {
+              final p = ref.watch(activeProfileProvider) ?? ledgerA;
+              final dio = ZhangApiClient.createDio(p)
+                ..httpClientAdapter = adapter;
+              return JournalRepository(ZhangApiClient(p, dio: dio));
+            }),
+            ledgerClockOffsetProvider.overrideWith(
+              (ref) async => Duration.zero,
+            ),
+            pickerAccountsProvider.overrideWith(
+              (ref) async => _syntheticAccounts,
+            ),
+            ledgerOptionsProvider.overrideWith(
+              (ref) async => const LedgerOptions({'operating_currency': 'CNY'}),
+            ),
+            commoditiesProvider.overrideWith(
+              (ref) async => {
+                'CNY': Commodity(
+                  name: 'CNY',
+                  precision: 2,
+                  prefix: '¥',
+                  totalAmount: Decimal.zero,
+                ),
+              },
+            ),
+            transactionHistoryProvider.overrideWith(_StubHistory.new),
+            forNewTransactionProvider.overrideWith(
+              (ref) async =>
+                  const ForNewTransaction(payees: [], accountNames: []),
+            ),
+            tallyModelManagerInstanceProvider.overrideWithValue(manager),
+          ],
+        );
+
+        // Open NewTransactionScreen from the shell FAB under Ledger A.
+        await tester.tap(find.byType(FloatingActionButton));
+        await tester.pumpAndSettle();
+        expect(find.byType(NewTransactionScreen), findsOneWidget);
+
+        // Fill a Ledger A draft.
+        await tester.tap(
+          find.byKey(const Key('add.category.Expenses:Shopping')),
+        );
+        await tester.pump();
+        await tester.tap(find.byKey(const Key('add.key.8')));
+        await tester.tap(find.byKey(const Key('add.key.8')));
+        await tester.pump();
+        await tester.enterText(
+          find.byKey(const Key('add.payee')),
+          'Ledger A Secret Cafe',
+        );
+        await tester.pump();
+
+        // Tap AppBar sparkle -> Open model settings (pushes SettingsScreen).
+        await tester.tap(find.byKey(const Key('tally.onboarding.action')));
+        await tester.pumpAndSettle();
+        await tester.tap(
+          find.byKey(const Key('tally.onboarding.openSettings')),
+        );
+        await tester.pumpAndSettle();
+        expect(find.byType(SettingsScreen), findsOneWidget);
+
+        // Activate Ledger B inside Settings.
+        await host.container
+            .read(profilesProvider.notifier)
+            .activate('ledger-b');
+        await tester.pumpAndSettle();
+
+        // Pop SettingsScreen -> stale Ledger A entry screen auto-closes cleanly!
+        Navigator.of(tester.element(find.byType(SettingsScreen))).pop();
+        await tester.pumpAndSettle();
+
+        expect(find.byType(NewTransactionScreen), findsNothing);
+        expect(find.text('Ledger A Secret Cafe'), findsNothing);
+        expect(
+          requestsToB.where(
+            (r) =>
+                r.contains('/api/transactions/preview') ||
+                r.endsWith('/api/transactions'),
+          ),
+          isEmpty,
+        );
+      },
+    );
+
+    testWidgets(
+      '15. H2a: delayed simple result arriving after Save & add another is discarded and next entry uses K2',
+      (tester) async {
+        final backend = _ControllableFakeBackend(ignoreCancel: true);
+        backend.inferGate = Completer<String>();
+
+        final h = await _pumpEntryScreen(
+          tester,
+          modelState: _readyState(),
+          backend: backend,
+        );
+
+        // Build valid first manual draft.
+        await tester.tap(
+          find.byKey(const Key('add.category.Expenses:Shopping')),
+        );
+        await tester.pump();
+        await tester.tap(find.byKey(const Key('add.key.5')));
+        await tester.tap(find.byKey(const Key('add.key.0')));
+        await tester.pump();
+        await tester.enterText(
+          find.byKey(const Key('add.payee')),
+          'First Shop',
+        );
+        await tester.pump();
+
+        // Start in-flight smart-fill parse.
+        await tester.scrollUntilVisible(
+          find.byKey(const Key('tally.smartFill.input')),
+          -200,
+          scrollable: find.byType(Scrollable).first,
+        );
+        await tester.enterText(
+          find.byKey(const Key('tally.smartFill.input')),
+          'Corner Cafe 32 CNY WeChat',
+        );
+        await tester.pump();
+        await tester.tap(find.byKey(const Key('tally.smartFill.submit')));
+        await tester.pump();
+        expect(
+          find.byKey(const Key('tally.smartFill.progress')),
+          findsOneWidget,
+        );
+
+        // Tap Save & add another while inference is still in flight.
+        await tester.tap(find.byKey(const Key('add.key.again')));
+        await tester.pumpAndSettle();
+
+        expect(backend.cancelCalls, greaterThanOrEqualTo(1));
+        final firstKey = h.adapter.requests
+            .lastWhere(
+              (r) =>
+                  r.uri.path.endsWith('/api/transactions') &&
+                  r.method == 'POST',
+            )
+            .headers['Idempotency-Key'];
+        expect(firstKey, isNotNull);
+
+        // Now resolve the delayed backend with a simple result -> must be ignored!
+        backend.inferGate!.complete(
+          jsonEncode({
+            'date': '2026-12-26',
+            'time': null,
+            'flag': '*',
+            'payee': 'Stale Late Cafe',
+            'narration': 'Should not overwrite',
+            'postings': [
+              {
+                'account': 'Expenses:Food:Coffee',
+                'amount': '32.00',
+                'currency': 'CNY',
+              },
+              {
+                'account': 'Assets:WeChat',
+                'amount': '-32.00',
+                'currency': 'CNY',
+              },
+            ],
+            'tags': [],
+            'links': [],
+            'meta': {},
+            'confidence': 'high',
+            'suggested_account': null,
+            'note': null,
+          }),
+        );
+        await tester.pumpAndSettle();
+
+        expect(
+          find.byKey(const Key('tally.prefill.summaryBanner')),
+          findsNothing,
+        );
+        expect(
+          tester.widget<Text>(find.byKey(const Key('add.amount'))).data,
+          '¥0',
+        );
+        expect(find.text('Stale Late Cafe'), findsNothing);
+
+        // Dismiss the "Saved" snackbar covering the bottom keypad row.
+        ScaffoldMessenger.of(
+          tester.element(find.byType(NewTransactionScreen)),
+        ).hideCurrentSnackBar();
+        await tester.pumpAndSettle();
+
+        // Save second manual entry -> must use a brand new Idempotency-Key K2 != K1.
+        await tester.tap(
+          find.byKey(const Key('add.category.Expenses:Shopping')),
+        );
+        await tester.pump();
+        await tester.tap(find.byKey(const Key('add.key.2')));
+        await tester.tap(find.byKey(const Key('add.key.0')));
+        await tester.pump();
+        await tester.tap(find.byKey(const Key('add.key.save')));
+        await tester.pumpAndSettle();
+
+        final createKeys = h.adapter.requests
+            .where(
+              (r) =>
+                  r.uri.path.endsWith('/api/transactions') &&
+                  r.method == 'POST',
+            )
+            .map((r) => r.headers['Idempotency-Key'])
+            .toList();
+        expect(createKeys.length, 2);
+        expect(createKeys[1], isNot(equals(createKeys[0])));
+      },
+    );
+
+    testWidgets(
+      '16. H2b: delayed multi-leg result arriving after Save & add another does not push AdvancedEntryScreen or reuse consumed key',
+      (tester) async {
+        final backend = _ControllableFakeBackend(ignoreCancel: true);
+        backend.inferGate = Completer<String>();
+
+        final h = await _pumpEntryScreen(
+          tester,
+          modelState: _readyState(),
+          backend: backend,
+        );
+
+        await tester.tap(
+          find.byKey(const Key('add.category.Expenses:Shopping')),
+        );
+        await tester.pump();
+        await tester.tap(find.byKey(const Key('add.key.4')));
+        await tester.tap(find.byKey(const Key('add.key.0')));
+        await tester.pump();
+
+        await tester.enterText(
+          find.byKey(const Key('tally.smartFill.input')),
+          'Split dinner 100 CNY',
+        );
+        await tester.pump();
+        await tester.tap(find.byKey(const Key('tally.smartFill.submit')));
+        await tester.pump();
+
+        // Save & add another consumes key K1 and rotates to K2.
+        await tester.tap(find.byKey(const Key('add.key.again')));
+        await tester.pumpAndSettle();
+
+        // Late multi-leg completion arrives -> must NOT open AdvancedEntryScreen!
+        backend.inferGate!.complete(
+          jsonEncode({
+            'date': '2026-12-26',
+            'time': null,
+            'flag': '*',
+            'payee': 'Late Split',
+            'narration': '',
+            'postings': [
+              {
+                'account': 'Expenses:Food:Coffee',
+                'amount': '40.00',
+                'currency': 'CNY',
+              },
+              {
+                'account': 'Expenses:Food:Dining',
+                'amount': '60.00',
+                'currency': 'CNY',
+              },
+              {
+                'account': 'Assets:WeChat',
+                'amount': '-100.00',
+                'currency': 'CNY',
+              },
+            ],
+            'tags': [],
+            'links': [],
+            'meta': {},
+            'confidence': 'high',
+            'suggested_account': null,
+            'note': null,
+          }),
+        );
+        await tester.pumpAndSettle();
+
+        expect(find.byType(AdvancedEntryScreen), findsNothing);
+        expect(find.byType(NewTransactionScreen), findsOneWidget);
+
+        // Dismiss the "Saved" snackbar covering the bottom keypad row.
+        ScaffoldMessenger.of(
+          tester.element(find.byType(NewTransactionScreen)),
+        ).hideCurrentSnackBar();
+        await tester.pumpAndSettle();
+
+        // Next save uses K2 != K1.
+        await tester.tap(
+          find.byKey(const Key('add.category.Expenses:Shopping')),
+        );
+        await tester.pump();
+        await tester.tap(find.byKey(const Key('add.key.1')));
+        await tester.tap(find.byKey(const Key('add.key.5')));
+        await tester.pump();
+        await tester.tap(find.byKey(const Key('add.key.save')));
+        await tester.pumpAndSettle();
+
+        final createKeys = h.adapter.requests
+            .where(
+              (r) =>
+                  r.uri.path.endsWith('/api/transactions') &&
+                  r.method == 'POST',
+            )
+            .map((r) => r.headers['Idempotency-Key'])
+            .toList();
+        expect(createKeys.length, 2);
+        expect(createKeys[1], isNot(equals(createKeys[0])));
+      },
+    );
+
+    testWidgets(
+      '17. H2c: delayed multi-leg result arriving after manually opening Advanced does not stack a second AdvancedEntryScreen',
+      (tester) async {
+        final backend = _ControllableFakeBackend(ignoreCancel: true);
+        backend.inferGate = Completer<String>();
+
+        await _pumpEntryScreen(
+          tester,
+          modelState: _readyState(),
+          backend: backend,
+        );
+
+        await tester.enterText(
+          find.byKey(const Key('tally.smartFill.input')),
+          'Split 3 ways 90 CNY',
+        );
+        await tester.pump();
+        await tester.tap(find.byKey(const Key('tally.smartFill.submit')));
+        await tester.pump();
+
+        // Manually navigate to Advanced while inference is pending.
+        await tester.tap(find.byKey(const Key('add.mode.advanced')));
+        await tester.pumpAndSettle();
+        expect(find.byType(AdvancedEntryScreen), findsOneWidget);
+
+        // Release delayed multi-leg result -> must NOT push a second editor.
+        backend.inferGate!.complete(
+          jsonEncode({
+            'date': '2026-12-26',
+            'time': null,
+            'flag': '*',
+            'payee': 'Stacked Split',
+            'narration': '',
+            'postings': [
+              {
+                'account': 'Expenses:Food:Coffee',
+                'amount': '30.00',
+                'currency': 'CNY',
+              },
+              {
+                'account': 'Expenses:Food:Dining',
+                'amount': '60.00',
+                'currency': 'CNY',
+              },
+              {
+                'account': 'Assets:WeChat',
+                'amount': '-90.00',
+                'currency': 'CNY',
+              },
+            ],
+            'tags': [],
+            'links': [],
+            'meta': {},
+            'confidence': 'high',
+            'suggested_account': null,
+            'note': null,
+          }),
+        );
+        await tester.pumpAndSettle();
+
+        expect(find.byType(AdvancedEntryScreen), findsOneWidget);
+        expect(find.text('Stacked Split'), findsNothing);
+      },
+    );
+
+    testWidgets(
+      '18. M1: consecutive prefill Undo preserves prior sentinel + Gate 2 warning, and clear/history edits clear highlights',
+      (tester) async {
+        final backend = FakeTallyBackend(
+          queuedResponses: [
+            // Prefill 1: __UNCERTAIN__ + unanchored amount 500.00 (Gate 2 warning)
+            jsonEncode({
+              'date': '2026-12-26',
+              'time': null,
+              'flag': '!',
+              'payee': 'Mystery Mart',
+              'narration': 'Items',
+              'postings': [
+                {
+                  'account': '__UNCERTAIN__',
+                  'amount': '500.00',
+                  'currency': 'CNY',
+                },
+                {
+                  'account': 'Assets:WeChat',
+                  'amount': '-500.00',
+                  'currency': 'CNY',
+                },
+              ],
+              'tags': [],
+              'links': [],
+              'meta': {},
+              'confidence': 'low',
+              'suggested_account': null,
+              'note': null,
+            }),
+            // Prefill 2: clean expense
+            jsonEncode({
+              'date': '2026-12-26',
+              'time': null,
+              'flag': '*',
+              'payee': 'Corner Cafe',
+              'narration': 'Latte',
+              'postings': [
+                {
+                  'account': 'Expenses:Food:Coffee',
+                  'amount': '32.00',
+                  'currency': 'CNY',
+                },
+                {
+                  'account': 'Assets:WeChat',
+                  'amount': '-32.00',
+                  'currency': 'CNY',
+                },
+              ],
+              'tags': [],
+              'links': [],
+              'meta': {},
+              'confidence': 'high',
+              'suggested_account': null,
+              'note': null,
+            }),
+          ],
+        );
+
+        await _pumpEntryScreen(
+          tester,
+          modelState: _readyState(),
+          backend: backend,
+        );
+
+        // Prefill 1 -> shows both sentinel banner and Gate 2 numeric-anchor warning.
+        await tester.enterText(
+          find.byKey(const Key('tally.smartFill.input')),
+          'Mystery Mart via WeChat',
+        );
+        await tester.pump();
+        await tester.tap(find.byKey(const Key('tally.smartFill.submit')));
+        await tester.pumpAndSettle();
+
+        expect(find.byKey(const Key('tally.sentinel.banner')), findsOneWidget);
+        expect(
+          find.byKey(const Key('tally.warning.numericAnchor')),
+          findsOneWidget,
+        );
+        expect(
+          find.byKey(const Key('tally.amount.warningIcon')),
+          findsOneWidget,
+        );
+
+        // Prefill 2 -> replaces with clean coffee entry (no sentinel/warning).
+        await tester.enterText(
+          find.byKey(const Key('tally.smartFill.input')),
+          'Corner Cafe 32 CNY via WeChat',
+        );
+        await tester.pump();
+        await tester.tap(find.byKey(const Key('tally.smartFill.submit')));
+        await tester.pumpAndSettle();
+
+        expect(find.byKey(const Key('tally.sentinel.banner')), findsNothing);
+        expect(find.byKey(const Key('tally.amount.warningIcon')), findsNothing);
+
+        // Undo Prefill 2 -> restores Prefill 1's sentinel AND Gate 2 warning!
+        await tester.tap(find.byKey(const Key('tally.prefill.undo')));
+        await tester.pumpAndSettle();
+
+        expect(find.byKey(const Key('tally.sentinel.banner')), findsOneWidget);
+        expect(
+          find.byKey(const Key('tally.warning.numericAnchor')),
+          findsOneWidget,
+        );
+        expect(
+          find.byKey(const Key('tally.amount.warningIcon')),
+          findsOneWidget,
+        );
+
+        // Long-pressing backspace (clear amount) clears amount warning & highlight.
+        await tester.longPress(find.byKey(const Key('add.key.backspace')));
+        await tester.pumpAndSettle();
+
+        expect(
+          tester.widget<Text>(find.byKey(const Key('add.amount'))).data,
+          '¥0',
+        );
+        expect(find.byKey(const Key('tally.amount.warningIcon')), findsNothing);
+      },
+    );
+
+    testWidgets(
+      '19. M2: clearKvCache() error during LedgerSessionHost profile switch is caught and falls back to unload()',
+      (tester) async {
+        tester.view.physicalSize = const Size(1170, 2532);
+        tester.view.devicePixelRatio = 3.0;
+        addTearDown(tester.view.reset);
+
+        SharedPreferences.setMockInitialValues({});
+        final prefs = await SharedPreferences.getInstance();
+        final throwingBackend = _ThrowingClearKvBackend();
+
+        const p1 = ServerProfile(
+          id: 'p1',
+          name: 'Ledger A',
+          baseUrl: 'https://a.example.com',
+        );
+        const p2 = ServerProfile(
+          id: 'p2',
+          name: 'Ledger B',
+          baseUrl: 'https://b.example.com',
+        );
+
+        final probeKey = GlobalKey();
+        await tester.pumpWidget(
+          LedgerSessionHost(
+            initialProfiles: const ProfilesState(
+              profiles: [p1, p2],
+              activeId: 'p1',
+            ),
+            overrides: [
+              sharedPreferencesProvider.overrideWithValue(prefs),
+              secretStoreProvider.overrideWithValue(InMemorySecretStore()),
+              tallyBackendFactoryProvider.overrideWithValue(
+                (_, _) => throwingBackend,
+              ),
+            ],
+            child: MaterialApp(home: SizedBox(key: probeKey)),
+          ),
+        );
+        await tester.pump();
+
+        final containerA = ProviderScope.containerOf(probeKey.currentContext!);
+        final runtime = containerA.read(tallyRuntimeProvider);
+        await runtime.backend.warmUp('<|im_start|>system\nA<|im_end|>\n');
+
+        // Switch profile -> clearKvCache throws, caught cleanly, falls back to unload()!
+        await containerA.read(profilesProvider.notifier).activate('p2');
+        await tester.pumpAndSettle();
+
+        expect(tester.takeException(), isNull);
+        expect(throwingBackend.clearKvCacheCount, 1);
+        expect(throwingBackend.unloadCount, 1);
+      },
+    );
+
+    testWidgets(
+      '20. M3: NativeTallyBackend circuit-breaker on contextInit syncs TallyModelManager to unsupported in current session',
+      (tester) async {
+        tester.view.physicalSize = const Size(1170, 2532);
+        tester.view.devicePixelRatio = 3.0;
+        addTearDown(tester.view.reset);
+
+        SharedPreferences.setMockInitialValues({});
+        final prefs = await SharedPreferences.getInstance();
+        final circuitStore = SharedPrefsTallyCircuitBreakerStore(prefs);
+        final failingBackend = NativeTallyBackend(
+          configProvider: () =>
+              const TallyEngineConfig(modelPath: '/tmp/m.gguf'),
+          executor: _FailingExecutor(
+            const TallyNativeException(
+              TallyErrorCode.contextInit,
+              'Metal context init failed',
+            ),
+          ),
+          circuitBreakerStore: circuitStore,
+        );
+        addTearDown(failingBackend.dispose);
+
+        final manager = TallyModelManager(
+          prefs: prefs,
+          deviceSupportChecker: DefaultTallyDeviceSupportChecker(
+            circuitBreakerStore: circuitStore,
+          ),
+          autoInitialize: false,
+        );
+        manager.value = _readyState();
+        addTearDown(manager.dispose);
+
+        await tester.pumpWidget(
+          ProviderScope(
+            overrides: [
+              sharedPreferencesProvider.overrideWithValue(prefs),
+              activeProfileProvider.overrideWithValue(_profile),
+              ledgerClockOffsetProvider.overrideWith(
+                (ref) async => Duration.zero,
+              ),
+              pickerAccountsProvider.overrideWith(
+                (ref) async => _syntheticAccounts,
+              ),
+              ledgerOptionsProvider.overrideWith(
+                (ref) async =>
+                    const LedgerOptions({'operating_currency': 'CNY'}),
+              ),
+              commoditiesProvider.overrideWith(
+                (ref) async => {
+                  'CNY': Commodity(
+                    name: 'CNY',
+                    precision: 2,
+                    prefix: '¥',
+                    totalAmount: Decimal.zero,
+                  ),
+                },
+              ),
+              transactionHistoryProvider.overrideWith(_StubHistory.new),
+              forNewTransactionProvider.overrideWith(
+                (ref) async =>
+                    const ForNewTransaction(payees: [], accountNames: []),
+              ),
+              tallyModelManagerInstanceProvider.overrideWithValue(manager),
+              tallyBackendFactoryProvider.overrideWithValue(
+                (_, _) => failingBackend,
+              ),
+            ],
+            child: MaterialApp(
+              theme: zhangLightTheme,
+              locale: const Locale('en'),
+              localizationsDelegates: const [
+                AppLocalizations.delegate,
+                GlobalMaterialLocalizations.delegate,
+                GlobalWidgetsLocalizations.delegate,
+                GlobalCupertinoLocalizations.delegate,
+              ],
+              supportedLocales: AppLocalizations.supportedLocales,
+              home: const NewTransactionScreen(),
+            ),
+          ),
+        );
+        // Post-frame silent warm-up triggers contextInit -> trips circuit breaker
+        // -> syncs TallyModelManager to unsupported in the current session!
+        await tester.pumpAndSettle();
+
+        expect(failingBackend.isCircuitBroken, isTrue);
+        expect(circuitStore.readReason(), 'Metal context init failed');
+        expect(manager.value.stage, TallyModelStage.unsupported);
+        expect(find.byKey(const Key('tally.smartFill.bar')), findsNothing);
       },
     );
   });

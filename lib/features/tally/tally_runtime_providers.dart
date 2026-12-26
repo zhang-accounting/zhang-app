@@ -74,17 +74,33 @@ class TallyRuntime {
 
   /// Evicts the pinned ledger system-prompt KV prefix without unloading the
   /// 272 MB model weights when switching between `ServerProfile` sessions.
+  ///
+  /// If KV eviction fails (e.g. worker error), falls back to unloading the
+  /// backend so stale ledger accounts can never leak across profiles and no
+  /// uncaught async exception escapes.
   Future<void> onLedgerProfileChanged() async {
     if (_disposed) return;
-    await lifecycle.onLedgerProfileChanged();
+    try {
+      await lifecycle.onLedgerProfileChanged();
+    } catch (_) {
+      try {
+        await backend.unload();
+      } catch (_) {
+        // Best-effort safety teardown on ledger switch.
+      }
+    }
   }
 
-  /// Syncs an unrecoverable `unsupportedPlatform` runtime failure back into
-  /// [TallyModelManager] so both Settings and Entry UI degrade consistently.
-  Future<void> syncUnsupportedPlatform() async {
+  /// Syncs any tripped circuit-breaker or unsupported-platform runtime state
+  /// back into [TallyModelManager] so both Settings and Entry UI degrade
+  /// consistently within the current session.
+  Future<void> syncCircuitBreakerState() async {
     if (_disposed) return;
     await modelManager.initialize(force: true);
   }
+
+  /// Backwards-compatible alias for [syncCircuitBreakerState].
+  Future<void> syncUnsupportedPlatform() => syncCircuitBreakerState();
 
   void dispose() {
     if (_disposed) return;

@@ -106,13 +106,28 @@ class _LedgerSessionHostState extends State<LedgerSessionHost> {
     final old = _session.container;
     // Immediately evict the previous ledger's pinned KV system-prompt prefix
     // without unloading the 272 MB model weights so accounts never leak across
-    // server profiles.
+    // server profiles. If KV eviction fails, fall back to unloading so stale
+    // KV state is never reused and no uncaught async error escapes.
     final slotBackend = _tallyRuntimeSlot.current?.backend;
-    unawaited(_tallyRuntimeSlot.onLedgerProfileChanged());
+    unawaited(
+      _tallyRuntimeSlot.onLedgerProfileChanged().catchError((Object _) async {
+        if (slotBackend != null) {
+          try {
+            await slotBackend.unload();
+          } catch (_) {}
+        }
+      }),
+    );
     if (old.exists(tallyInferenceBackendProvider)) {
       final sessionBackend = old.read(tallyInferenceBackendProvider);
       if (!identical(sessionBackend, slotBackend)) {
-        unawaited(sessionBackend.clearKvCache());
+        unawaited(
+          sessionBackend.clearKvCache().catchError((Object _) async {
+            try {
+              await sessionBackend.unload();
+            } catch (_) {}
+          }),
+        );
       }
     }
     _ended.add(old);
