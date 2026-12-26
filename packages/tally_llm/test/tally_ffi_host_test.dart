@@ -44,6 +44,11 @@ Future<void> _runSecondParentIsolateClient(String libraryPath) async {
   }
 }
 
+/// Top-level launcher so the closure passed to [Isolate.run] captures ONLY
+/// [libraryPath] and never captures sibling test locals like `clientB`.
+Future<void> _spawnSecondParentIsolateClient(String libraryPath) =>
+    Isolate.run<void>(() => _runSecondParentIsolateClient(libraryPath));
+
 class _CrashingRealNativeApi implements TallyNativeApi {
   _CrashingRealNativeApi(
     this._inner, {
@@ -704,7 +709,7 @@ void main() {
           // Spawn an independent second parent isolate (separate Dart static
           // globals, same shared native dynamic library) that starts a client,
           // queries runtimeInfo, and disposes cleanly.
-          await Isolate.run(() => _runSecondParentIsolateClient(libPath));
+          await _spawnSecondParentIsolateClient(libPath);
 
           // Client B's engine MUST still be alive and functional.
           expect(probeApi.activeEngineCount(), 1);
