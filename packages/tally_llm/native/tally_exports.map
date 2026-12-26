@@ -8,7 +8,9 @@
     tally_signal_global_cancel;
     tally_query_available_memory;
     tally_available_memory_bytes;
+    tally_alloc_owner_epoch;
     tally_engine_create;
+    tally_engine_create_with_owner;
     tally_engine_set_prefix;
     tally_engine_generate;
     tally_engine_clear_kv;

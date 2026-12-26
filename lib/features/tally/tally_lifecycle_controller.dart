@@ -40,11 +40,9 @@ class TallyLifecycleController with WidgetsBindingObserver {
        _lifecycleStateProvider =
            lifecycleStateProvider ??
            (() => WidgetsBinding.instance.lifecycleState) {
-    if (backend is NativeTallyBackend) {
-      final nativeBackend = backend as NativeTallyBackend;
-      nativeBackend.claimLifecycleOwner(_lifecycleOwner);
-      nativeBackend.onActivity = _activityCallback;
-    }
+    // Do NOT claim backend ownership or overwrite onActivity until attach()
+    // (or explicit bindToBackend()) so constructing an unattached controller
+    // never steals the lifecycle gate from an actively attached controller.
     if (autoAttach) {
       attach();
     }
@@ -83,7 +81,33 @@ class TallyLifecycleController with WidgetsBindingObserver {
   bool get hasPendingBackgroundUnload => _backgroundTimer?.isActive ?? false;
   bool get hasPendingIdleUnload => _idleTimer?.isActive ?? false;
 
-  /// Registers this controller with [WidgetsBinding.instance] and immediately
+  /// Explicitly claims ownership of [backend]'s lifecycle gate and activity
+  /// hook. Called automatically by [attach] and may be called directly in
+  /// headless unit tests that drive [didChangeAppLifecycleState] manually.
+  void bindToBackend() {
+    if (_disposed) return;
+    if (backend is NativeTallyBackend) {
+      final nativeBackend = backend as NativeTallyBackend;
+      nativeBackend.claimLifecycleOwner(_lifecycleOwner);
+      nativeBackend.onActivity = _activityCallback;
+    }
+  }
+
+  void _unbindBackendIfOwner() {
+    if (backend is NativeTallyBackend) {
+      final nativeBackend = backend as NativeTallyBackend;
+      // Never lift background suspension on detach/disposal: releasing an old
+      // controller must neither impersonate a foreground resume nor override a
+      // newer controller that has taken over ownership.
+      nativeBackend.releaseLifecycleOwner(_lifecycleOwner);
+      if (identical(nativeBackend.onActivity, _activityCallback)) {
+        nativeBackend.onActivity = null;
+      }
+    }
+  }
+
+  /// Registers this controller with [WidgetsBinding.instance], transfers
+  /// backend lifecycle ownership + activity callback, and immediately
   /// synchronizes against the current [AppLifecycleState] so a controller
   /// attached while the app is already backgrounded still enforces the
   /// background suspension gate and unload schedule.
@@ -91,11 +115,7 @@ class TallyLifecycleController with WidgetsBindingObserver {
     if (_attached || _disposed) return;
     WidgetsBinding.instance.addObserver(this);
     _attached = true;
-    if (backend is NativeTallyBackend) {
-      final nativeBackend = backend as NativeTallyBackend;
-      nativeBackend.claimLifecycleOwner(_lifecycleOwner);
-      nativeBackend.onActivity = _activityCallback;
-    }
+    bindToBackend();
     final currentState = _lifecycleStateProvider();
     switch (currentState) {
       case AppLifecycleState.paused:
@@ -112,11 +132,13 @@ class TallyLifecycleController with WidgetsBindingObserver {
     }
   }
 
-  /// Unregisters from [WidgetsBinding.instance] without disposing timers.
+  /// Unregisters from [WidgetsBinding.instance] and conditionally releases
+  /// backend ownership without lifting any active background suspension gate.
   void detach() {
     if (!_attached) return;
     WidgetsBinding.instance.removeObserver(this);
     _attached = false;
+    _unbindBackendIfOwner();
   }
 
   /// Resets the 90-second idle unload timer after loading or returning to idle.
@@ -412,15 +434,6 @@ class TallyLifecycleController with WidgetsBindingObserver {
     if (tokenToEnd != null) {
       unawaited(_safeEndBackgroundTask(tokenToEnd));
     }
-    if (backend is NativeTallyBackend) {
-      final nativeBackend = backend as NativeTallyBackend;
-      // Never lift background suspension on disposal: tearing down an old
-      // controller must neither impersonate a foreground resume nor override a
-      // newer controller that has taken over ownership.
-      nativeBackend.releaseLifecycleOwner(_lifecycleOwner);
-      if (identical(nativeBackend.onActivity, _activityCallback)) {
-        nativeBackend.onActivity = null;
-      }
-    }
+    _unbindBackendIfOwner();
   }
 }

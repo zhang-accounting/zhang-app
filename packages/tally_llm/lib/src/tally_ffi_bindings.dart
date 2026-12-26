@@ -127,12 +127,26 @@ typedef _TallyQueryAvailableMemoryNative = Int32 Function(
 );
 typedef _TallyQueryAvailableMemoryDart = int Function(Pointer<Uint64> bytesOut);
 
+typedef _TallyAllocOwnerEpochNative = Uint64 Function();
+typedef _TallyAllocOwnerEpochDart = int Function();
+
 typedef _TallyEngineCreateNative = Pointer<TallyEngineOpaque> Function(
   Pointer<TallyConfigStruct> cfg,
   Pointer<Pointer<Utf8>> errOut,
 );
 typedef _TallyEngineCreateDart = Pointer<TallyEngineOpaque> Function(
   Pointer<TallyConfigStruct> cfg,
+  Pointer<Pointer<Utf8>> errOut,
+);
+
+typedef _TallyEngineCreateWithOwnerNative = Pointer<TallyEngineOpaque> Function(
+  Pointer<TallyConfigStruct> cfg,
+  Uint64 ownerEpoch,
+  Pointer<Pointer<Utf8>> errOut,
+);
+typedef _TallyEngineCreateWithOwnerDart = Pointer<TallyEngineOpaque> Function(
+  Pointer<TallyConfigStruct> cfg,
+  int ownerEpoch,
   Pointer<Pointer<Utf8>> errOut,
 );
 
@@ -246,7 +260,8 @@ abstract interface class TallyNativeApi {
   int availableMemoryBytes();
   TallyRuntimeInfo runtimeInfo();
   TallyEngineConfig defaultConfig();
-  int createEngine(TallyEngineConfig config);
+  int allocOwnerEpoch();
+  int createEngine(TallyEngineConfig config, {int ownerEpoch = 0});
   TallyPrefixStats setPrefix(
     int handle,
     String systemPrefix,
@@ -331,6 +346,23 @@ void Function(Pointer<Int32>, int) lookupNativeCancelFlagSetter({
   }
 }
 
+/// Binds `tally_alloc_owner_epoch` so every parent isolate allocates a
+/// process-wide unique non-zero owner epoch from the shared dynamic library.
+int Function() lookupNativeOwnerEpochAllocator({String? libraryPath}) {
+  final lib = openTallyDynamicLibrary(overridePath: libraryPath);
+  try {
+    return lib.lookupFunction<
+      _TallyAllocOwnerEpochNative,
+      _TallyAllocOwnerEpochDart
+    >('tally_alloc_owner_epoch');
+  } on ArgumentError catch (e) {
+    throw TallyNativeException(
+      TallyErrorCode.unsupportedPlatform,
+      'Missing tally_alloc_owner_epoch symbol: $e',
+    );
+  }
+}
+
 /// Binds `tally_engine_destroy_for_epoch` so the main isolate or a short-lived
 /// cleanup isolate can reclaim any native engine + GPU buffers owned by a
 /// worker isolate that exited unexpectedly.
@@ -382,10 +414,20 @@ class DynamicLibraryTallyNativeApi implements TallyNativeApi {
             _TallyQueryAvailableMemoryNative,
             _TallyQueryAvailableMemoryDart
           >('tally_query_available_memory'),
+      _allocOwnerEpoch = library
+          .lookupFunction<
+            _TallyAllocOwnerEpochNative,
+            _TallyAllocOwnerEpochDart
+          >('tally_alloc_owner_epoch'),
       _engineCreate = library
           .lookupFunction<_TallyEngineCreateNative, _TallyEngineCreateDart>(
             'tally_engine_create',
           ),
+      _engineCreateWithOwner = library
+          .lookupFunction<
+            _TallyEngineCreateWithOwnerNative,
+            _TallyEngineCreateWithOwnerDart
+          >('tally_engine_create_with_owner'),
       _engineSetPrefix = library
           .lookupFunction<
             _TallyEngineSetPrefixNative,
@@ -460,7 +502,9 @@ class DynamicLibraryTallyNativeApi implements TallyNativeApi {
   final _TallyCancelFlagSetDart _cancelFlagSet;
   final _TallyCancelFlagGetDart _cancelFlagGet;
   final _TallyQueryAvailableMemoryDart _queryAvailableMemory;
+  final _TallyAllocOwnerEpochDart _allocOwnerEpoch;
   final _TallyEngineCreateDart _engineCreate;
+  final _TallyEngineCreateWithOwnerDart _engineCreateWithOwner;
   final _TallyEngineSetPrefixDart _engineSetPrefix;
   final _TallyEngineGenerateDart _engineGenerate;
   final _TallyEngineClearKvDart _engineClearKv;
@@ -577,7 +621,10 @@ class DynamicLibraryTallyNativeApi implements TallyNativeApi {
   }
 
   @override
-  int createEngine(TallyEngineConfig config) {
+  int allocOwnerEpoch() => _allocOwnerEpoch();
+
+  @override
+  int createEngine(TallyEngineConfig config, {int ownerEpoch = 0}) {
     if (config.modelPath.codeUnits.contains(0)) {
       throw const TallyNativeException(
         TallyErrorCode.invalidArg,
@@ -603,7 +650,9 @@ class DynamicLibraryTallyNativeApi implements TallyNativeApi {
         ..reserved0 = 0
         ..minAvailableMemoryBytes = config.minAvailableMemoryBytes;
 
-      final handle = _engineCreate(cfgPtr, errOut);
+      final handle = ownerEpoch != 0
+          ? _engineCreateWithOwner(cfgPtr, ownerEpoch, errOut)
+          : _engineCreate(cfgPtr, errOut);
       if (handle == nullptr) {
         final code = TallyErrorCode.fromCode(_lastErrorCode());
         final msg = _consumeError(errOut, 'tally_engine_create failed');

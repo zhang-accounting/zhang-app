@@ -20,14 +20,21 @@ typedef TallyCancelFlagWriter = void Function(Pointer<Int32> flag, int value);
 
 /// Hook invoked after a Worker Isolate exits to reclaim any native engine
 /// handles bound to [ownerEpoch] before a replacement worker can load weights.
+///
+/// Must return `>= 0` (number of destroyed handles) on success, or `< 0` /
+/// throw on failure so the client retains [ownerEpoch] for retry and refuses
+/// reloading until reclamation succeeds.
 typedef TallyEpochReclaimer = FutureOr<int> Function(int ownerEpoch);
 
+/// Allocates a unique non-zero owner epoch for a newly spawned Worker Isolate.
+///
+/// In production this binds directly to `tally_alloc_owner_epoch()` inside the
+/// shared native dynamic library so epochs are process-wide unique across all
+/// Dart parent isolates.
+typedef TallyOwnerEpochAllocator = int Function();
+
 int _reclaimNativeEpochInIsolate(String? libraryPath, int ownerEpoch) {
-  try {
-    return lookupNativeEpochReclaimer(libraryPath: libraryPath)(ownerEpoch);
-  } on TallyNativeException {
-    return 0;
-  }
+  return lookupNativeEpochReclaimer(libraryPath: libraryPath)(ownerEpoch);
 }
 
 /// Top-level wrapper so the closure passed to [Isolate.run] captures ONLY
@@ -99,16 +106,18 @@ class IsolateTallyWorkerClient implements TallyRuntimeExecutor {
     this.apiFactory = _defaultNativeApiFactory,
     this.cancelFlagWriter,
     this.epochReclaimer,
+    this.ownerEpochAllocator,
     this.disposeTimeout = const Duration(seconds: 5),
     this.onWorkerExited,
   });
 
-  static int _globalOwnerEpochSeq = 0;
+  static int _fallbackTestEpochSeq = 0;
 
   final String? libraryPath;
   final TallyNativeApiFactory apiFactory;
   final TallyCancelFlagWriter? cancelFlagWriter;
   final TallyEpochReclaimer? epochReclaimer;
+  final TallyOwnerEpochAllocator? ownerEpochAllocator;
   final Duration disposeTimeout;
 
   @override
@@ -121,16 +130,22 @@ class IsolateTallyWorkerClient implements TallyRuntimeExecutor {
   SendPort? _workerSendPort;
   Completer<void>? _exitCompleter;
   Future<void>? _starting;
-  Future<void>? _pendingReclaim;
+  Future<void>? _reclaimDrainInFlight;
   Future<void>? _disposing;
   bool _disposed = false;
 
   TallyCancelFlagWriter? _resolvedCancelWriter;
+  TallyOwnerEpochAllocator? _resolvedEpochAllocator;
 
   int _nextRequestId = 1;
   int _cancelEpoch = 0;
   int _workerEpoch = 0;
   final Map<int, _PendingWorkerRequest> _pending = {};
+
+  /// Epochs whose exited worker has NOT yet been confirmed reclaimed. Until
+  /// this set is completely drained with non-negative results, spawning a new
+  /// worker / reloading weights is refused to prevent duplicate resident models.
+  final Set<int> _pendingReclaimEpochs = <int>{};
 
   /// Tracks ALL native cancel flags currently owned by in-flight or orphaned
   /// requests. Flags are ONLY removed and freed once the worker confirms FFI
@@ -140,7 +155,37 @@ class IsolateTallyWorkerClient implements TallyRuntimeExecutor {
   /// Exposed for tests to assert clean isolate termination & zero leaked flags.
   bool get hasExited => _exitCompleter == null || _exitCompleter!.isCompleted;
   int get ownedCancelFlagCount => _ownedCancelFlags.length;
+  int get pendingReclaimCount => _pendingReclaimEpochs.length;
   int get workerEpoch => _workerEpoch;
+
+  int _allocateOwnerEpoch() {
+    if (ownerEpochAllocator != null) {
+      final epoch = ownerEpochAllocator!();
+      if (epoch == 0) {
+        throw const TallyNativeException(
+          TallyErrorCode.internal,
+          'ownerEpochAllocator returned invalid epoch 0',
+        );
+      }
+      return epoch;
+    }
+    // Pure-Dart fake test doubles explicitly inject an epochReclaimer; real
+    // native paths (even when an explicit cancelFlagWriter is provided) MUST
+    // allocate globally unique non-zero epochs from the shared native library.
+    if (epochReclaimer != null) {
+      return ++_fallbackTestEpochSeq;
+    }
+    final allocator = _resolvedEpochAllocator ??=
+        lookupNativeOwnerEpochAllocator(libraryPath: libraryPath);
+    final epoch = allocator();
+    if (epoch == 0) {
+      throw const TallyNativeException(
+        TallyErrorCode.internal,
+        'tally_alloc_owner_epoch returned invalid epoch 0',
+      );
+    }
+    return epoch;
+  }
 
   TallyCancelFlagWriter _requireCancelWriter() {
     if (_resolvedCancelWriter != null) return _resolvedCancelWriter!;
@@ -161,17 +206,59 @@ class IsolateTallyWorkerClient implements TallyRuntimeExecutor {
     _requireCancelWriter()(ptr, value);
   }
 
-  Future<void> _awaitPendingReclaim() async {
-    while (_pendingReclaim != null) {
-      final pending = _pendingReclaim!;
+  Future<void> _drainPendingReclaims({required bool throwOnFailure}) async {
+    // Wait for any already-running reclamation drain to settle first.
+    while (_reclaimDrainInFlight != null) {
+      final active = _reclaimDrainInFlight!;
       try {
-        await pending;
-      } catch (_) {
-        // Reclamation errors are best-effort and must not wedge startup.
+        await active;
+      } catch (_) {}
+      if (identical(_reclaimDrainInFlight, active)) {
+        _reclaimDrainInFlight = null;
       }
-      if (identical(_pendingReclaim, pending)) {
-        _pendingReclaim = null;
+    }
+
+    if (_pendingReclaimEpochs.isEmpty) return;
+
+    Object? lastError;
+    final drainFuture = () async {
+      final libPath = libraryPath;
+      final customReclaimer = epochReclaimer;
+      final epochs = _pendingReclaimEpochs.toList(growable: false);
+      for (final epoch in epochs) {
+        try {
+          final int rc;
+          if (customReclaimer != null) {
+            rc = await customReclaimer(epoch);
+          } else {
+            rc = await _runNativeEpochReclaimOffUiThread(libPath, epoch);
+          }
+          if (rc >= 0) {
+            _pendingReclaimEpochs.remove(epoch);
+          } else {
+            lastError = 'reclaimer returned error code $rc for epoch $epoch';
+          }
+        } catch (e) {
+          lastError = e;
+        }
       }
+    }();
+
+    _reclaimDrainInFlight = drainFuture;
+    try {
+      await drainFuture;
+    } finally {
+      if (identical(_reclaimDrainInFlight, drainFuture)) {
+        _reclaimDrainInFlight = null;
+      }
+    }
+
+    if (_pendingReclaimEpochs.isNotEmpty && throwOnFailure) {
+      throw TallyNativeException(
+        TallyErrorCode.internal,
+        'Failed to reclaim native engine for exited worker epoch(s) '
+        '${_pendingReclaimEpochs.toList()}: $lastError',
+      );
     }
   }
 
@@ -182,9 +269,10 @@ class IsolateTallyWorkerClient implements TallyRuntimeExecutor {
         'IsolateTallyWorkerClient has been disposed',
       );
     }
-    // Wait for any crashed worker's native engine / Metal buffer reclamation
-    // to finish in the background before spawning a replacement worker.
-    await _awaitPendingReclaim();
+    // Wait for and retry any pending exited-worker engine reclamation; refuse
+    // spawning a new worker / reloading weights until all previous engines are
+    // confirmed reclaimed.
+    await _drainPendingReclaims(throwOnFailure: true);
     if (_disposed) {
       throw const TallyNativeException(
         TallyErrorCode.cancelled,
@@ -202,7 +290,9 @@ class IsolateTallyWorkerClient implements TallyRuntimeExecutor {
   }
 
   Future<void> _startIsolate() async {
-    final ownerEpoch = ++_globalOwnerEpochSeq;
+    // Allocate a process-wide unique non-zero owner epoch BEFORE spawning so
+    // multiple parent isolates sharing the same dynamic library never collide.
+    final ownerEpoch = _allocateOwnerEpoch();
     final readyCompleter = Completer<SendPort>();
     final exitCompleter = Completer<void>();
     final receivePort = ReceivePort();
@@ -320,39 +410,14 @@ class IsolateTallyWorkerClient implements TallyRuntimeExecutor {
     _starting = null;
     _workerEpoch++;
 
-    // Reclaim any native engine handle + Metal buffers still owned by the
-    // exited isolate off the UI thread BEFORE allowing any replacement worker
-    // to load weights or marking exit cleanup complete.
-    final prevReclaim = _pendingReclaim;
-    final libPath = libraryPath;
-    final customReclaimer = epochReclaimer;
-    final shouldReclaimNative =
-        customReclaimer != null || cancelFlagWriter == null;
-
-    Future<void> reclaimFuture;
-    if (shouldReclaimNative) {
-      reclaimFuture = () async {
-        if (prevReclaim != null) {
-          try {
-            await prevReclaim;
-          } catch (_) {}
-        }
-        try {
-          if (customReclaimer != null) {
-            await customReclaimer(exitedOwnerEpoch);
-          } else {
-            await _runNativeEpochReclaimOffUiThread(libPath, exitedOwnerEpoch);
-          }
-        } catch (_) {
-          // Best-effort cleanup; never crash the main isolate on exit.
-        }
-      }();
-      _pendingReclaim = reclaimFuture;
+    // Always reclaim any native engine handle + Metal buffers bound to
+    // exitedOwnerEpoch off the UI thread (independent of cancelFlagWriter).
+    // If reclamation fails, exitedOwnerEpoch remains in _pendingReclaimEpochs
+    // and _ensureStarted() refuses to reload until a retry succeeds.
+    if (exitedOwnerEpoch > 0) {
+      _pendingReclaimEpochs.add(exitedOwnerEpoch);
       unawaited(
-        reclaimFuture.whenComplete(() {
-          if (identical(_pendingReclaim, reclaimFuture)) {
-            _pendingReclaim = null;
-          }
+        _drainPendingReclaims(throwOnFailure: false).whenComplete(() {
           if (!exitCompleter.isCompleted) {
             exitCompleter.complete();
           }
@@ -766,8 +831,7 @@ void _workerEntryPoint(_WorkerInitMessage init) {
           final cfg = TallyEngineConfig.fromMap(
             raw['config']! as Map<Object?, Object?>,
           );
-          engineHandle = native.createEngine(cfg);
-          native.bindOwnerEpoch(engineHandle, init.ownerEpoch);
+          engineHandle = native.createEngine(cfg, ownerEpoch: init.ownerEpoch);
           sendOk(id, null);
           break;
 

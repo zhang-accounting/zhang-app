@@ -373,16 +373,29 @@ void test_real_tiny_gguf(const char* model_path) {
   TALLY_CHECK(std::string(gres.text, gres.text_len) == "{\"a\":1}");
   tally_result_free(&gres);
 
-  // 12. Process-level owner-epoch registry & one-shot atomic extraction.
-  tally_engine_bind_owner_epoch(engine, 42ULL);
-  TALLY_CHECK(tally_engine_destroy_for_epoch(0ULL) == 0);
-  TALLY_CHECK(tally_engine_destroy_for_epoch(99ULL) == 0);
+  // 12. Process-level owner-epoch allocator, atomic create_with_owner, and
+  //     zero-allocation one-shot extraction.
+  const uint64_t ep1 = tally_alloc_owner_epoch();
+  const uint64_t ep2 = tally_alloc_owner_epoch();
+  TALLY_CHECK(ep1 != 0ULL && ep2 != 0ULL && ep2 > ep1);
+  tally_engine_bind_owner_epoch(engine, ep1);
+  TALLY_CHECK(tally_engine_destroy_for_epoch(0ULL) == -1);
+  TALLY_CHECK(tally_engine_destroy_for_epoch(ep2) == 0);
   TALLY_CHECK(tally_active_engine_count() == 1);
-  TALLY_CHECK(tally_engine_destroy_for_epoch(42ULL) == 1);
+  TALLY_CHECK(tally_engine_destroy_for_epoch(ep1) == 1);
   TALLY_CHECK(tally_active_engine_count() == 0);
-  TALLY_CHECK(tally_engine_destroy_for_epoch(42ULL) == 0);
+  TALLY_CHECK(tally_engine_destroy_for_epoch(ep1) == 0);
   // Subsequent destroy of already-reclaimed handle is a safe no-op.
   tally_engine_destroy(engine);
+  TALLY_CHECK(tally_active_engine_count() == 0);
+
+  // Atomic create_with_owner registers owner_epoch before returning.
+  const uint64_t ep3 = tally_alloc_owner_epoch();
+  tally_engine* owned_engine = tally_engine_create_with_owner(&cfg, ep3, &err);
+  TALLY_CHECK(owned_engine != nullptr);
+  TALLY_CHECK(err == nullptr);
+  TALLY_CHECK(tally_active_engine_count() == 1);
+  TALLY_CHECK(tally_engine_destroy_for_epoch(ep3) == 1);
   TALLY_CHECK(tally_active_engine_count() == 0);
 }
 

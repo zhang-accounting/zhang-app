@@ -141,12 +141,29 @@ TALLY_API int32_t tally_query_available_memory(uint64_t* bytes_out);
 TALLY_API uint64_t tally_available_memory_bytes(void);
 
 /**
+ * Atomically allocates a process-wide unique non-zero owner epoch across all
+ * threads and Dart isolates sharing this dynamic library.
+ */
+TALLY_API uint64_t tally_alloc_owner_epoch(void);
+
+/**
  * Creates a model + context engine handle.
  * On failure returns NULL, sets tally_last_error_code(), and optionally
  * populates *err_out (caller must free with tally_free_string()).
  */
 TALLY_API tally_engine* tally_engine_create(
     const tally_config* cfg,
+    char** err_out);
+
+/**
+ * Creates a model + context engine handle and atomically registers it under
+ * owner_epoch before returning so no unowned handle window exists if the
+ * caller exits immediately after creation. Passing owner_epoch == 0 creates an
+ * unowned standalone handle (identical to tally_engine_create()).
+ */
+TALLY_API tally_engine* tally_engine_create_with_owner(
+    const tally_config* cfg,
+    uint64_t owner_epoch,
     char** err_out);
 
 /**
@@ -206,9 +223,10 @@ TALLY_API void tally_engine_bind_owner_epoch(tally_engine* handle,
 
 /**
  * Atomically extracts and destroys all live engines bound to owner_epoch
- * (ignoring owner_epoch == 0). Shares one-shot ownership extraction with
- * tally_engine_destroy() so double-free is impossible. Returns the number of
- * destroyed engines.
+ * without heap allocation. Shares one-shot ownership extraction with
+ * tally_engine_destroy() so double-free is impossible.
+ * - Returns >= 0 (number of destroyed engines) on success.
+ * - Returns -1 if owner_epoch == 0 (invalid argument) or on internal failure.
  */
 TALLY_API int32_t tally_engine_destroy_for_epoch(uint64_t owner_epoch);
 

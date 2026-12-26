@@ -21,10 +21,37 @@ TallyNativeApi _crashingRealNativeApiFactory(String? libraryPath) =>
       DynamicLibraryTallyNativeApi.open(libraryPath: libraryPath),
     );
 
+/// Top-level real native wrapper that kills the worker isolate immediately
+/// after `tally_engine_create_with_owner` returns, before Dart can confirm or
+/// send any reply to the parent isolate.
+TallyNativeApi _crashAfterCreateRealNativeApiFactory(String? libraryPath) =>
+    _CrashingRealNativeApi(
+      DynamicLibraryTallyNativeApi.open(libraryPath: libraryPath),
+      crashImmediatelyAfterCreate: true,
+    );
+
+/// Runs an independent parent isolate client that queries runtimeInfo and
+/// disposes cleanly while another parent isolate holds a live engine.
+Future<void> _runSecondParentIsolateClient(String libraryPath) async {
+  final clientA = IsolateTallyWorkerClient(libraryPath: libraryPath);
+  try {
+    final info = await clientA.runtimeInfo();
+    if (info.abiVersion != kTallyExpectedAbiVersion) {
+      throw StateError('Unexpected ABI version: ${info.abiVersion}');
+    }
+  } finally {
+    await clientA.dispose();
+  }
+}
+
 class _CrashingRealNativeApi implements TallyNativeApi {
-  _CrashingRealNativeApi(this._inner);
+  _CrashingRealNativeApi(
+    this._inner, {
+    this.crashImmediatelyAfterCreate = false,
+  });
 
   final DynamicLibraryTallyNativeApi _inner;
+  final bool crashImmediatelyAfterCreate;
 
   @override
   int abiVersion() => _inner.abiVersion();
@@ -45,7 +72,16 @@ class _CrashingRealNativeApi implements TallyNativeApi {
   @override
   TallyEngineConfig defaultConfig() => _inner.defaultConfig();
   @override
-  int createEngine(TallyEngineConfig config) => _inner.createEngine(config);
+  int allocOwnerEpoch() => _inner.allocOwnerEpoch();
+  @override
+  int createEngine(TallyEngineConfig config, {int ownerEpoch = 0}) {
+    final handle = _inner.createEngine(config, ownerEpoch: ownerEpoch);
+    if (crashImmediatelyAfterCreate) {
+      Isolate.current.kill(priority: Isolate.immediate);
+      while (true) {}
+    }
+    return handle;
+  }
   @override
   TallyPrefixStats setPrefix(
     int handle,
@@ -625,6 +661,242 @@ void main() {
           }
 
           await worker.unload();
+          expect(probeApi.activeEngineCount(), 0);
+        },
+      );
+
+      test(
+        'two independent parent isolates allocate unique native owner epochs '
+        'so disposing client A never destroys client B live engine',
+        () async {
+          if (requireRealGguf) {
+            expect(testGgufPath, isNotNull);
+            expect(File(testGgufPath!).existsSync(), isTrue);
+          }
+          if (testGgufPath == null || testGgufPath.isEmpty) return;
+
+          final libPath = nativeLibPath!;
+          final probeApi = DynamicLibraryTallyNativeApi.open(
+            libraryPath: libPath,
+          );
+          expect(probeApi.activeEngineCount(), 0);
+
+          final clientB = IsolateTallyWorkerClient(libraryPath: libPath);
+          addTearDown(() async {
+            await clientB.unload();
+            await clientB.dispose();
+            expect(clientB.hasExited, isTrue);
+            expect(probeApi.activeEngineCount(), 0);
+          });
+
+          await clientB.load(
+            TallyEngineConfig(
+              modelPath: testGgufPath,
+              nCtx: 256,
+              nBatch: 64,
+              nUbatch: 32,
+              nGpuLayers: 0,
+              minAvailableMemoryBytes: 0,
+            ),
+          );
+          expect(probeApi.activeEngineCount(), 1);
+
+          // Spawn an independent second parent isolate (separate Dart static
+          // globals, same shared native dynamic library) that starts a client,
+          // queries runtimeInfo, and disposes cleanly.
+          await Isolate.run(() => _runSecondParentIsolateClient(libPath));
+
+          // Client B's engine MUST still be alive and functional.
+          expect(probeApi.activeEngineCount(), 1);
+          final res = await clientB.infer(
+            systemPrefix: '',
+            prefixHash: '',
+            userSuffix: 'U:1',
+            gbnfGrammar: 'root ::= "{\\"a\\":1}"',
+            maxTokens: 32,
+          );
+          expect(res.cancelled, isFalse);
+          expect(res.text, '{"a":1}');
+
+          await clientB.unload();
+          expect(probeApi.activeEngineCount(), 0);
+        },
+      );
+
+      test(
+        'crash immediately after tally_engine_create_with_owner returns still '
+        'reclaims engine cleanly back to baseline 0',
+        () async {
+          if (requireRealGguf) {
+            expect(testGgufPath, isNotNull);
+            expect(File(testGgufPath!).existsSync(), isTrue);
+          }
+          if (testGgufPath == null || testGgufPath.isEmpty) return;
+
+          final libPath = nativeLibPath!;
+          final probeApi = DynamicLibraryTallyNativeApi.open(
+            libraryPath: libPath,
+          );
+          expect(probeApi.activeEngineCount(), 0);
+
+          final worker = IsolateTallyWorkerClient(
+            libraryPath: libPath,
+            apiFactory: _crashAfterCreateRealNativeApiFactory,
+          );
+          addTearDown(() async {
+            await worker.dispose();
+            expect(worker.hasExited, isTrue);
+            expect(probeApi.activeEngineCount(), 0);
+          });
+
+          await expectLater(
+            worker.load(
+              TallyEngineConfig(
+                modelPath: testGgufPath,
+                nCtx: 256,
+                nBatch: 64,
+                nUbatch: 32,
+                nGpuLayers: 0,
+                minAvailableMemoryBytes: 0,
+              ),
+            ),
+            throwsA(isA<TallyNativeException>()),
+          );
+
+          // Wait for background epoch reclamation to finish cleanly.
+          await worker.runtimeInfo();
+          expect(worker.pendingReclaimCount, 0);
+          expect(probeApi.activeEngineCount(), 0);
+        },
+      );
+
+      test(
+        'explicit real cancelFlagWriter still reclaims crashed engine, and '
+        'failed reclamation refuses reload until retry succeeds',
+        () async {
+          if (requireRealGguf) {
+            expect(testGgufPath, isNotNull);
+            expect(File(testGgufPath!).existsSync(), isTrue);
+          }
+          if (testGgufPath == null || testGgufPath.isEmpty) return;
+
+          final libPath = nativeLibPath!;
+          final probeApi = DynamicLibraryTallyNativeApi.open(
+            libraryPath: libPath,
+          );
+          expect(probeApi.activeEngineCount(), 0);
+
+          final cfg = TallyEngineConfig(
+            modelPath: testGgufPath,
+            nCtx: 256,
+            nBatch: 64,
+            nUbatch: 32,
+            nGpuLayers: 0,
+            minAvailableMemoryBytes: 0,
+          );
+
+          // Part 1: Explicit real atomic cancelFlagWriter without custom
+          // epochReclaimer MUST still reclaim on crash.
+          final realWriterWorker = IsolateTallyWorkerClient(
+            libraryPath: libPath,
+            apiFactory: _crashingRealNativeApiFactory,
+            cancelFlagWriter: lookupNativeCancelFlagSetter(
+              libraryPath: libPath,
+            ),
+          );
+          addTearDown(() async {
+            await realWriterWorker.unload();
+            await realWriterWorker.dispose();
+            expect(realWriterWorker.hasExited, isTrue);
+          });
+
+          await realWriterWorker.load(cfg);
+          expect(probeApi.activeEngineCount(), 1);
+          await expectLater(
+            realWriterWorker.infer(
+              systemPrefix: '',
+              prefixHash: '',
+              userSuffix: 'CRASH_REAL_WORKER',
+              maxTokens: 8,
+            ),
+            throwsA(isA<TallyNativeException>()),
+          );
+          await realWriterWorker.load(cfg);
+          expect(probeApi.activeEngineCount(), 1);
+          await realWriterWorker.unload();
+          expect(probeApi.activeEngineCount(), 0);
+
+          // Part 2: Inject failing reclaimer -> reload MUST be refused until
+          // retry succeeds.
+          var allowReclaim = false;
+          final realReclaimer = lookupNativeEpochReclaimer(
+            libraryPath: libPath,
+          );
+          final realEpochAlloc = lookupNativeOwnerEpochAllocator(
+            libraryPath: libPath,
+          );
+          final gatedWorker = IsolateTallyWorkerClient(
+            libraryPath: libPath,
+            apiFactory: _crashingRealNativeApiFactory,
+            ownerEpochAllocator: realEpochAlloc,
+            epochReclaimer: (int epoch) {
+              if (!allowReclaim) {
+                return -1;
+              }
+              return realReclaimer(epoch);
+            },
+          );
+          addTearDown(() async {
+            allowReclaim = true;
+            await gatedWorker.unload();
+            await gatedWorker.dispose();
+            expect(gatedWorker.hasExited, isTrue);
+            expect(probeApi.activeEngineCount(), 0);
+          });
+
+          await gatedWorker.load(cfg);
+          expect(probeApi.activeEngineCount(), 1);
+
+          await expectLater(
+            gatedWorker.infer(
+              systemPrefix: '',
+              prefixHash: '',
+              userSuffix: 'CRASH_REAL_WORKER',
+              maxTokens: 8,
+            ),
+            throwsA(isA<TallyNativeException>()),
+          );
+
+          // Wait briefly for the failed exit drain attempt to settle.
+          final sw = Stopwatch()..start();
+          while (!gatedWorker.hasExited && sw.elapsedMilliseconds < 2000) {
+            await Future<void>.delayed(const Duration(milliseconds: 10));
+          }
+          expect(gatedWorker.pendingReclaimCount, 1);
+          expect(probeApi.activeEngineCount(), 1);
+
+          // Reload MUST fail while reclamation keeps failing (never 2 engines).
+          await expectLater(
+            gatedWorker.load(cfg),
+            throwsA(
+              isA<TallyNativeException>().having(
+                (e) => e.code,
+                'code',
+                TallyErrorCode.internal,
+              ),
+            ),
+          );
+          expect(gatedWorker.pendingReclaimCount, 1);
+          expect(probeApi.activeEngineCount(), 1);
+
+          // Once reclamation succeeds on retry, reload proceeds cleanly with 1
+          // live engine.
+          allowReclaim = true;
+          await gatedWorker.load(cfg);
+          expect(gatedWorker.pendingReclaimCount, 0);
+          expect(probeApi.activeEngineCount(), 1);
+
+          await gatedWorker.unload();
           expect(probeApi.activeEngineCount(), 0);
         },
       );

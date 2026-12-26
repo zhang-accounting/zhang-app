@@ -43,7 +43,9 @@ _tally_cancel_flag_get
 _tally_signal_global_cancel
 _tally_query_available_memory
 _tally_available_memory_bytes
+_tally_alloc_owner_epoch
 _tally_engine_create
+_tally_engine_create_with_owner
 _tally_engine_set_prefix
 _tally_engine_generate
 _tally_engine_clear_kv

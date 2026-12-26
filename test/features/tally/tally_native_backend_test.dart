@@ -18,6 +18,10 @@ void _testFakeCancelFlagWriter(Pointer<Int32> flag, int value) {
   flag.value = value;
 }
 
+/// Explicit test-only no-op epoch reclaimer for pure-Dart fake worker isolates
+/// that do not open a real native `.so` / `.framework`.
+int _testNoOpEpochReclaimer(int ownerEpoch) => 0;
+
 /// Top-level fake native API factory that runs inside a real background
 /// `Isolate` to exercise `IsolateTallyWorkerClient`, cancel-flag ownership,
 /// atomic prefix+generate reconciliation, streaming token ports, and lifecycle
@@ -103,8 +107,13 @@ class _IsolateFakeNativeApi implements TallyNativeApi {
   @override
   TallyEngineConfig defaultConfig() => const TallyEngineConfig(modelPath: '');
 
+  int _nextEpoch = 1;
+
   @override
-  int createEngine(TallyEngineConfig config) {
+  int allocOwnerEpoch() => _nextEpoch++;
+
+  @override
+  int createEngine(TallyEngineConfig config, {int ownerEpoch = 0}) {
     if (mode == 'unsupported') {
       throw const TallyNativeException(
         TallyErrorCode.unsupportedPlatform,
@@ -125,7 +134,7 @@ class _IsolateFakeNativeApi implements TallyNativeApi {
       }
     }
     final handle = _nextHandle++;
-    _engines[handle] = _FakeEngineState();
+    _engines[handle] = _FakeEngineState()..ownerEpoch = ownerEpoch;
     return handle;
   }
 
@@ -587,6 +596,7 @@ void main() {
       libraryPath: mode,
       apiFactory: _createIsolateFakeApi,
       cancelFlagWriter: _testFakeCancelFlagWriter,
+      epochReclaimer: _testNoOpEpochReclaimer,
       disposeTimeout: disposeTimeout,
     );
     final backend = NativeTallyBackend(
@@ -796,6 +806,7 @@ void main() {
         libraryPath: 'delayed_ignore_cancel',
         apiFactory: _createIsolateFakeApi,
         cancelFlagWriter: _testFakeCancelFlagWriter,
+        epochReclaimer: _testNoOpEpochReclaimer,
         disposeTimeout: const Duration(milliseconds: 40),
       );
       await worker.load(const TallyEngineConfig(modelPath: '/tmp/tally.gguf'));
@@ -835,6 +846,7 @@ void main() {
         libraryPath: 'normal',
         apiFactory: _createIsolateFakeApi,
         cancelFlagWriter: _testFakeCancelFlagWriter,
+        epochReclaimer: _testNoOpEpochReclaimer,
       );
       final infoFuture = worker.runtimeInfo();
       final expectInfoErr = expectLater(
@@ -1143,7 +1155,7 @@ void main() {
         final controller = TallyLifecycleController(
           backend: backend,
           backgroundTaskBridge: _FakeBackgroundTaskBridge(),
-        );
+        )..bindToBackend();
 
         expect(
           backend.warmUp('OVERFLOW'),
@@ -1172,7 +1184,7 @@ void main() {
         final controller = TallyLifecycleController(
           backend: backend,
           backgroundTaskBridge: _FakeBackgroundTaskBridge(),
-        );
+        )..bindToBackend();
 
         backend.infer(buildRequest('sys', 'usr'));
         async.flushMicrotasks();
@@ -1196,7 +1208,7 @@ void main() {
         final controller = TallyLifecycleController(
           backend: backend,
           backgroundTaskBridge: _FakeBackgroundTaskBridge(),
-        );
+        )..bindToBackend();
 
         backend.ensureLoaded();
         async.flushMicrotasks();
@@ -1268,7 +1280,7 @@ void main() {
             backgroundSafetyMargin: const Duration(seconds: 3),
             backgroundTaskBridge: bg,
             clock: () => async.getClock(DateTime(2026, 12, 26, 12)).now(),
-          );
+          )..bindToBackend();
 
           // 1. Even when initially unloaded, entering background blocks new
           //    warmUp/infer/ensureLoaded attempts so nothing loads in background.
@@ -1458,6 +1470,76 @@ void main() {
           );
           expect(backend.isBackgroundSuspended, isFalse);
           controllerC.dispose();
+        });
+      },
+    );
+
+    test(
+      'constructing an unattached controller B does not steal ownership or '
+      'onActivity from attached controller A across pause and resume',
+      () {
+        TestWidgetsFlutterBinding.ensureInitialized();
+        fakeAsync((async) {
+          final exec = _SyncTimerExecutor();
+          final backend = NativeTallyBackend(
+            configProvider: () => const TallyEngineConfig(modelPath: '/m.gguf'),
+            executor: exec,
+          );
+          final bg = _FakeBackgroundTaskBridge(grant: true);
+
+          final controllerA = TallyLifecycleController(
+            backend: backend,
+            backgroundTaskBridge: bg,
+            lifecycleStateProvider: () => AppLifecycleState.resumed,
+            clock: () => async.getClock(DateTime(2026, 12, 26, 12)).now(),
+            autoAttach: true,
+          );
+          final hookA = backend.onActivity;
+          expect(hookA, isNotNull);
+
+          // Construct controller B with autoAttach: false (not attached yet).
+          final controllerB = TallyLifecycleController(
+            backend: backend,
+            backgroundTaskBridge: bg,
+            lifecycleStateProvider: () => AppLifecycleState.resumed,
+            clock: () => async.getClock(DateTime(2026, 12, 26, 12)).now(),
+            autoAttach: false,
+          );
+          expect(controllerB.isAttached, isFalse);
+          // B MUST NOT have stolen onActivity or lifecycle ownership from A.
+          expect(identical(backend.onActivity, hookA), isTrue);
+
+          // Pause arrives on A (the attached observer): MUST suspend backend
+          // and block new loads even though backend started unloaded.
+          controllerA.didChangeAppLifecycleState(AppLifecycleState.paused);
+          async.flushMicrotasks();
+          expect(backend.isBackgroundSuspended, isTrue);
+
+          TallyInferenceResponse? blocked;
+          backend.infer(buildRequest('sys', 'usr')).then((r) => blocked = r);
+          async.flushMicrotasks();
+          expect(blocked?.cancelled, isTrue);
+          expect(exec.loadCount, 0);
+
+          // Resume arrives on A: MUST lift suspension and allow infer cleanly.
+          controllerA.didChangeAppLifecycleState(AppLifecycleState.resumed);
+          async.flushMicrotasks();
+          expect(backend.isBackgroundSuspended, isFalse);
+
+          TallyInferenceResponse? resumedRes;
+          backend.infer(buildRequest('sys', 'usr')).then((r) => resumedRes = r);
+          async.flushMicrotasks();
+          expect(resumedRes?.cancelled, isFalse);
+          expect(exec.loadCount, 1);
+
+          // Detaching A while paused preserves suspension and unbinds A cleanly.
+          controllerA.didChangeAppLifecycleState(AppLifecycleState.paused);
+          controllerA.detach();
+          expect(backend.isBackgroundSuspended, isTrue);
+          expect(backend.onActivity, isNull);
+
+          controllerB.dispose();
+          controllerA.dispose();
         });
       },
     );
@@ -1756,6 +1838,7 @@ void main() {
           libraryPath: 'echo_prefix',
           apiFactory: _createIsolateFakeApi,
           cancelFlagWriter: _testFakeCancelFlagWriter,
+          epochReclaimer: _testNoOpEpochReclaimer,
         );
         addTearDown(() async {
           await worker.unload();
