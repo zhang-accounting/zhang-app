@@ -26,10 +26,12 @@ import sys
 import tarfile
 import tempfile
 import threading
+import unittest
 from pathlib import Path
 
 SCRIPTS_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPTS_DIR))
+import check_android_16kb as elf16kb_checker  # noqa: E402
 import check_ios_entitlement as ent_checker  # noqa: E402
 
 
@@ -268,7 +270,7 @@ def test_android_copy_helper_java() -> None:
         return
 
     pkg_root = SCRIPTS_DIR.parent
-    helper_src = (
+    java_main_dir = (
         pkg_root
         / "android"
         / "src"
@@ -277,27 +279,185 @@ def test_android_copy_helper_java() -> None:
         / "com"
         / "zhangaccounting"
         / "tally_llm"
-        / "TallyFileCopyHelper.java"
     )
-    test_src = pkg_root / "android" / "test_java" / "TallyFileCopyHelperTest.java"
-    assert helper_src.is_file(), f"Missing {helper_src}"
-    assert test_src.is_file(), f"Missing {test_src}"
+    copy_helper_src = java_main_dir / "TallyFileCopyHelper.java"
+    ocr_helper_src = java_main_dir / "TallyOcrHelper.java"
+    copy_test_src = pkg_root / "android" / "test_java" / "TallyFileCopyHelperTest.java"
+    ocr_test_src = pkg_root / "android" / "test_java" / "TallyOcrHelperTest.java"
+    for path in (copy_helper_src, ocr_helper_src, copy_test_src, ocr_test_src):
+        assert path.is_file(), f"Missing {path}"
 
     with tempfile.TemporaryDirectory() as td:
         subprocess.run(
-            [javac, "-d", td, str(helper_src), str(test_src)],
+            [
+                javac,
+                "-d",
+                td,
+                str(copy_helper_src),
+                str(ocr_helper_src),
+                str(copy_test_src),
+                str(ocr_test_src),
+            ],
             check=True,
         )
-        proc = subprocess.run(
-            [java, "-cp", td, "com.zhangaccounting.tally_llm.TallyFileCopyHelperTest"],
-            check=True,
-            capture_output=True,
-            text=True,
-        )
-        print(proc.stdout.strip())
+        for main_cls in (
+            "com.zhangaccounting.tally_llm.TallyFileCopyHelperTest",
+            "com.zhangaccounting.tally_llm.TallyOcrHelperTest",
+        ):
+            proc = subprocess.run(
+                [java, "-cp", td, main_cls],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            print(proc.stdout.strip())
+
+
+def test_android_16kb_elf_and_relro_checker() -> None:
+    # 1. No LOAD segments -> FAIL
+    ok, _ = elf16kb_checker.check_program_headers_16kb("empty.so", "Program Headers:\n")
+    assert not ok, "ELF with no LOAD segments must fail"
+
+    # 2. 4 KB LOAD alignment -> FAIL
+    sample_4kb = """
+Program Headers:
+  Type           Offset   VirtAddr           PhysAddr           FileSiz  MemSiz   Flg Align
+  LOAD           0x000000 0x0000000000000000 0x0000000000000000 0x001000 0x001000 R E 0x1000
+  LOAD           0x001000 0x0000000000002000 0x0000000000002000 0x000400 0x000800 RW  0x1000
+"""
+    ok, _ = elf16kb_checker.check_program_headers_16kb("bad4k.so", sample_4kb)
+    assert not ok, "4 KB LOAD alignment must fail"
+
+    # 3. 16 KB LOAD alignment BUT bad GNU_RELRO tail sharing page with writable data -> FAIL
+    sample_bad_relro = """
+Program Headers:
+  Type           Offset   VirtAddr           PhysAddr           FileSiz  MemSiz   Flg Align
+  LOAD           0x000000 0x0000000000000000 0x0000000000000000 0x003000 0x003000 R E 0x4000
+  LOAD           0x004000 0x0000000000004000 0x0000000000004000 0x002400 0x002400 RW  0x4000
+  GNU_RELRO      0x004000 0x0000000000004000 0x0000000000004000 0x001000 0x001000 R   0x1
+"""
+    ok, _ = elf16kb_checker.check_program_headers_16kb("bad_relro.so", sample_bad_relro)
+    assert not ok, "Unaligned GNU_RELRO end inside writable LOAD must fail"
+
+    # 4. 16 KB LOAD + 16 KB aligned GNU_RELRO end -> PASS
+    sample_good_relro = """
+Program Headers:
+  Type           Offset   VirtAddr           PhysAddr           FileSiz  MemSiz   Flg Align
+  LOAD           0x000000 0x0000000000000000 0x0000000000000000 0x003000 0x003000 R E 0x4000
+  LOAD           0x004000 0x0000000000004000 0x0000000000004000 0x006000 0x006000 RW  0x4000
+  GNU_RELRO      0x004000 0x0000000000004000 0x0000000000004000 0x004000 0x004000 R   0x1
+"""
+    ok, _ = elf16kb_checker.check_program_headers_16kb("good_relro.so", sample_good_relro)
+    assert ok, "16 KB aligned LOAD + 16 KB aligned GNU_RELRO end must pass"
+
+    # 5. 16 KB LOAD + full-segment GNU_RELRO (no writable data past relro_end) -> PASS
+    sample_full_relro = """
+Program Headers:
+  Type           Offset   VirtAddr           PhysAddr           FileSiz  MemSiz   Flg Align
+  LOAD           0x000000 0x0000000000000000 0x0000000000000000 0x003000 0x003000 R E 0x4000
+  LOAD           0x004000 0x0000000000004000 0x0000000000004000 0x001000 0x001000 RW  0x4000
+  GNU_RELRO      0x004000 0x0000000000004000 0x0000000000004000 0x001000 0x001000 R   0x1
+"""
+    ok, _ = elf16kb_checker.check_program_headers_16kb("full_relro.so", sample_full_relro)
+    assert ok, "Full-segment GNU_RELRO with no trailing writable data must pass"
+
+    # 6. Empty flags (7-column) 4 KB LOAD segment -> FAIL (N1)
+    sample_empty_flags_4kb = """
+Program Headers:
+  Type           Offset   VirtAddr           PhysAddr           FileSiz  MemSiz   Flg Align
+  LOAD           0x000000 0x0000000000000000 0x0000000000000000 0x003000 0x003000 R E 0x4000
+  LOAD           0x004000 0x0000000000004000 0x0000000000004000 0x002400 0x002400     0x1000
+"""
+    ok, _ = elf16kb_checker.check_program_headers_16kb(
+        "empty_flags_4k.so", sample_empty_flags_4kb
+    )
+    assert not ok, "7-column empty-flags 4 KB LOAD must fail"
+
+    # 7. Empty flags (7-column) GNU_RELRO leaving writable tail page -> FAIL (N1)
+    sample_empty_flags_bad_relro = """
+Program Headers:
+  Type           Offset   VirtAddr           PhysAddr           FileSiz  MemSiz   Flg Align
+  LOAD           0x000000 0x0000000000000000 0x0000000000000000 0x003000 0x003000 R E 0x4000
+  LOAD           0x004000 0x0000000000004000 0x0000000000004000 0x002400 0x002400 RW  0x4000
+  GNU_RELRO      0x004000 0x0000000000004000 0x0000000000004000 0x001000 0x001000     0x1
+"""
+    ok, _ = elf16kb_checker.check_program_headers_16kb(
+        "empty_flags_bad_relro.so", sample_empty_flags_bad_relro
+    )
+    assert not ok, "7-column empty-flags unaligned GNU_RELRO must fail"
+
+    # 8. Empty flags (7-column) 16 KB aligned LOAD + aligned GNU_RELRO -> PASS (N1 positive)
+    sample_empty_flags_valid = """
+Program Headers:
+  Type           Offset   VirtAddr           PhysAddr           FileSiz  MemSiz   Flg Align
+  LOAD           0x000000 0x0000000000000000 0x0000000000000000 0x003000 0x003000     0x4000
+  LOAD           0x004000 0x0000000000004000 0x0000000000004000 0x006000 0x006000 RW  0x4000
+  GNU_RELRO      0x004000 0x0000000000004000 0x0000000000004000 0x004000 0x004000     0x1
+"""
+    ok, _ = elf16kb_checker.check_program_headers_16kb(
+        "empty_flags_valid.so", sample_empty_flags_valid
+    )
+    assert ok, "7-column empty-flags 16 KB aligned LOAD + aligned GNU_RELRO must pass"
+
+    # 9. Malformed/truncated LOAD or GNU_RELRO rows -> FAIL CLOSED (N1)
+    for label, malformed in (
+        (
+            "short_load.so",
+            "LOAD 0x000000 0x000000 0x000000 0x1000 0x4000\n",
+        ),
+        (
+            "bad_flags_load.so",
+            "LOAD 0x000000 0x0 0x0 0x3000 0x3000 R E 0x4000\n"
+            "LOAD 0x004000 0x4000 0x4000 0x1000 0x1000 BOGUS 0x4000\n",
+        ),
+        (
+            "bad_relro_hex.so",
+            "LOAD 0x000000 0x0 0x0 0x3000 0x3000 R E 0x4000\n"
+            "GNU_RELRO 0x004000 NOTHEX 0x4000 0x1000 0x1000 R 0x1\n",
+        ),
+    ):
+        ok, _ = elf16kb_checker.check_program_headers_16kb(label, malformed)
+        assert not ok, f"Malformed target row in {label} must fail closed"
+
+    # 10. Multi-64-bit ABI discovery inspects arm64-v8a AND x86_64 while skipping 32-bit armeabi-v7a
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        for rel in (
+            "armeabi-v7a/liblegacy.so",
+            "arm64-v8a/libtally_llm.so",
+            "arm64-v8a/libmlkit_google_ocr_pipeline.so",
+            "x86_64/libflutter.so",
+        ):
+            p = root / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_bytes(b"")
+        found = elf16kb_checker.discover_packaged_64bit_so_files(root)
+        found_rel = [(abi, path.name) for abi, path in found]
+        assert found_rel == [
+            ("arm64-v8a", "libmlkit_google_ocr_pipeline.so"),
+            ("arm64-v8a", "libtally_llm.so"),
+            ("x86_64", "libflutter.so"),
+        ], f"Unexpected 64-bit .so discovery: {found_rel}"
+
+    print("PASS: Android 16 KB ELF + GNU_RELRO + empty-flags/malformed fail-closed tests (all 10 cases)")
+
+
+class TallyScriptsTestCase(unittest.TestCase):
+    def test_entitlement(self) -> None:
+        test_strict_boolean_entitlement()
+
+    def test_fetch_archive(self) -> None:
+        test_fetch_archive_verification_and_zero_gap_publication()
+
+    def test_android_java_helpers(self) -> None:
+        test_android_copy_helper_java()
+
+    def test_android_16kb_checker(self) -> None:
+        test_android_16kb_elf_and_relro_checker()
 
 
 if __name__ == "__main__":
     test_strict_boolean_entitlement()
     test_fetch_archive_verification_and_zero_gap_publication()
     test_android_copy_helper_java()
+    test_android_16kb_elf_and_relro_checker()

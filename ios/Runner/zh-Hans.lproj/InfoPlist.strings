@@ -1,2 +1,5 @@
 /* 从分享面板保存文档（如收据）时显示。 */
 "NSPhotoLibraryAddUsageDescription" = "Zhang 会把你选择保存的文档（如收据）存入照片图库。";
+
+/* 拍摄小票用于本地离线文字识别记账时显示。 */
+"NSCameraUsageDescription" = "Zhang 需要使用相机在本地扫描小票以离线识别并预填记账信息。";

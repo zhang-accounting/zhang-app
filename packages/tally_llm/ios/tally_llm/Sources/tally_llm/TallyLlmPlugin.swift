@@ -5,14 +5,17 @@ import UniformTypeIdentifiers
 import tally_llm_native
 
 /// Flutter SwiftPM plugin anchor for `tally_llm_native`, iOS background task
-/// bridge (`UIApplication.beginBackgroundTask`), and local model storage
-/// utilities (`NSURLIsExcludedFromBackupKey` and `UIDocumentPickerViewController`).
+/// bridge (`UIApplication.beginBackgroundTask`), local model storage utilities
+/// (`NSURLIsExcludedFromBackupKey` and `UIDocumentPickerViewController`), and
+/// offline receipt OCR (`Vision` + `PhotosUI`).
 public final class TallyLlmPlugin: NSObject, FlutterPlugin {
   private static let backgroundChannelName = "com.zhangaccounting.tally_llm/background"
   private static let storageChannelName = "com.zhangaccounting.tally_llm/storage"
+  private static let ocrChannelName = "com.zhangaccounting.tally_llm/ocr"
 
   private let channel: FlutterMethodChannel
   private let storageHandler = TallyStorageChannelHandler()
+  private let ocrHandler = TallyOcrChannelHandler()
   private var activeTasks: [Int: UIBackgroundTaskIdentifier] = [:]
   private var nextFallbackToken: Int = 1_000_000
 
@@ -38,6 +41,12 @@ public final class TallyLlmPlugin: NSObject, FlutterPlugin {
       binaryMessenger: registrar.messenger()
     )
     registrar.addMethodCallDelegate(backgroundInstance.storageHandler, channel: storageChannel)
+
+    let ocrChannel = FlutterMethodChannel(
+      name: ocrChannelName,
+      binaryMessenger: registrar.messenger()
+    )
+    registrar.addMethodCallDelegate(backgroundInstance.ocrHandler, channel: ocrChannel)
   }
 
   public func handle(_ call: FlutterMethodCall, result: @escaping FlutterResult) {
@@ -227,7 +236,7 @@ private final class TallyStorageChannelHandler: NSObject,
         }
       }
 
-      guard let presenter = self.activeForegroundPresenter() else {
+      guard let presenter = tallyActiveForegroundPresenter() else {
         result(
           FlutterError(
             code: "NO_VIEW_CONTROLLER",
@@ -423,38 +432,38 @@ private final class TallyStorageChannelHandler: NSObject,
     activePicker = nil
     return callback
   }
+}
 
-  /// Returns the top-most presentable view controller strictly from the key
-  /// window of a `.foregroundActive` `UIWindowScene`, rejecting controllers
-  /// mid-transition.
-  private func activeForegroundPresenter() -> UIViewController? {
-    let activeScenes = UIApplication.shared.connectedScenes
-      .compactMap { $0 as? UIWindowScene }
-      .filter { $0.activationState == .foregroundActive }
+/// Returns the top-most presentable view controller strictly from the key
+/// window of a `.foregroundActive` `UIWindowScene`, rejecting controllers
+/// mid-transition.
+internal func tallyActiveForegroundPresenter() -> UIViewController? {
+  let activeScenes = UIApplication.shared.connectedScenes
+    .compactMap { $0 as? UIWindowScene }
+    .filter { $0.activationState == .foregroundActive }
 
-    guard let scene = activeScenes.first else {
-      return nil
-    }
-
-    guard let window = scene.windows.first(where: { $0.isKeyWindow && !$0.isHidden }),
-      var controller = window.rootViewController
-    else {
-      return nil
-    }
-
-    while let presented = controller.presentedViewController {
-      if presented.isBeingDismissed || presented.isBeingPresented {
-        return nil
-      }
-      controller = presented
-    }
-
-    if controller.isBeingDismissed || controller.isBeingPresented {
-      return nil
-    }
-    guard controller.presentedViewController == nil, controller.viewIfLoaded?.window != nil else {
-      return nil
-    }
-    return controller
+  guard let scene = activeScenes.first else {
+    return nil
   }
+
+  guard let window = scene.windows.first(where: { $0.isKeyWindow && !$0.isHidden }),
+    var controller = window.rootViewController
+  else {
+    return nil
+  }
+
+  while let presented = controller.presentedViewController {
+    if presented.isBeingDismissed || presented.isBeingPresented {
+      return nil
+    }
+    controller = presented
+  }
+
+  if controller.isBeingDismissed || controller.isBeingPresented {
+    return nil
+  }
+  guard controller.presentedViewController == nil, controller.viewIfLoaded?.window != nil else {
+    return nil
+  }
+  return controller
 }

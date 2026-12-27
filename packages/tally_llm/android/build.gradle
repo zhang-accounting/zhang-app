@@ -70,3 +70,12 @@ android {
         }
     }
 }
+
+dependencies {
+    implementation 'androidx.core:core:1.15.0'
+    implementation 'androidx.exifinterface:exifinterface:1.3.7'
+    // Bundled 100% offline ML Kit Text Recognition v2 models (16 KB page-size
+    // aligned): Chinese covers Chinese + Latin/English; Japanese adds Kana/Kanji.
+    implementation 'com.google.mlkit:text-recognition-chinese:16.0.1'
+    implementation 'com.google.mlkit:text-recognition-japanese:16.0.1'
+}

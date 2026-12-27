@@ -49,6 +49,10 @@
 	     en.lproj / zh-Hans.lproj/InfoPlist.strings. -->
 	<key>NSPhotoLibraryAddUsageDescription</key>
 	<string>Zhang saves the documents you choose, such as receipts, to your photo library.</string>
+	<!-- On-device receipt scanning with Apple Vision; localised in
+	     en.lproj / zh-Hans.lproj/InfoPlist.strings. -->
+	<key>NSCameraUsageDescription</key>
+	<string>Zhang uses the camera to scan receipts on this device for offline transaction entry.</string>
 	<key>NSAppTransportSecurity</key>
 	<dict>
 		<!-- Self-hosted zhang servers are often plain http (LAN / reverse proxy).

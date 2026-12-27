@@ -166,56 +166,22 @@ jobs:
           unzip -q zhang-app-android.apk "lib/*" -d "$WORK/apk"
           unzip -q zhang-app-android.aab "base/lib/*" -d "$WORK/aab"
 
-          # Verify exact ABI set packaging libtally_llm.so (arm64-v8a only).
-          python3 - "$WORK" <<'PY'
-          import os, sys
-
-          work = sys.argv[1]
-          expected = {"arm64-v8a"}
-          for label, root in [("APK", os.path.join(work, "apk", "lib")),
-                              ("AAB", os.path.join(work, "aab", "base", "lib"))]:
-              found = set()
-              if os.path.isdir(root):
-                  for abi in os.listdir(root):
-                      if os.path.isfile(os.path.join(root, abi, "libtally_llm.so")):
-                          found.add(abi)
-              print(f"{label} libtally_llm.so ABIs: {sorted(found)}")
-              if found != expected:
-                  print(f"::error::{label} expected ABIs {sorted(expected)}, got {sorted(found)}")
-                  sys.exit(1)
-          PY
+          # Verify exact libtally_llm.so ABI packaging, 16 KB LOAD alignment, and
+          # GNU_RELRO tail-page safety across ALL packaged 64-bit ABIs in APK & AAB.
+          python3 packages/tally_llm/scripts/check_android_16kb.py \
+            --apk-lib-dir "$WORK/apk/lib" \
+            --aab-lib-dir "$WORK/aab/base/lib"
 
           APK_SO="$WORK/apk/lib/arm64-v8a/libtally_llm.so"
-          AAB_SO="$WORK/aab/base/lib/arm64-v8a/libtally_llm.so"
-
-          for SO in "$APK_SO" "$AAB_SO"; do
-            echo "Checking ELF LOAD alignment for $SO"
-            readelf -lW "$SO" | tee "$WORK/phdr.txt"
-            python3 - "$WORK/phdr.txt" <<'PY'
-          import sys
-
-          lines = open(sys.argv[1]).read().splitlines()
-          loads = [l for l in lines if l.strip().startswith("LOAD")]
-          if not loads:
-              print("::error::No ELF LOAD segments found")
-              sys.exit(1)
-          for line in loads:
-              align = int(line.split()[-1], 16)
-              print(f"  LOAD align = {hex(align)}")
-              if align < 0x4000:
-                  print(f"::error::ELF LOAD alignment {hex(align)} < 0x4000 (16 KB)")
-                  sys.exit(1)
-          PY
-          done
 
           # Verify 16 KB APK ZIP file-offset alignment for uncompressed native libs.
           BT="$ANDROID_HOME/build-tools/$(ls "$ANDROID_HOME/build-tools" | sort -V | tail -1)"
           echo "Running zipalign -c -P 16 -v 4 from $BT"
-          "$BT/zipalign" -c -P 16 -v 4 zhang-app-android.apk | grep -E "libtally_llm\.so|Verification"
+          "$BT/zipalign" -c -P 16 -v 4 zhang-app-android.apk | grep -E "libtally_llm\.so|mlkit|Verification"
 
           echo "=== Android package sizes ==="
           ls -lh zhang-app-android.apk zhang-app-android.aab "$APK_SO"
-          unzip -v zhang-app-android.apk | grep libtally_llm.so || true
+          unzip -v zhang-app-android.apk | grep -E "libtally_llm\.so|mlkit" || true
       - name: verify signer
         env:
           KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
