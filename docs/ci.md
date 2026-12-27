@@ -3,7 +3,7 @@
 工作流：`.github/workflows/build.yml`
 
 ## 触发
-- push 到 `main` 或 `feat/**`、所有 pull request、手动 `workflow_dispatch`：跑 `check`（analyze + test）→ `android` + `ios` 两个打包 job。
+- push 到 `main` 或 `feat/**`、所有 pull request、手动 `workflow_dispatch`：并行跑 `check`（主工程与 `packages/tally_llm` 的 analyze + test，以及构建/校验脚本测试）与 `native-ffi-test`（`linux native ffi test`，拉取并校验固定版本 `llama.cpp b13718`，构建 `libtally_llm.so` 并执行 C-ABI 单元测试及真实微型 GGUF 的 Dart FFI 集成测试）→ 全部通过后进入 `android` + `ios` 两个打包 job。
 - push `v*` tag（如 `v0.1.0`）：iOS 包上传 TestFlight，并额外跑 `release`，把 Android apk / aab 挂到 GitHub Release 上。
 - 手动 `workflow_dispatch`：同样会上传 TestFlight（不发 Release）。
 
@@ -20,6 +20,7 @@
 - 包名 `com.zhangaccounting.app`，与 iOS bundle id 一致（`android/app/build.gradle.kts` 的 `namespace` / `applicationId`）。
 - CI 从 secrets 解码上传密钥到 `$RUNNER_TEMP/upload-keystore.jks`，写出 `android/key.properties`，Gradle 发现该文件就用它签 release；没有（本地默认、fork PR）则退回 debug keystore。`key.properties`、`*.jks` 已在 `android/.gitignore` 里。
 - 构建后用 `apksigner verify --print-certs` 打印签名者，可在日志里核对指纹。
+- 端侧推理原生库 `libtally_llm.so` 以 NDK 28.2 仅构建 `arm64-v8a`（`armv8-a` 基线），构建后会以 fail-closed 方式运行 `packages/tally_llm/scripts/check_android_16kb.py` 检查 APK 与 AAB 内所有 64 位 ABI（`arm64-v8a`、`x86_64`）的 16 KB ELF `LOAD` 对齐与 `GNU_RELRO` 尾页安全，并对 APK 运行 `zipalign -c -P 16 -v 4` 校验。
 
 | Secret | 内容 |
 |---|---|
@@ -47,6 +48,8 @@ flutter build apk --release
 - pull request：只跑 `flutter build ios --release --no-codesign`，确认能编译（fork PR 读不到 secrets）。
 - 其它触发：导入发布证书和描述文件，在 CI 里临时把 `ios/Flutter/Release.xcconfig` 改成手动签名，再执行 `flutter build ipa`（build number 用 `github.run_number`），签名后的 ipa 作为 `zhang-app-ios-signed` artifact 上传。
 - 只有 `v*` tag 和手动 `workflow_dispatch` 会把 ipa 上传到 TestFlight；普通 push 不上传，避免产生大量无用 build。
+- 纯 SwiftPM 集成（CI 强制断言不存在 `ios/Podfile`），并缓存带预编译 `default.metallib` 的 `tally_llm_native.xcframework`；打包后会校验 `default.metallib`、导出符号及 entitlements。
+- **Increased Memory Limit 能力要求**：`ios/Runner/Runner.entitlements` 声明了 `com.apple.developer.kernel.increased-memory-limit`，用于保护端侧推理内存上限；`IOS_PROVISIONING_PROFILE_BASE64` 对应的 App Store 描述文件需在 Apple Developer Portal 为 `com.zhangaccounting.app` 开启 **Increased Memory Limit**。若描述文件尚未包含该能力：发版/TestFlight 构建（`UPLOAD=true`，即 `v*` tag 或 `workflow_dispatch`）会直接 fail-closed 报错；普通分支 CI 构建则输出 warning 并临时移除该 key 以完成归档校验。详见 [docs/tally-on-device.md](tally-on-device.md)。
 
 一次性准备：
 1. App Store Connect 里用 Bundle ID `com.zhangaccounting.app` 创建 App。
