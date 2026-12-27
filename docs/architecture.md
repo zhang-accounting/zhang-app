@@ -57,10 +57,17 @@ lib/
   data/   api/ (client, endpoints, dto) models/ repositories/
   features/
     onboarding/  settings/  home/  journals/  transaction_new/
-    accounts/    stats/     budgets/  commodities/  errors/
+    accounts/    stats/     budgets/  commodities/  errors/  tally/
   l10n/
+packages/
+  tally_llm/               // 端侧 llama.cpp (b13718) C-ABI FFI 与离线小票 OCR 插件
 test/
 ```
+
+## 端侧智能填单（Tally-1 0.6B）
+- `lib/features/tally/` 实现纯 Dart 推理契约层（ChatML Prompt、历史 few-shot 检索、动态 12 键 GBNF 编译、Gates 1–4 校验、Simple/Advanced 草稿映射）、按需模型下载/SHA-256 校验管理（`/settings/tally`）与 `TallySmartFillBar` 交互；推理结果始终仅预填草稿，仍经 `/api/transactions/preview` → 用户确认 → `/api/transactions`（带 `Idempotency-Key`）提交，且通过 `LedgerSessionToken` 遵循上述账本会话隔离规则。
+- `packages/tally_llm/` 以薄 C-ABI（v2）封装 `llama.cpp`（iOS 纯 SwiftPM + Metal 预编译 `default.metallib`，Android NDK 28.2 `arm64-v8a` 16 KB 对齐）及离线小票 OCR 通道（iOS Apple Vision / Android 离线 ML Kit 中日文）。
+- 完整架构、Apple 性能与内存工程、Android 16 KB 打包约束及实测基准见 [docs/tally-on-device.md](tally-on-device.md)。
 
 ## 质量门槛
 - `flutter analyze` 零错误；`flutter test` 通过（至少覆盖 DTO 解析、金额格式化、auth header 注入）。
