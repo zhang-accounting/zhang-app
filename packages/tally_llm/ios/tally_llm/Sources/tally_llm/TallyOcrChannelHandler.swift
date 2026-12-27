@@ -59,6 +59,54 @@ private final class TallyOcrCancelToken {
   }
 }
 
+/// Single-consumption mutable container for captured camera media so the
+/// background decode closure never retains strong references to the original
+/// `UIImage` or temporary file URL once thumbnail extraction finishes.
+private final class OneShotCameraMediaBox {
+  private let lock = NSLock()
+  private var imageUrl: URL?
+  private var image: UIImage?
+
+  init(imageUrl: URL?, image: UIImage?) {
+    self.imageUrl = imageUrl
+    self.image = image
+  }
+
+  func take() -> (URL?, UIImage?) {
+    lock.lock()
+    defer { lock.unlock() }
+    let takenUrl = imageUrl
+    let takenImage = image
+    imageUrl = nil
+    image = nil
+    return (takenUrl, takenImage)
+  }
+
+  func discard(deleteOwnedFile: (URL?) -> Void) {
+    let (url, _) = take()
+    deleteOwnedFile(url)
+  }
+}
+
+/// Single-consumption mutable container for `PHPicker` fallback image bytes so
+/// raw encoded `Data` is released before Vision executes.
+private final class OneShotDataBox {
+  private let lock = NSLock()
+  private var data: Data?
+
+  init(_ data: Data) {
+    self.data = data
+  }
+
+  func take() -> Data? {
+    lock.lock()
+    defer { lock.unlock() }
+    let taken = data
+    data = nil
+    return taken
+  }
+}
+
 /// Pure-SwiftPM offline receipt OCR handler using Apple `Vision`
 /// (`VNRecognizeTextRequest`), `ImageIO` downsampling, `UIImagePickerController`,
 /// and zero-permission `PHPickerViewController`.
@@ -503,14 +551,14 @@ internal final class TallyOcrChannelHandler: NSObject,
       return
     }
 
-    var imageUrl = info[.imageURL] as? URL
-    var pickedImage = info[.originalImage] as? UIImage
+    let mediaBox = OneShotCameraMediaBox(
+      imageUrl: info[.imageURL] as? URL,
+      image: info[.originalImage] as? UIImage
+    )
     picker.dismiss(animated: true)
 
     if ctx.cancelToken.isCancelled {
-      Self.deleteTempFileIfOwned(imageUrl)
-      imageUrl = nil
-      pickedImage = nil
+      mediaBox.discard(deleteOwnedFile: Self.deleteTempFileIfOwned)
       finishActiveScan(
         scanId: ctx.scanId,
         value: Self.cancelledPayload(elapsedMs: elapsedMilliseconds(since: ctx.startedAt))
@@ -518,23 +566,18 @@ internal final class TallyOcrChannelHandler: NSObject,
       return
     }
 
-    // Move ownership of `pickedImage` and `imageUrl` into a decode-only scope
-    // on the background queue so both the full-size UIImage and any temporary
-    // file are released BEFORE Vision starts executing.
-    let capturedUrl = imageUrl
-    let capturedImage = pickedImage
-    imageUrl = nil
-    pickedImage = nil
-
+    // Background closure captures only the one-shot mutable box (never `UIImage`
+    // or `info` directly), so `processCameraMedia` releases both the original
+    // `UIImage` and any owned temporary file inside an `autoreleasepool` BEFORE
+    // Vision starts executing.
     DispatchQueue.global(qos: .userInitiated).async { [weak self] in
       guard let self = self else {
-        Self.deleteTempFileIfOwned(capturedUrl)
+        mediaBox.discard(deleteOwnedFile: Self.deleteTempFileIfOwned)
         return
       }
       let ocrStartedAt = CFAbsoluteTimeGetCurrent()
       self.processCameraMedia(
-        imageUrl: capturedUrl,
-        image: capturedImage,
+        mediaBox: mediaBox,
         context: ctx,
         ocrStartedAt: ocrStartedAt
       )
@@ -644,11 +687,17 @@ internal final class TallyOcrChannelHandler: NSObject,
           }
           return
         }
+        let dataBox = OneShotDataBox(data)
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-          guard let self = self else { return }
+          guard let self = self else {
+            _ = dataBox.take()
+            return
+          }
           var prepared: PreparedVisionImage?
           autoreleasepool {
-            if let cgImage = Self.downsampleImage(data: data, maxDimension: ctx.maxDimension) {
+            if let rawData = dataBox.take(),
+              let cgImage = Self.downsampleImage(data: rawData, maxDimension: ctx.maxDimension)
+            {
               prepared = PreparedVisionImage(cgImage: cgImage, orientation: .up)
             }
           }
@@ -699,20 +748,14 @@ internal final class TallyOcrChannelHandler: NSObject,
   }
 
   private func processCameraMedia(
-    imageUrl: URL?,
-    image: UIImage?,
+    mediaBox: OneShotCameraMediaBox,
     context: ActiveScanContext,
     ocrStartedAt: CFAbsoluteTime
   ) {
     // Phase 1: Decode thumbnail & release original image + own temp file BEFORE
     // Vision starts, preventing source bitmap + Vision + LLM warm-up overlap.
-    var mutableUrl = imageUrl
-    var mutableImage = image
-
     if context.cancelToken.isCancelled {
-      Self.deleteTempFileIfOwned(mutableUrl)
-      mutableUrl = nil
-      mutableImage = nil
+      mediaBox.discard(deleteOwnedFile: Self.deleteTempFileIfOwned)
       DispatchQueue.main.async {
         let elapsed = self.elapsedMilliseconds(since: ocrStartedAt)
         self.finishActiveScan(
@@ -724,8 +767,7 @@ internal final class TallyOcrChannelHandler: NSObject,
     }
 
     let prepared: PreparedVisionImage? = Self.prepareCameraThumbnailAndReleaseSources(
-      imageUrl: &mutableUrl,
-      image: &mutableImage,
+      mediaBox: mediaBox,
       maxDimension: context.maxDimension
     )
 
@@ -743,7 +785,8 @@ internal final class TallyOcrChannelHandler: NSObject,
       return
     }
 
-    // Phase 2: Original UIImage and temp file are already nil / deleted.
+    // Phase 2: `mediaBox` is empty, original `UIImage` has exited scope inside
+    // `autoreleasepool`, and any owned temp file has already been deleted.
     runVisionAndFinish(
       prepared: prepared,
       scanId: context.scanId,
@@ -754,26 +797,24 @@ internal final class TallyOcrChannelHandler: NSObject,
 
   /// Extracts a downsampled `CGImage` (preferring ImageIO thumbnailing from
   /// `imageUrl`, falling back to iOS 15+ `UIImage.preparingThumbnail(of:)` with
-  /// zero full-size `UIImage.draw` allocation), and immediately deletes any
-  /// owned temporary file and nils out `image` before returning.
+  /// zero full-size `UIImage.draw` allocation), consuming `mediaBox` inside an
+  /// `autoreleasepool` and immediately deleting any owned temporary file before
+  /// returning.
   private static func prepareCameraThumbnailAndReleaseSources(
-    imageUrl: inout URL?,
-    image: inout UIImage?,
+    mediaBox: OneShotCameraMediaBox,
     maxDimension: Int
   ) -> PreparedVisionImage? {
-    defer {
-      deleteTempFileIfOwned(imageUrl)
-      imageUrl = nil
-      image = nil
-    }
-
     var result: PreparedVisionImage?
     autoreleasepool {
+      let (imageUrl, sourceImage) = mediaBox.take()
+      defer {
+        deleteTempFileIfOwned(imageUrl)
+      }
       if let url = imageUrl, let cgImage = downsampleImage(at: url, maxDimension: maxDimension) {
         result = PreparedVisionImage(cgImage: cgImage, orientation: .up)
         return
       }
-      if let sourceImage = image {
+      if let sourceImage = sourceImage {
         result = downsampleUIImageWithoutFullDraw(sourceImage, maxDimension: maxDimension)
       }
     }

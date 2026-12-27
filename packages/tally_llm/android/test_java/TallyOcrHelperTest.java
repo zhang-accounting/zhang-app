@@ -77,8 +77,10 @@ public final class TallyOcrHelperTest {
       testH1DetachBarrierSuppressesAllCallbacks(tempDir);
       testH2LateCameraWriteOrphanSweepAndMultiEngineIsolation(tempDir);
       testM2UniqueRequestCodesIsolateLateScanAFromScanB(tempDir);
+      testM2CrossInstanceReplacementIsolatesLateGalleryAndCameraAFromB(tempDir);
+      testM2WrapAroundNeverReusesUndrainedCodeAndFailsClosedWhenFull(tempDir);
       testM1DeferredBitmapAndRecognizerReleaseOnStage1AndStage2Interrupt();
-      System.out.println("PASS: TallyOcrHelper Java tests (all 11 cases)");
+      System.out.println("PASS: TallyOcrHelper Java tests (all 13 cases)");
     } finally {
       deleteTree(tempDir);
     }
@@ -377,10 +379,13 @@ public final class TallyOcrHelperTest {
     File staleOrphan = new File(ocrDir, "receipt_orphan.jpg");
     Files.write(staleOrphan.toPath(), new byte[] {9, 9, 9});
 
+    TallyOcrHelper.GlobalRequestCodeRegistry registry =
+        new TallyOcrHelper.GlobalRequestCodeRegistry(
+            TallyOcrHelper.REQUEST_CODE_BASE, TallyOcrHelper.REQUEST_CODE_SPAN);
     TallyOcrHelper.OcrRequestTracker engine1 =
-        new TallyOcrHelper.OcrRequestTracker(processActiveFiles);
+        new TallyOcrHelper.OcrRequestTracker(processActiveFiles, registry);
     TallyOcrHelper.OcrRequestTracker engine2 =
-        new TallyOcrHelper.OcrRequestTracker(processActiveFiles);
+        new TallyOcrHelper.OcrRequestTracker(processActiveFiles, registry);
 
     File engine2File = new File(ocrDir, "receipt_engine2.jpg");
     Files.write(engine2File.toPath(), new byte[] {2, 2, 2});
@@ -439,13 +444,18 @@ public final class TallyOcrHelperTest {
    */
   private static void testM2UniqueRequestCodesIsolateLateScanAFromScanB(File tempDir)
       throws Exception {
-    Set<String> registry = ConcurrentHashMap.newKeySet();
-    TallyOcrHelper.OcrRequestTracker tracker = new TallyOcrHelper.OcrRequestTracker(registry);
+    Set<String> activeFiles = ConcurrentHashMap.newKeySet();
+    TallyOcrHelper.GlobalRequestCodeRegistry registry =
+        new TallyOcrHelper.GlobalRequestCodeRegistry(
+            TallyOcrHelper.REQUEST_CODE_BASE, TallyOcrHelper.REQUEST_CODE_SPAN);
+    TallyOcrHelper.OcrRequestTracker tracker =
+        new TallyOcrHelper.OcrRequestTracker(activeFiles, registry);
 
     File fileA = new File(tempDir, "scan_a.jpg");
     RecordingOcrCallback cbA = new RecordingOcrCallback();
     TallyOcrHelper.PendingPickerRequest reqA =
         tracker.registerPending(true, fileA, 1600, 1L, System.nanoTime(), null, cbA);
+    assertTrue(reqA != null, "A allocated");
 
     // Cancel A before camera returns.
     tracker.cancelAllPending(true, System.nanoTime());
@@ -457,6 +467,7 @@ public final class TallyOcrHelperTest {
     RecordingOcrCallback cbB = new RecordingOcrCallback();
     TallyOcrHelper.PendingPickerRequest reqB =
         tracker.registerPending(true, fileB, 1600, 1L, System.nanoTime(), null, cbB);
+    assertTrue(reqB != null, "B allocated");
     assertTrue(reqA.requestCode != reqB.requestCode, "M2: distinct request codes required");
 
     // Late camera return for A arrives (with late-written file).
@@ -474,7 +485,155 @@ public final class TallyOcrHelperTest {
     assertTrue(matchB.kind == TallyOcrHelper.PickerResultMatch.Kind.ACTIVE, "B matches cleanly");
     assertTrue(matchB.request == reqB, "Matched request must be B");
     assertTrue(fileB.exists(), "B's photo must still exist for OCR decoding");
-    TallyOcrHelper.unregisterAndDeleteFile(fileB, registry);
+    TallyOcrHelper.unregisterAndDeleteFile(fileB, activeFiles);
+  }
+
+  /**
+   * M2 (cross-instance replacement): Plugin instance 1 starts gallery &amp;
+   * camera scan A, then cancels or detaches. Replacement plugin instance 2 on
+   * the same host Activity starts scan B. Instance 2 MUST receive a distinct
+   * requestCode, and A's late ActivityResult delivered to instance 2 MUST be
+   * drained/cleaned without consuming B.
+   */
+  private static void testM2CrossInstanceReplacementIsolatesLateGalleryAndCameraAFromB(
+      File tempDir) throws Exception {
+    Set<String> activeFiles = ConcurrentHashMap.newKeySet();
+    TallyOcrHelper.GlobalRequestCodeRegistry sharedRegistry =
+        new TallyOcrHelper.GlobalRequestCodeRegistry(
+            TallyOcrHelper.REQUEST_CODE_BASE, TallyOcrHelper.REQUEST_CODE_SPAN);
+
+    // Case 1: Gallery A on tracker1 detached -> replacement tracker2 starts gallery B.
+    TallyOcrHelper.OcrRequestTracker tracker1 =
+        new TallyOcrHelper.OcrRequestTracker(activeFiles, sharedRegistry);
+    RecordingOcrCallback cbA = new RecordingOcrCallback();
+    TallyOcrHelper.PendingPickerRequest reqA =
+        tracker1.registerPending(false, null, 1600, 1L, System.nanoTime(), null, cbA);
+    assertTrue(reqA != null, "Gallery A allocated");
+    tracker1.detachAllOwned();
+    assertTrue(cbA.snapshot().isEmpty(), "Detach suppresses callback for A");
+
+    TallyOcrHelper.OcrRequestTracker tracker2 =
+        new TallyOcrHelper.OcrRequestTracker(activeFiles, sharedRegistry);
+    RecordingOcrCallback cbB = new RecordingOcrCallback();
+    TallyOcrHelper.PendingPickerRequest reqB =
+        tracker2.registerPending(false, null, 1600, 1L, System.nanoTime(), null, cbB);
+    assertTrue(reqB != null, "Gallery B allocated");
+    assertTrue(
+        reqA.requestCode != reqB.requestCode,
+        "M2: replacement plugin instance must NEVER collide with undrained gallery A code");
+
+    // Late gallery A returns on host Activity -> routed to tracker2.
+    TallyOcrHelper.PickerResultMatch lateA = tracker2.onActivityResult(reqA.requestCode);
+    assertTrue(
+        lateA.kind == TallyOcrHelper.PickerResultMatch.Kind.LATE_CANCELLED_CLEANED,
+        "Late gallery A must be drained cleanly on tracker2");
+    assertTrue(tracker2.hasActivePending(), "Gallery B must remain untouched");
+
+    TallyOcrHelper.PickerResultMatch matchB = tracker2.onActivityResult(reqB.requestCode);
+    assertTrue(matchB.kind == TallyOcrHelper.PickerResultMatch.Kind.ACTIVE, "B completes cleanly");
+    assertTrue(matchB.request == reqB, "Matched request must be B");
+
+    // Case 2: Camera A on tracker3 cancelled -> replacement tracker4 starts camera B -> late A writes file.
+    TallyOcrHelper.OcrRequestTracker tracker3 =
+        new TallyOcrHelper.OcrRequestTracker(activeFiles, sharedRegistry);
+    File camFileA = new File(tempDir, "cross_cam_a.jpg");
+    AtomicInteger revokesA = new AtomicInteger(0);
+    TallyOcrHelper.PendingPickerRequest camA =
+        tracker3.registerPending(
+            true, camFileA, 1600, 1L, System.nanoTime(), revokesA::incrementAndGet, cbA);
+    assertTrue(camA != null, "Camera A allocated");
+    tracker3.detachAllOwned();
+
+    TallyOcrHelper.OcrRequestTracker tracker4 =
+        new TallyOcrHelper.OcrRequestTracker(activeFiles, sharedRegistry);
+    File camFileB = new File(tempDir, "cross_cam_b.jpg");
+    Files.write(camFileB.toPath(), new byte[] {8, 8, 8});
+    TallyOcrHelper.PendingPickerRequest camB =
+        tracker4.registerPending(true, camFileB, 1600, 1L, System.nanoTime(), null, cbB);
+    assertTrue(camB != null, "Camera B allocated");
+    assertTrue(camA.requestCode != camB.requestCode, "Distinct camera codes across instances");
+
+    // Late camera A writes file and returns to tracker4 -> deleted & revoked without harming B.
+    Files.write(camFileA.toPath(), new byte[] {3, 3, 3});
+    TallyOcrHelper.PickerResultMatch lateCamA = tracker4.onActivityResult(camA.requestCode);
+    assertTrue(
+        lateCamA.kind == TallyOcrHelper.PickerResultMatch.Kind.LATE_CANCELLED_CLEANED,
+        "Late camera A cleaned on replacement tracker4");
+    assertTrue(!camFileA.exists(), "Late camera A file deleted on tracker4");
+    assertTrue(revokesA.get() >= 2, "Late camera A URI revoked again");
+
+    TallyOcrHelper.PickerResultMatch matchCamB = tracker4.onActivityResult(camB.requestCode);
+    assertTrue(matchCamB.kind == TallyOcrHelper.PickerResultMatch.Kind.ACTIVE, "Camera B active");
+    assertTrue(camFileB.exists(), "Camera B file intact");
+    TallyOcrHelper.unregisterAndDeleteFile(camFileB, activeFiles);
+  }
+
+  /**
+   * M2 (wrap-around &amp; pool exhaustion): Cancelled gallery A remains
+   * undrained while 999+ subsequent scans complete and wrap around the pool ->
+   * A's code is NEVER reused. When all codes in the pool are undrained, a new
+   * request fails closed (returns {@code null}).
+   */
+  private static void testM2WrapAroundNeverReusesUndrainedCodeAndFailsClosedWhenFull(File tempDir) {
+    Set<String> activeFiles = ConcurrentHashMap.newKeySet();
+    TallyOcrHelper.GlobalRequestCodeRegistry registry =
+        new TallyOcrHelper.GlobalRequestCodeRegistry(
+            TallyOcrHelper.REQUEST_CODE_BASE, TallyOcrHelper.REQUEST_CODE_SPAN);
+    TallyOcrHelper.OcrRequestTracker tracker =
+        new TallyOcrHelper.OcrRequestTracker(activeFiles, registry);
+    RecordingOcrCallback cb = new RecordingOcrCallback();
+
+    // Gallery scan A cancelled and NOT yet drained.
+    TallyOcrHelper.PendingPickerRequest galleryA =
+        tracker.registerPending(false, null, 1600, 1L, System.nanoTime(), null, cb);
+    assertTrue(galleryA != null, "Gallery A allocated");
+    int reservedCodeA = galleryA.requestCode;
+    tracker.cancelAllPending(true, System.nanoTime());
+
+    // Complete 1005 full scan cycles (wrapping completely around the 1000-code span).
+    for (int i = 0; i < TallyOcrHelper.REQUEST_CODE_SPAN + 5; i++) {
+      TallyOcrHelper.PendingPickerRequest next =
+          tracker.registerPending(false, null, 1600, 1L, System.nanoTime(), null, cb);
+      assertTrue(next != null, "Expected free request code at iteration " + i);
+      assertTrue(
+          next.requestCode != reservedCodeA,
+          "M2 wrap-around violated: undrained gallery A code " + reservedCodeA + " was reused!");
+      TallyOcrHelper.PickerResultMatch m = tracker.onActivityResult(next.requestCode);
+      assertTrue(m.kind == TallyOcrHelper.PickerResultMatch.Kind.ACTIVE, "Normal drain");
+    }
+
+    // Draining A finally frees reservedCodeA.
+    TallyOcrHelper.PickerResultMatch drainedA = tracker.onActivityResult(reservedCodeA);
+    assertTrue(
+        drainedA.kind == TallyOcrHelper.PickerResultMatch.Kind.LATE_CANCELLED_CLEANED,
+        "A finally drained");
+    assertTrue(registry.undrainedCount() == 0, "Registry empty after draining A");
+
+    // Pool exhaustion fail-closed test (small 4-slot registry).
+    TallyOcrHelper.GlobalRequestCodeRegistry tinyRegistry =
+        new TallyOcrHelper.GlobalRequestCodeRegistry(0x6000, 4);
+    TallyOcrHelper.OcrRequestTracker tinyTracker =
+        new TallyOcrHelper.OcrRequestTracker(activeFiles, tinyRegistry);
+    List<Integer> heldCodes = new ArrayList<>();
+    for (int i = 0; i < 4; i++) {
+      TallyOcrHelper.PendingPickerRequest req =
+          tinyTracker.registerPending(false, null, 1600, 1L, System.nanoTime(), null, cb);
+      assertTrue(req != null, "Slot " + i + " should allocate");
+      heldCodes.add(req.requestCode);
+      tinyTracker.cancelAllPending(false, System.nanoTime());
+    }
+    // All 4 slots are undrained -> 5th launch MUST fail closed (return null).
+    TallyOcrHelper.PendingPickerRequest overflow =
+        tinyTracker.registerPending(false, null, 1600, 1L, System.nanoTime(), null, cb);
+    assertTrue(overflow == null, "M2: full undrained pool must fail closed");
+
+    // Draining one code allows the next allocation to succeed cleanly.
+    tinyTracker.onActivityResult(heldCodes.get(0));
+    TallyOcrHelper.PendingPickerRequest recovered =
+        tinyTracker.registerPending(false, null, 1600, 1L, System.nanoTime(), null, cb);
+    assertTrue(recovered != null, "Draining one slot restores allocation");
+    assertTrue(recovered.requestCode == heldCodes.get(0), "Reuses drained slot only");
+    tinyTracker.onActivityResult(recovered.requestCode);
   }
 
   /**

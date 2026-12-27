@@ -2,10 +2,8 @@ package com.zhangaccounting.tally_llm;
 
 import java.io.Closeable;
 import java.io.File;
-import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Comparator;
-import java.util.Deque;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -13,6 +11,7 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.LongSupplier;
 
@@ -34,7 +33,6 @@ final class TallyOcrHelper {
 
   static final int REQUEST_CODE_BASE = 0x5500;
   static final int REQUEST_CODE_SPAN = 1000;
-  private static final int MAX_CANCELLED_CAMERA_HISTORY = 32;
 
   // Standard EXIF orientation tag values (matching ExifInterface constants).
   static final int EXIF_ORIENTATION_ROTATE_180 = 3;
@@ -47,6 +45,14 @@ final class TallyOcrHelper {
    * multi-engine processes never delete another engine's active capture file.
    */
   static final Set<String> ACTIVE_OCR_FILES = ConcurrentHashMap.newKeySet();
+
+  /**
+   * Process-wide registry of undrained Android OCR {@code startActivityForResult}
+   * request codes shared across all {@link TallyLlmPlugin} /
+   * {@link OcrRequestTracker} instances in the same host process.
+   */
+  static final GlobalRequestCodeRegistry GLOBAL_REQUEST_REGISTRY =
+      new GlobalRequestCodeRegistry(REQUEST_CODE_BASE, REQUEST_CODE_SPAN);
 
   @FunctionalInterface
   interface MainThreadDispatcher {
@@ -248,25 +254,172 @@ final class TallyOcrHelper {
     }
   }
 
-  private static final class CancelledCameraEntry {
-    final int requestCode;
-    final File tempFile;
-    final Runnable revokeUriAction;
+  /**
+   * Process-wide request-code pool and undrained-slot table shared across all
+   * {@link OcrRequestTracker} instances. Every launched camera or gallery
+   * request occupies its code until {@code onActivityResult} actually drains
+   * it (never evicted on cancel/detach and never wrapped around onto an
+   * undrained code; fails closed when all slots are occupied).
+   */
+  static final class GlobalRequestCodeRegistry {
+    private static final AtomicLong NEXT_TRACKER_ID = new AtomicLong(0L);
 
-    CancelledCameraEntry(int requestCode, File tempFile, Runnable revokeUriAction) {
-      this.requestCode = requestCode;
-      this.tempFile = tempFile;
-      this.revokeUriAction = revokeUriAction;
+    final int baseCode;
+    final int span;
+
+    private final Map<Integer, TrackedSlot> slotsByCode = new HashMap<>();
+    private int nextCursor = 0;
+
+    GlobalRequestCodeRegistry(int baseCode, int span) {
+      this.baseCode = baseCode;
+      this.span = Math.max(1, span);
     }
 
-    void cleanup() {
+    static long allocateTrackerId() {
+      return NEXT_TRACKER_ID.incrementAndGet();
+    }
+
+    synchronized boolean hasActiveForTracker(long trackerId) {
+      for (TrackedSlot slot : slotsByCode.values()) {
+        if (slot.ownerTrackerId == trackerId && slot.activeRequest != null) {
+          return true;
+        }
+      }
+      return false;
+    }
+
+    synchronized int undrainedCount() {
+      return slotsByCode.size();
+    }
+
+    /**
+     * Reserves the next unoccupied request code in the pool and registers
+     * {@code slot}, or returns {@code null} (fail-closed) when every code in
+     * {@code [baseCode, baseCode + span)} is still undrained.
+     */
+    synchronized PendingPickerRequest allocateAndRegister(
+        long trackerId,
+        boolean isCamera,
+        File cameraTempFile,
+        int maxDimension,
+        long engineGeneration,
+        long startedAtNanos,
+        Runnable revokeUriAction,
+        OcrCallback callback,
+        Set<String> globalActiveFiles) {
+      int chosenCode = -1;
+      for (int attempt = 0; attempt < span; attempt++) {
+        int candidate = baseCode + ((nextCursor++) % span);
+        if (!slotsByCode.containsKey(candidate)) {
+          chosenCode = candidate;
+          break;
+        }
+      }
+      if (chosenCode == -1) {
+        // Fail closed: never reuse an undrained request code.
+        return null;
+      }
+
+      registerActiveFile(cameraTempFile, globalActiveFiles);
+      PendingPickerRequest req =
+          new PendingPickerRequest(
+              chosenCode,
+              isCamera,
+              cameraTempFile,
+              maxDimension,
+              engineGeneration,
+              startedAtNanos,
+              revokeUriAction,
+              callback);
+      slotsByCode.put(chosenCode, new TrackedSlot(chosenCode, trackerId, req));
+      return req;
+    }
+
+    /**
+     * Releases a slot immediately when {@code startActivityForResult} failed
+     * synchronously (the OS never launched an activity, so no result will ever
+     * arrive for {@code requestCode}).
+     */
+    synchronized PendingPickerRequest abortUnlaunched(long trackerId, int requestCode) {
+      TrackedSlot slot = slotsByCode.get(requestCode);
+      if (slot == null || slot.ownerTrackerId != trackerId) {
+        return null;
+      }
+      slotsByCode.remove(requestCode);
+      PendingPickerRequest req = slot.activeRequest;
+      slot.activeRequest = null;
+      slot.cancelledOrDetached = true;
+      return req;
+    }
+
+    /**
+     * Marks all active slots owned by {@code trackerId} as cancelled/detached
+     * while KEEPING their request codes reserved in {@code slotsByCode} until
+     * {@code onActivityResult} drains them.
+     */
+    synchronized List<PendingPickerRequest> markOwnedCancelled(long trackerId) {
+      List<PendingPickerRequest> cancelled = new ArrayList<>();
+      for (TrackedSlot slot : slotsByCode.values()) {
+        if (slot.ownerTrackerId == trackerId && slot.activeRequest != null) {
+          cancelled.add(slot.activeRequest);
+          slot.activeRequest = null;
+          slot.cancelledOrDetached = true;
+        }
+      }
+      return cancelled;
+    }
+
+    /**
+     * Collects all camera cleanup entries owned by {@code trackerId} on engine
+     * detach without releasing their undrained request codes (in case the host
+     * Activity outlives the engine and later delivers their ActivityResult).
+     */
+    synchronized List<TrackedSlot> collectOwnedCameraSlotsForDetach(long trackerId) {
+      List<TrackedSlot> owned = new ArrayList<>();
+      for (TrackedSlot slot : slotsByCode.values()) {
+        if (slot.ownerTrackerId == trackerId) {
+          slot.activeRequest = null;
+          slot.cancelledOrDetached = true;
+          if (slot.isCamera) {
+            owned.add(slot);
+          }
+        }
+      }
+      return owned;
+    }
+
+    /** Atomically drains and removes {@code requestCode} upon {@code onActivityResult}. */
+    synchronized TrackedSlot drain(int requestCode) {
+      return slotsByCode.remove(requestCode);
+    }
+  }
+
+  static final class TrackedSlot {
+    final int requestCode;
+    final long ownerTrackerId;
+    final boolean isCamera;
+    final File cameraTempFile;
+    final Runnable revokeUriAction;
+    PendingPickerRequest activeRequest;
+    boolean cancelledOrDetached = false;
+
+    TrackedSlot(int requestCode, long ownerTrackerId, PendingPickerRequest request) {
+      this.requestCode = requestCode;
+      this.ownerTrackerId = ownerTrackerId;
+      this.isCamera = request.isCamera;
+      this.cameraTempFile = request.cameraTempFile;
+      this.revokeUriAction = request.revokeUriAction;
+      this.activeRequest = request;
+    }
+
+    void cleanupLateCamera() {
       if (revokeUriAction != null) {
         try {
           revokeUriAction.run();
         } catch (Exception ignored) {
         }
       }
-      TallyFileCopyHelper.deleteQuietly(tempFile);
+      TallyFileCopyHelper.deleteQuietly(cameraTempFile);
     }
   }
 
@@ -296,39 +449,35 @@ final class TallyOcrHelper {
   }
 
   /**
-   * Per-engine tracker for unique OCR picker request codes, FileProvider URI
-   * revocation, late camera-write cleanup, and engine-scoped file teardown.
+   * Per-engine tracker backed by a process-wide {@link GlobalRequestCodeRegistry}
+   * for unique OCR picker request codes, FileProvider URI revocation, late
+   * camera-write cleanup, and engine-scoped file teardown.
    */
   static final class OcrRequestTracker {
+    final long trackerId;
     private final Set<String> globalActiveFiles;
-    private final Map<Integer, PendingPickerRequest> pendingByCode = new HashMap<>();
-    private final Map<Integer, CancelledCameraEntry> cancelledCameraByCode = new HashMap<>();
-    private final Deque<Integer> cancelledCameraOrder = new ArrayDeque<>();
-    private int nextSequence = 0;
+    private final GlobalRequestCodeRegistry registry;
 
     OcrRequestTracker() {
-      this(ACTIVE_OCR_FILES);
+      this(ACTIVE_OCR_FILES, GLOBAL_REQUEST_REGISTRY);
     }
 
-    OcrRequestTracker(Set<String> globalActiveFiles) {
+    OcrRequestTracker(Set<String> globalActiveFiles, GlobalRequestCodeRegistry registry) {
+      this.trackerId = GlobalRequestCodeRegistry.allocateTrackerId();
       this.globalActiveFiles = globalActiveFiles;
+      this.registry = registry;
     }
 
-    synchronized boolean hasActivePending() {
-      return !pendingByCode.isEmpty();
+    boolean hasActivePending() {
+      return registry.hasActiveForTracker(trackerId);
     }
 
-    synchronized int allocateRequestCode() {
-      for (int attempt = 0; attempt < REQUEST_CODE_SPAN; attempt++) {
-        int code = REQUEST_CODE_BASE + ((nextSequence++) % REQUEST_CODE_SPAN);
-        if (!pendingByCode.containsKey(code) && !cancelledCameraByCode.containsKey(code)) {
-          return code;
-        }
-      }
-      return REQUEST_CODE_BASE + ((nextSequence++) % REQUEST_CODE_SPAN);
-    }
-
-    synchronized PendingPickerRequest registerPending(
+    /**
+     * Registers a new pending picker request with a unique undrained request
+     * code, or returns {@code null} (fail-closed) if the process request-code
+     * pool is completely exhausted by undrained results.
+     */
+    PendingPickerRequest registerPending(
         boolean isCamera,
         File cameraTempFile,
         int maxDimension,
@@ -336,25 +485,21 @@ final class TallyOcrHelper {
         long startedAtNanos,
         Runnable revokeUriAction,
         OcrCallback callback) {
-      int code = allocateRequestCode();
-      registerActiveFile(cameraTempFile, globalActiveFiles);
-      PendingPickerRequest req =
-          new PendingPickerRequest(
-              code,
-              isCamera,
-              cameraTempFile,
-              maxDimension,
-              engineGeneration,
-              startedAtNanos,
-              revokeUriAction,
-              callback);
-      pendingByCode.put(code, req);
-      return req;
+      return registry.allocateAndRegister(
+          trackerId,
+          isCamera,
+          cameraTempFile,
+          maxDimension,
+          engineGeneration,
+          startedAtNanos,
+          revokeUriAction,
+          callback,
+          globalActiveFiles);
     }
 
-    /** Aborts a request whose {@code startActivityForResult} failed immediately. */
-    synchronized boolean abortLaunch(int requestCode) {
-      PendingPickerRequest req = pendingByCode.remove(requestCode);
+    /** Aborts a request whose {@code startActivityForResult} failed synchronously. */
+    boolean abortLaunch(int requestCode) {
+      PendingPickerRequest req = registry.abortUnlaunched(trackerId, requestCode);
       if (req == null) return false;
       req.revokeUriQuietly();
       unregisterAndDeleteFile(req.cameraTempFile, globalActiveFiles);
@@ -363,24 +508,13 @@ final class TallyOcrHelper {
 
     /**
      * Cancels all pending picker requests owned by this engine. Revokes URI
-     * permissions, deletes any already-written camera files, retains cancelled
-     * camera request codes so late external camera writes are deleted when
-     * {@code onActivityResult} returns, and optionally delivers a single
-     * {@code cancelled} callback.
+     * permissions, deletes any already-written camera files, retains ALL
+     * cancelled request codes (both camera and gallery) in the global registry
+     * until {@code onActivityResult} drains them, and optionally delivers a
+     * single {@code cancelled} callback.
      */
     void cancelAllPending(boolean notifyCancelled, long nowNanos) {
-      List<PendingPickerRequest> toCancel;
-      synchronized (this) {
-        toCancel = new ArrayList<>(pendingByCode.values());
-        pendingByCode.clear();
-        for (PendingPickerRequest req : toCancel) {
-          if (req.isCamera && req.cameraTempFile != null) {
-            recordCancelledCameraLocked(
-                new CancelledCameraEntry(req.requestCode, req.cameraTempFile, req.revokeUriAction));
-          }
-        }
-      }
-
+      List<PendingPickerRequest> toCancel = registry.markOwnedCancelled(trackerId);
       for (PendingPickerRequest req : toCancel) {
         boolean won = req.settled.compareAndSet(false, true);
         req.revokeUriQuietly();
@@ -393,68 +527,46 @@ final class TallyOcrHelper {
     }
 
     /**
-     * Tears down all pending and late-cancelled camera entries owned by this
-     * engine on {@code onDetachedFromEngine} without touching files owned by
-     * other engines.
+     * Tears down all pending and cancelled camera files owned by this engine on
+     * {@code onDetachedFromEngine} without touching files owned by other
+     * engines, while keeping undrained request codes reserved in the process
+     * registry so a late ActivityResult delivered to a replacement plugin
+     * instance never collides with a new scan.
      */
     void detachAllOwned() {
       cancelAllPending(false, System.nanoTime());
-      List<CancelledCameraEntry> cancelledEntries;
-      synchronized (this) {
-        cancelledEntries = new ArrayList<>(cancelledCameraByCode.values());
-        cancelledCameraByCode.clear();
-        cancelledCameraOrder.clear();
-      }
-      for (CancelledCameraEntry entry : cancelledEntries) {
-        entry.cleanup();
+      List<TrackedSlot> ownedCameraSlots = registry.collectOwnedCameraSlotsForDetach(trackerId);
+      for (TrackedSlot slot : ownedCameraSlots) {
+        slot.cleanupLateCamera();
       }
     }
 
     /**
-     * Matches an incoming {@code onActivityResult} code against active or
-     * recently cancelled camera requests.
+     * Drains an incoming {@code onActivityResult} code from the process-wide
+     * registry. If the code belonged to another tracker or was cancelled or
+     * detached, revokes URI permission and deletes any late-written camera
+     * photo without disturbing any active scan on this tracker.
      */
     PickerResultMatch onActivityResult(int requestCode) {
-      CancelledCameraEntry lateCancelled;
-      PendingPickerRequest active;
-      synchronized (this) {
-        lateCancelled = cancelledCameraByCode.remove(requestCode);
-        if (lateCancelled != null) {
-          cancelledCameraOrder.remove(requestCode);
-          active = null;
-        } else {
-          active = pendingByCode.remove(requestCode);
-        }
-      }
-
-      if (lateCancelled != null) {
-        // External camera returned after cancellation; revoke permission again
-        // and delete any photo written after cancel.
-        lateCancelled.cleanup();
-        return PickerResultMatch.LATE_CANCELLED_CLEANED;
-      }
-
-      if (active == null) {
+      TrackedSlot slot = registry.drain(requestCode);
+      if (slot == null) {
         return PickerResultMatch.NOT_OWNED;
       }
 
+      if (slot.ownerTrackerId != trackerId
+          || slot.cancelledOrDetached
+          || slot.activeRequest == null) {
+        slot.cleanupLateCamera();
+        return PickerResultMatch.LATE_CANCELLED_CLEANED;
+      }
+
+      PendingPickerRequest active = slot.activeRequest;
       active.revokeUriQuietly();
       if (!active.settled.compareAndSet(false, true)) {
         unregisterAndDeleteFile(active.cameraTempFile, globalActiveFiles);
         return PickerResultMatch.LATE_CANCELLED_CLEANED;
       }
       return PickerResultMatch.active(active);
-    }
-
-    private void recordCancelledCameraLocked(CancelledCameraEntry entry) {
-      cancelledCameraByCode.put(entry.requestCode, entry);
-      cancelledCameraOrder.addLast(entry.requestCode);
-      while (cancelledCameraOrder.size() > MAX_CANCELLED_CAMERA_HISTORY) {
-        Integer oldest = cancelledCameraOrder.pollFirst();
-        if (oldest != null) {
-          cancelledCameraByCode.remove(oldest);
-        }
-      }
     }
   }
 

@@ -392,6 +392,15 @@ public final class TallyLlmPlugin
             System.nanoTime(),
             revokeUri,
             wrapResultCallback(result));
+    if (pending == null) {
+      revokeUri.run();
+      TallyFileCopyHelper.deleteQuietly(tempFile);
+      result.error(
+          "OCR_FAILED",
+          "Too many undrained receipt picker requests; try again once previous pickers close",
+          null);
+      return;
+    }
 
     try {
       hostActivity.startActivityForResult(intent, pending.requestCode);
@@ -437,6 +446,13 @@ public final class TallyLlmPlugin
             System.nanoTime(),
             null,
             wrapResultCallback(result));
+    if (pending == null) {
+      result.error(
+          "OCR_FAILED",
+          "Too many undrained receipt picker requests; try again once previous pickers close",
+          null);
+      return;
+    }
 
     try {
       hostActivity.startActivityForResult(intent, pending.requestCode);

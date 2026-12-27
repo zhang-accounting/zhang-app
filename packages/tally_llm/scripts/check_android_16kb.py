@@ -31,6 +31,8 @@ PAGE_SIZE_16KB = 0x4000
 ANDROID_64BIT_ABIS = frozenset({"arm64-v8a", "x86_64", "riscv64"})
 
 _HEX_RE = re.compile(r"^0x[0-9a-fA-F]+$")
+_FLAG_TOKEN_RE = re.compile(r"^[RWE]+$")
+_TARGET_SEGMENT_TYPES = frozenset({"LOAD", "GNU_RELRO"})
 
 
 @dataclass(frozen=True)
@@ -49,25 +51,55 @@ class ProgramHeader:
         return self.vaddr + self.memsz
 
 
-def parse_readelf_program_headers(output: str) -> list[ProgramHeader]:
-    """Parses `readelf -lW` output into `ProgramHeader` entries."""
+def parse_readelf_program_headers(output: str) -> tuple[list[ProgramHeader], list[str]]:
+    """Parses `readelf -lW` output into `(headers, parse_errors)`.
+
+    Recognizes target `LOAD` and `GNU_RELRO` rows first, supports empty flags
+    (7 columns when none of R/W/E are set), single-token flags (8 columns such
+    as `R`/`RW`/`RWE`), and multi-token flags (9+ columns such as `R E`), and
+    fails closed by recording an error for ANY malformed `LOAD` or `GNU_RELRO`
+    row instead of silently skipping it.
+    """
     headers: list[ProgramHeader] = []
-    for raw_line in output.splitlines():
+    errors: list[str] = []
+    for line_no, raw_line in enumerate(output.splitlines(), start=1):
         line = raw_line.strip()
         if not line:
             continue
         tokens = line.split()
-        if len(tokens) < 8:
-            continue
         seg_type = tokens[0]
-        if seg_type not in {"LOAD", "GNU_RELRO"}:
+        if seg_type not in _TARGET_SEGMENT_TYPES:
             continue
-        # Format: Type Offset VirtAddr PhysAddr FileSiz MemSiz Flg [Flg2...] Align
-        if not all(_HEX_RE.match(tok) for tok in tokens[1:6]):
+
+        # Valid formats:
+        #   7 cols (empty flags): Type Off VirtAddr PhysAddr FileSiz MemSiz Align
+        #   8 cols (1 flag tok):  Type Off VirtAddr PhysAddr FileSiz MemSiz Flg Align
+        #   9+ cols (spaced flg): Type Off VirtAddr PhysAddr FileSiz MemSiz R E Align
+        if len(tokens) < 7 or len(tokens) > 10:
+            errors.append(
+                f"line {line_no}: malformed {seg_type} program header ({len(tokens)} columns): {line}"
+            )
             continue
-        if not _HEX_RE.match(tokens[-1]):
+
+        if not all(_HEX_RE.match(tok) for tok in tokens[1:6]) or not _HEX_RE.match(tokens[-1]):
+            errors.append(
+                f"line {line_no}: non-hex numeric field in {seg_type} program header: {line}"
+            )
             continue
-        flags = " ".join(tokens[6:-1])
+
+        flag_tokens = tokens[6:-1]
+        if any(not _FLAG_TOKEN_RE.match(tok) for tok in flag_tokens):
+            errors.append(
+                f"line {line_no}: invalid flags in {seg_type} program header: {line}"
+            )
+            continue
+        joined_flags = "".join(flag_tokens)
+        if len(set(joined_flags)) != len(joined_flags):
+            errors.append(
+                f"line {line_no}: duplicate flag bits in {seg_type} program header: {line}"
+            )
+            continue
+
         headers.append(
             ProgramHeader(
                 seg_type=seg_type,
@@ -76,26 +108,30 @@ def parse_readelf_program_headers(output: str) -> list[ProgramHeader]:
                 paddr=int(tokens[3], 16),
                 filesz=int(tokens[4], 16),
                 memsz=int(tokens[5], 16),
-                flags=flags,
+                flags=" ".join(flag_tokens),
                 align=int(tokens[-1], 16),
             )
         )
-    return headers
+    return headers, errors
 
 
 def check_program_headers_16kb(
     so_name: str, readelf_output: str
 ) -> tuple[bool, list[str]]:
     """Returns `(ok, messages)` validating 16 KB LOAD align & GNU_RELRO tail safety."""
-    headers = parse_readelf_program_headers(readelf_output)
+    headers, parse_errors = parse_readelf_program_headers(readelf_output)
     loads = [h for h in headers if h.seg_type == "LOAD"]
     relros = [h for h in headers if h.seg_type == "GNU_RELRO"]
 
     messages: list[str] = []
-    if not loads:
-        return False, [f"{so_name}: no ELF LOAD segments found"]
-
     ok = True
+    for err in parse_errors:
+        ok = False
+        messages.append(f"::error::{so_name}: {err}")
+
+    if not loads:
+        messages.append(f"::error::{so_name}: no ELF LOAD segments found")
+        return False, messages
     for load in loads:
         messages.append(
             f"  {so_name}: LOAD vaddr={hex(load.vaddr)}..{hex(load.vend)} "

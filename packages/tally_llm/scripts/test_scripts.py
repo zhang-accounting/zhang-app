@@ -26,6 +26,7 @@ import sys
 import tarfile
 import tempfile
 import threading
+import unittest
 from pathlib import Path
 
 SCRIPTS_DIR = Path(__file__).resolve().parent
@@ -360,7 +361,65 @@ Program Headers:
     ok, _ = elf16kb_checker.check_program_headers_16kb("full_relro.so", sample_full_relro)
     assert ok, "Full-segment GNU_RELRO with no trailing writable data must pass"
 
-    # 6. Multi-64-bit ABI discovery inspects arm64-v8a AND x86_64 while skipping 32-bit armeabi-v7a
+    # 6. Empty flags (7-column) 4 KB LOAD segment -> FAIL (N1)
+    sample_empty_flags_4kb = """
+Program Headers:
+  Type           Offset   VirtAddr           PhysAddr           FileSiz  MemSiz   Flg Align
+  LOAD           0x000000 0x0000000000000000 0x0000000000000000 0x003000 0x003000 R E 0x4000
+  LOAD           0x004000 0x0000000000004000 0x0000000000004000 0x002400 0x002400     0x1000
+"""
+    ok, _ = elf16kb_checker.check_program_headers_16kb(
+        "empty_flags_4k.so", sample_empty_flags_4kb
+    )
+    assert not ok, "7-column empty-flags 4 KB LOAD must fail"
+
+    # 7. Empty flags (7-column) GNU_RELRO leaving writable tail page -> FAIL (N1)
+    sample_empty_flags_bad_relro = """
+Program Headers:
+  Type           Offset   VirtAddr           PhysAddr           FileSiz  MemSiz   Flg Align
+  LOAD           0x000000 0x0000000000000000 0x0000000000000000 0x003000 0x003000 R E 0x4000
+  LOAD           0x004000 0x0000000000004000 0x0000000000004000 0x002400 0x002400 RW  0x4000
+  GNU_RELRO      0x004000 0x0000000000004000 0x0000000000004000 0x001000 0x001000     0x1
+"""
+    ok, _ = elf16kb_checker.check_program_headers_16kb(
+        "empty_flags_bad_relro.so", sample_empty_flags_bad_relro
+    )
+    assert not ok, "7-column empty-flags unaligned GNU_RELRO must fail"
+
+    # 8. Empty flags (7-column) 16 KB aligned LOAD + aligned GNU_RELRO -> PASS (N1 positive)
+    sample_empty_flags_valid = """
+Program Headers:
+  Type           Offset   VirtAddr           PhysAddr           FileSiz  MemSiz   Flg Align
+  LOAD           0x000000 0x0000000000000000 0x0000000000000000 0x003000 0x003000     0x4000
+  LOAD           0x004000 0x0000000000004000 0x0000000000004000 0x006000 0x006000 RW  0x4000
+  GNU_RELRO      0x004000 0x0000000000004000 0x0000000000004000 0x004000 0x004000     0x1
+"""
+    ok, _ = elf16kb_checker.check_program_headers_16kb(
+        "empty_flags_valid.so", sample_empty_flags_valid
+    )
+    assert ok, "7-column empty-flags 16 KB aligned LOAD + aligned GNU_RELRO must pass"
+
+    # 9. Malformed/truncated LOAD or GNU_RELRO rows -> FAIL CLOSED (N1)
+    for label, malformed in (
+        (
+            "short_load.so",
+            "LOAD 0x000000 0x000000 0x000000 0x1000 0x4000\n",
+        ),
+        (
+            "bad_flags_load.so",
+            "LOAD 0x000000 0x0 0x0 0x3000 0x3000 R E 0x4000\n"
+            "LOAD 0x004000 0x4000 0x4000 0x1000 0x1000 BOGUS 0x4000\n",
+        ),
+        (
+            "bad_relro_hex.so",
+            "LOAD 0x000000 0x0 0x0 0x3000 0x3000 R E 0x4000\n"
+            "GNU_RELRO 0x004000 NOTHEX 0x4000 0x1000 0x1000 R 0x1\n",
+        ),
+    ):
+        ok, _ = elf16kb_checker.check_program_headers_16kb(label, malformed)
+        assert not ok, f"Malformed target row in {label} must fail closed"
+
+    # 10. Multi-64-bit ABI discovery inspects arm64-v8a AND x86_64 while skipping 32-bit armeabi-v7a
     with tempfile.TemporaryDirectory() as td:
         root = Path(td)
         for rel in (
@@ -380,7 +439,21 @@ Program Headers:
             ("x86_64", "libflutter.so"),
         ], f"Unexpected 64-bit .so discovery: {found_rel}"
 
-    print("PASS: Android 16 KB ELF + GNU_RELRO + 64-bit ABI discovery tests (all 6 cases)")
+    print("PASS: Android 16 KB ELF + GNU_RELRO + empty-flags/malformed fail-closed tests (all 10 cases)")
+
+
+class TallyScriptsTestCase(unittest.TestCase):
+    def test_entitlement(self) -> None:
+        test_strict_boolean_entitlement()
+
+    def test_fetch_archive(self) -> None:
+        test_fetch_archive_verification_and_zero_gap_publication()
+
+    def test_android_java_helpers(self) -> None:
+        test_android_copy_helper_java()
+
+    def test_android_16kb_checker(self) -> None:
+        test_android_16kb_elf_and_relro_checker()
 
 
 if __name__ == "__main__":
